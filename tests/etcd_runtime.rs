@@ -416,6 +416,30 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
             .expect("same evidence and change resolve idempotently"),
         committed
     );
+    participant.revoke().await.expect("owner lease revoked");
+    let before_loss = reader.read(&scope).await.unwrap();
+    let unavailable = worker_handle
+        .submit(
+            Expected {
+                scope: scope.clone(),
+                revision: before_loss.revision,
+                term: before_loss.term,
+                generation: before_loss.generation,
+                change: clustodian::coordination::allocation::ChangeId::new("owner-lost-1")
+                    .unwrap(),
+            },
+            AllocationOperation::MarkUnavailable {
+                owner: binding.allocation.clone(),
+                session: binding.session,
+            },
+        )
+        .await
+        .expect("controller can invalidate the lost owner session");
+    assert_eq!(unavailable.primary, None);
+    assert_eq!(
+        unavailable.protected,
+        BTreeSet::from([binding.allocation.clone()])
+    );
     let conflicting_replay = EvidenceEnvelope::new(
         "test-framework",
         "fresh-store-evidence-1",

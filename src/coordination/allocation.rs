@@ -470,6 +470,10 @@ pub enum Change {
         session: SessionId,
         remove: BTreeSet<AllocationId>,
     },
+    MarkUnavailable {
+        owner: AllocationId,
+        session: SessionId,
+    },
     Admit {
         allocation: AllocationId,
         evidence: EvidenceRef,
@@ -599,6 +603,22 @@ pub fn validate_transition(
             for id in remove {
                 next.protected.remove(id);
             }
+            true
+        }
+        Change::MarkUnavailable { owner, session } => {
+            if !matches!(state.phase, Phase::Active | Phase::Preparing)
+                || state.primary.as_ref() != Some(owner)
+                || state
+                    .copies
+                    .get(owner)
+                    .map_or(true, |binding| binding.session != *session)
+            {
+                return Err(Error::InvalidTransition(
+                    "only the current owner session can mark an allocation unavailable",
+                ));
+            }
+            next.primary = None;
+            next.phase = Phase::Unavailable;
             true
         }
         Change::Admit {
@@ -770,6 +790,11 @@ fn validate_state(state: &AllocationState) -> Result<(), Error> {
                 "assigned state has no protected primary",
             ))
         }
+        Phase::Unavailable if state.primary.is_some() || state.protected.is_empty() => {
+            Err(Error::InvalidTransition(
+                "unavailable state must retain protected identity without a serving owner",
+            ))
+        }
         Phase::Unavailable => Ok(()),
         _ => Ok(()),
     }
@@ -882,6 +907,49 @@ mod tests {
         assert_eq!(
             validate_transition(&state, &stale, &Change::AddRecovering(binding("a", 1))),
             Err(Error::StaleExpected)
+        );
+    }
+
+    #[test]
+    fn owner_loss_retains_protection_and_rejects_pre_loss_assignment_evidence() {
+        let mut state = AllocationState::unassigned(scope());
+        for (name, session) in [("a", 1), ("b", 2), ("c", 3)] {
+            let copy = binding(name, session);
+            state.protected.insert(copy.allocation.clone());
+            state.copies.insert(copy.allocation.clone(), copy);
+        }
+        state.primary = Some(id("a"));
+        state.phase = Phase::Active;
+        state.revision = RecordRevision::new(10);
+        state.term = AssignmentTerm::new(4);
+        state.generation = MembershipGeneration::new(9);
+        let stale_b_evidence = evidence(&state, &id("b"), EvidenceDecision::AssignmentSafe);
+
+        let unavailable = validate_transition(
+            &state,
+            &expected(&state, "owner-lost"),
+            &Change::MarkUnavailable {
+                owner: id("a"),
+                session: SessionId::from_wire_value(1),
+            },
+        )
+        .unwrap()
+        .next;
+        assert_eq!(unavailable.phase, Phase::Unavailable);
+        assert_eq!(unavailable.primary, None);
+        assert_eq!(unavailable.protected, state.protected);
+        assert_eq!(unavailable.generation.value(), 10);
+
+        assert_eq!(
+            validate_transition(
+                &unavailable,
+                &expected(&unavailable, "stale-promotion"),
+                &Change::Assign {
+                    allocation: id("b"),
+                    proof: AssignmentProof::verified(BTreeSet::from([id("b")]), stale_b_evidence,),
+                },
+            ),
+            Err(Error::InvalidEvidence)
         );
     }
 

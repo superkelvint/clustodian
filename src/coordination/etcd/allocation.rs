@@ -138,7 +138,10 @@ impl EtcdAllocationAuthority {
             | Change::Admit { evidence, .. }
             | Change::Activate { evidence, .. } => Some(evidence),
             Change::Assign { proof, .. } => Some(proof.evidence()),
-            Change::AddRecovering(_) | Change::Exclude { .. } | Change::Retire(_) => None,
+            Change::AddRecovering(_)
+            | Change::Exclude { .. }
+            | Change::MarkUnavailable { .. }
+            | Change::Retire(_) => None,
         }
     }
 
@@ -360,6 +363,7 @@ impl AllocationAuthority for EtcdAllocationAuthority {
             let session_binding = match &change {
                 Change::Bootstrap { binding, .. } | Change::AddRecovering(binding) => Some(binding),
                 Change::Exclude { requester, .. } => state.copies.get(requester),
+                Change::MarkUnavailable { .. } => None,
                 Change::Admit { allocation, .. }
                 | Change::Assign { allocation, .. }
                 | Change::Activate { allocation, .. } => state.copies.get(allocation),
@@ -372,6 +376,34 @@ impl AllocationAuthority for EtcdAllocationAuthority {
                     CompareOp::Equal,
                     binding.session.sequence().to_string(),
                 ));
+            }
+            if let Change::MarkUnavailable { owner, session } = &change {
+                let binding = state
+                    .copies
+                    .get(owner)
+                    .ok_or(AuthorityError::InvalidTransition(String::from(
+                        "unavailable owner binding is absent",
+                    )))?;
+                let live_key = self.coordination.live_key(&binding.node);
+                let live = self
+                    .coordination
+                    .kv_client()
+                    .get(live_key.clone(), None)
+                    .await
+                    .map_err(|_| AuthorityError::Unavailable)?;
+                match live.kvs().first() {
+                    Some(kv) if kv.value() == session.sequence().to_string().as_bytes() => {
+                        return Err(AuthorityError::StaleExpected);
+                    }
+                    Some(kv) => comparisons.push(Compare::mod_revision(
+                        live_key,
+                        CompareOp::Equal,
+                        kv.mod_revision(),
+                    )),
+                    None => {
+                        comparisons.push(Compare::create_revision(live_key, CompareOp::Equal, 0))
+                    }
+                }
             }
             let mut operations = vec![
                 TxnOp::put(key, state_bytes, None),

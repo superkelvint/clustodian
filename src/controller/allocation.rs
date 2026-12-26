@@ -21,6 +21,10 @@ pub enum AllocationOperation {
         session: SessionId,
         remove: BTreeSet<AllocationId>,
     },
+    MarkUnavailable {
+        owner: AllocationId,
+        session: SessionId,
+    },
     Retire(AllocationId),
     WithEvidence {
         change: EvidenceChange,
@@ -108,6 +112,11 @@ impl ControllerAllocationWorker {
                                 remove,
                             },
                         )
+                        .await
+                }
+                AllocationOperation::MarkUnavailable { owner, session } => {
+                    self.authority
+                        .submit(request.expected, Change::MarkUnavailable { owner, session })
                         .await
                 }
                 AllocationOperation::Retire(allocation) => {
