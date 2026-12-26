@@ -441,6 +441,23 @@ pub enum AuthorityError {
     InvalidTransition(String),
 }
 
+impl fmt::Display for AuthorityError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable => formatter.write_str("allocation authority is unavailable"),
+            Self::StaleExpected => formatter.write_str("allocation expectation is stale"),
+            Self::Conflict => {
+                formatter.write_str("allocation request conflicts with a prior request")
+            }
+            Self::UnknownCompletion => formatter.write_str("allocation completion is unknown"),
+            Self::InvalidEvidence => formatter.write_str("allocation evidence is invalid"),
+            Self::InvalidTransition(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for AuthorityError {}
+
 /// Authority port for reading, proposing, and resolving allocation changes.
 pub trait AllocationAuthority: Send + Sync {
     fn read<'a>(&'a self, scope: &'a Scope) -> AllocationFuture<'a, AllocationState>;

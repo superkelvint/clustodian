@@ -10,6 +10,7 @@ use crate::coordination::allocation::{
 use crate::coordination::etcd::EtcdAllocationAuthority;
 use crate::model::SessionId;
 use std::collections::BTreeSet;
+use std::future::Future;
 use tokio::sync::{mpsc, oneshot};
 
 /// A membership or evidence operation requested through the controller worker.
@@ -90,8 +91,25 @@ impl ControllerAllocationWorker {
     }
 
     /// Process requests until every request handle has been dropped.
-    pub async fn run(mut self) {
-        while let Some(request) = self.requests.recv().await {
+    pub async fn run(self) {
+        self.run_until(std::future::pending()).await;
+    }
+
+    /// Process requests until cancellation or until every request handle has
+    /// been dropped.
+    pub async fn run_until<F>(mut self, shutdown: F)
+    where
+        F: Future<Output = ()> + Send,
+    {
+        tokio::pin!(shutdown);
+        loop {
+            let request = tokio::select! {
+                _ = &mut shutdown => break,
+                request = self.requests.recv() => request,
+            };
+            let Some(request) = request else {
+                break;
+            };
             let result = match request.operation {
                 AllocationOperation::AddRecovering(binding) => {
                     self.authority

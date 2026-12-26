@@ -485,6 +485,101 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
     worker_task.await.unwrap();
 }
 
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn controller_runtime_scopes_allocation_worker_to_leadership() {
+    use clustodian::controller::AllocationOperation;
+    use clustodian::coordination::allocation::{
+        AllocationId, AuthorityError, EvidenceEnvelope, EvidenceFuture, Expected, RecordRevision,
+        Scope as AllocationScope, StoreBinding, TrustedEvidenceVerifier,
+    };
+
+    struct RejectingVerifier;
+    impl TrustedEvidenceVerifier for RejectingVerifier {
+        fn issuer(&self) -> &str {
+            "runtime-test"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            Box::pin(async { Err(AuthorityError::InvalidEvidence) })
+        }
+    }
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let participant = backend
+        .register(
+            instance("runtime-allocation-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant session registered");
+    let scope = AllocationScope::new(
+        "runtime-allocation-cluster",
+        resource("runtime-allocation-resource"),
+        "resource-i1",
+        partition("runtime-shard"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let binding = StoreBinding::new(
+        AllocationId::new("runtime-copy").unwrap(),
+        "runtime-store-uuid",
+        instance("runtime-allocation-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+    let (worker_sender, mut worker_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
+    let runtime = ControllerRuntime::new(
+        backend.clone(),
+        ControllerRuntimeConfig {
+            cluster: backend.cluster().to_owned(),
+            controller_id: String::from("allocation-runtime-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .unwrap()
+    .on_allocation_requests(Arc::new(RejectingVerifier), move |handle| {
+        let _ = worker_sender.send(handle);
+    });
+    let runtime_task = tokio::spawn(runtime.run_until(async move {
+        let _ = shutdown_receiver.await;
+    }));
+    let worker = tokio::time::timeout(Duration::from_secs(5), worker_receiver.recv())
+        .await
+        .expect("allocation worker callback runs after leadership")
+        .expect("worker handle is delivered");
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: RecordRevision::new(0),
+        term: clustodian::coordination::allocation::AssignmentTerm::new(0),
+        generation: clustodian::coordination::allocation::MembershipGeneration::new(0),
+        change: clustodian::coordination::allocation::ChangeId::new("runtime-add-copy").unwrap(),
+    };
+    worker
+        .submit(
+            expected.clone(),
+            AllocationOperation::AddRecovering(binding),
+        )
+        .await
+        .expect("leader-scoped worker commits allocation request");
+    shutdown_sender.send(()).unwrap();
+    runtime_task.await.unwrap().unwrap();
+    assert_eq!(
+        worker
+            .submit(
+                expected,
+                AllocationOperation::Retire(AllocationId::new("runtime-copy").unwrap()),
+            )
+            .await,
+        Err(AuthorityError::Unavailable)
+    );
+}
+
 #[tokio::test]
 async fn public_cluster_facade_rejects_invalid_configuration_before_connecting() {
     let invalid_configs = [

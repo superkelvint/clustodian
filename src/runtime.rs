@@ -1,6 +1,12 @@
 //! Public controller process runtime.
 
+#[cfg(feature = "controller-assigned")]
+use crate::controller::{AllocationWorkerHandle, ControllerAllocationWorker};
 use crate::controller::{ControllerReconciler, LeaderRunResult};
+#[cfg(feature = "controller-assigned")]
+use crate::coordination::allocation::TrustedEvidenceVerifier;
+#[cfg(feature = "controller-assigned")]
+use crate::coordination::etcd::EtcdAllocationAuthority;
 use crate::coordination::etcd::EtcdCoordination;
 use crate::election::{
     ControllerAuthority, ControllerElection, ControllerElectionConfig, ElectionError,
@@ -26,10 +32,17 @@ pub struct ControllerRuntime {
     ready_callback: Option<ReadyCallback>,
     authority_callback: Option<AuthorityReadyCallback>,
     event_hook: Option<RuntimeEventHook>,
+    #[cfg(feature = "controller-assigned")]
+    allocation_verifier: Option<std::sync::Arc<dyn TrustedEvidenceVerifier>>,
+    #[cfg(feature = "controller-assigned")]
+    allocation_callback: Option<AllocationWorkerCallback>,
 }
 
 type ReadyCallback = Box<dyn FnOnce() -> Result<(), Box<dyn Error + Send + Sync>> + Send + Sync>;
 type AuthorityReadyCallback = Box<dyn FnOnce(ControllerAuthority) + Send + 'static>;
+#[cfg(feature = "controller-assigned")]
+type AllocationWorkerCallback =
+    std::sync::Arc<dyn Fn(AllocationWorkerHandle) + Send + Sync + 'static>;
 
 impl ControllerRuntime {
     /// Construct a failover-aware controller runtime.
@@ -53,6 +66,10 @@ impl ControllerRuntime {
             ready_callback: None,
             authority_callback: None,
             event_hook: None,
+            #[cfg(feature = "controller-assigned")]
+            allocation_verifier: None,
+            #[cfg(feature = "controller-assigned")]
+            allocation_callback: None,
         })
     }
 
@@ -80,6 +97,23 @@ impl ControllerRuntime {
         self
     }
 
+    /// Start a lease-scoped allocation worker whenever this runtime becomes
+    /// controller. The callback receives a request handle, never the commit
+    /// capability. Requests are canceled when this leadership session ends.
+    #[cfg(feature = "controller-assigned")]
+    pub fn on_allocation_requests<F>(
+        mut self,
+        verifier: std::sync::Arc<dyn TrustedEvidenceVerifier>,
+        callback: F,
+    ) -> Self
+    where
+        F: Fn(AllocationWorkerHandle) + Send + Sync + 'static,
+    {
+        self.allocation_verifier = Some(verifier);
+        self.allocation_callback = Some(std::sync::Arc::new(callback));
+        self
+    }
+
     /// Register a callback for operational lifecycle and recovery events.
     pub fn on_event<F>(mut self, callback: F) -> Self
     where
@@ -104,6 +138,10 @@ impl ControllerRuntime {
             reconciler = reconciler.on_event_callback(event_hook);
         }
         let mut authority_callback = self.authority_callback;
+        #[cfg(feature = "controller-assigned")]
+        let allocation_callback = self.allocation_callback.clone();
+        #[cfg(feature = "controller-assigned")]
+        let allocation_verifier = self.allocation_verifier.clone();
         if let Some(callback) = self.ready_callback {
             reconciler = reconciler.on_ready_callback(callback);
         }
@@ -152,11 +190,42 @@ impl ControllerRuntime {
             if let Some(callback) = authority_callback.take() {
                 callback(leadership.authority());
             }
+            #[cfg(feature = "controller-assigned")]
+            let (allocation_worker_stop, allocation_worker_task) =
+                if let (Some(verifier), Some(callback)) =
+                    (allocation_verifier.clone(), allocation_callback.clone())
+                {
+                    let authority = EtcdAllocationAuthority::new(
+                        self.coordination.clone(),
+                        leadership.authority(),
+                    )
+                    .map_err(|error| boxed(error.to_string()))?
+                    .with_evidence_verifier(verifier)
+                    .map_err(|error| boxed(error.to_string()))?;
+                    let (handle, worker) = ControllerAllocationWorker::channel(authority, 64);
+                    callback(handle);
+                    let (stop, stopped) = tokio::sync::oneshot::channel();
+                    let task = tokio::spawn(worker.run_until(async move {
+                        let _ = stopped.await;
+                    }));
+                    (Some(stop), Some(task))
+                } else {
+                    (None, None)
+                };
             crate::failpoints::hard_abort("controller_after_election_acquisition");
             let leader_result = reconciler
                 .run_as_leader_until(&leadership, shutdown.as_mut())
                 .await
                 .map_err(boxed);
+            #[cfg(feature = "controller-assigned")]
+            {
+                if let Some(stop) = allocation_worker_stop {
+                    let _ = stop.send(());
+                }
+                if let Some(task) = allocation_worker_task {
+                    let _ = task.await;
+                }
+            }
             match leader_result {
                 Err(error) => {
                     // A fatal reconciler error must not leave the active
