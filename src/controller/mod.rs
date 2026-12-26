@@ -1,5 +1,7 @@
 //! Deterministic controller stages and the etcd-backed controller runtime.
 
+#[cfg(feature = "controller-assigned")]
+mod allocation;
 mod intermediate_state;
 mod message_generation;
 mod message_selection;
@@ -7,6 +9,8 @@ mod message_throttle;
 #[cfg(feature = "etcd-runtime")]
 mod runtime;
 
+#[cfg(feature = "controller-assigned")]
+pub use allocation::{AllocationOperation, AllocationWorkerHandle, ControllerAllocationWorker};
 pub use intermediate_state::IntermediateState;
 pub use message_generation::{generate_transitions, TransitionGenerationError};
 pub use message_selection::{select_transitions, MessageSelectionError};

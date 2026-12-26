@@ -281,6 +281,7 @@ async fn allocation_authority_commits_resolves_retry_and_fences_replaced_control
 #[cfg(feature = "controller-assigned")]
 #[tokio::test]
 async fn allocation_authority_verifies_persists_and_retries_framework_evidence() {
+    use clustodian::controller::{AllocationOperation, ControllerAllocationWorker};
     use clustodian::coordination::allocation::{
         AllocationAuthority, AllocationId, AssignmentTerm, EvidenceChange, EvidenceDecision,
         EvidenceEnvelope, EvidenceFuture, Expected, MembershipGeneration, RecordRevision,
@@ -350,11 +351,14 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
         decision: EvidenceDecision::FreshEmptyStore,
         protected: BTreeSet::new(),
     };
+    let reader = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
     let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
         .unwrap()
         .with_evidence_verifier(Arc::new(TestVerifier(claims)))
         .unwrap();
-    let initial = authority.read(&scope).await.unwrap();
+    let (worker_handle, worker) = ControllerAllocationWorker::channel(authority, 8);
+    let worker_task = tokio::spawn(worker.run());
+    let initial = reader.read(&scope).await.unwrap();
     let expected = Expected {
         scope: scope.clone(),
         revision: initial.revision,
@@ -373,7 +377,6 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
         b"signed-test-evidence".to_vec(),
     )
     .unwrap();
-    let change = EvidenceChange::Bootstrap(binding.clone());
     let expired = EvidenceEnvelope::new(
         "test-framework",
         "expired-evidence",
@@ -382,20 +385,33 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
     )
     .unwrap();
     assert_eq!(
-        authority
-            .submit_verified(expected.clone(), change.clone(), expired)
+        worker_handle
+            .submit(
+                expected.clone(),
+                AllocationOperation::WithEvidence {
+                    change: EvidenceChange::Bootstrap(binding.clone()),
+                    envelope: expired,
+                },
+            )
             .await,
         Err(clustodian::coordination::allocation::AuthorityError::InvalidEvidence)
     );
-    let committed = authority
-        .submit_verified(expected.clone(), change.clone(), envelope.clone())
+    let operation = AllocationOperation::WithEvidence {
+        change: EvidenceChange::Bootstrap(binding.clone()),
+        envelope: envelope.clone(),
+    };
+    let committed = worker_handle
+        .submit(expected.clone(), operation.clone())
         .await
         .expect("verified genesis evidence commits on etcd");
     assert_eq!(committed.primary, Some(binding.allocation.clone()));
-    assert_eq!(committed.protected, BTreeSet::from([binding.allocation]));
     assert_eq!(
-        authority
-            .submit_verified(expected.clone(), change.clone(), envelope)
+        committed.protected,
+        BTreeSet::from([binding.allocation.clone()])
+    );
+    assert_eq!(
+        worker_handle
+            .submit(expected.clone(), operation)
             .await
             .expect("same evidence and change resolve idempotently"),
         committed
@@ -408,11 +424,19 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
     )
     .unwrap();
     assert_eq!(
-        authority
-            .submit_verified(expected, change, conflicting_replay)
+        worker_handle
+            .submit(
+                expected,
+                AllocationOperation::WithEvidence {
+                    change: EvidenceChange::Bootstrap(binding),
+                    envelope: conflicting_replay,
+                },
+            )
             .await,
         Err(clustodian::coordination::allocation::AuthorityError::Conflict)
     );
+    drop(worker_handle);
+    worker_task.await.unwrap();
 }
 
 #[tokio::test]
