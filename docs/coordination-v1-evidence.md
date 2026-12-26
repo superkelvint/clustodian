@@ -18,8 +18,9 @@ Passed on this checkpoint:
 - `cargo check`
 - `cargo check --features 'controller-assigned zookeeper'`
 - `cargo test --lib --features controller-assigned` — 151 passed.
+- `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --test etcd_runtime --features controller-assigned` — 66 passed against etcd 3.7.5.
 
-The `zookeeper_client_contract` test binary rebuild did not complete because the workspace ran out of disk. The test itself had previously passed against the live ensemble before the provider was added; it is not counted as a pass for this checkpoint. The workspace was cleaned after that failure.
+The workspace ran out of disk during an earlier debug-symbol-heavy test build. After cleaning generated artifacts and using debug-disabled profiles, the live ZooKeeper tests below passed.
 
 ## Live ZooKeeper evidence
 
@@ -28,12 +29,19 @@ Backend: Apache ZooKeeper 3.9.3, three disposable ensemble members on ports 2218
 Passed commands:
 
 ```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+CLUSTODIAN_ZK_ENDPOINTS='127.0.0.1:22181,127.0.0.1:22281,127.0.0.1:22381' \
+CLUSTODIAN_ZK_FAULT_CONTAINER=clustodian-zk-contract-1 \
+CLUSTODIAN_ZK_FAULT_ENDPOINT=127.0.0.1:22181 \
+  cargo test --test zookeeper_client_contract --test zookeeper_coordination_live \
+  --no-default-features --features zookeeper -- --ignored --nocapture
+
 CLUSTODIAN_ZK_ENDPOINTS='127.0.0.1:22181,127.0.0.1:22281,127.0.0.1:22381' \
   cargo test --test zookeeper_coordination_live --no-default-features \
   --features zookeeper -- --ignored --nocapture
 ```
 
-The named live test verifies two participant registrations, stable join IDs, election ordering, invalidation on a new candidate, first-candidate claim, rejection of a non-head claim, readiness publication and observation, withdrawal, and next-epoch reassignment. It passed once after fixing persistent epoch initialization. This does not cover injected lost replies, deletion/recreation races, watch predecessor races, expiry, or multi-shard independence.
+Both named live tests passed on ZooKeeper 3.9.3. The client contract verifies multi, ephemeral owner, one-shot data watches and session disconnect/reconnect after stopping and restarting one ensemble member. The provider contract verifies two participant registrations, stable join IDs, election ordering, invalidation on a new candidate, first-candidate claim, rejection of a non-head claim, readiness publication and observation, withdrawal, and next-epoch reassignment. These do not cover injected lost replies, deletion/recreation races, watch predecessor races, session expiry, or multi-shard independence.
 
 ## Outstanding acceptance work
 

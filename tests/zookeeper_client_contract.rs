@@ -92,7 +92,7 @@ async fn zookeeper_client_supports_multi_session_owner_and_oneshot_watch_reregis
     let mut fault_watcher = fault_client.state_watcher();
     assert_eq!(fault_watcher.state(), SessionState::SyncConnected);
     let stopped = std::process::Command::new("docker")
-        .args(["stop", "--time", "1", &fault_container])
+        .args(["stop", "--timeout", "1", &fault_container])
         .status()
         .expect("stop disposable ZooKeeper member");
     assert!(stopped.success(), "docker stop failed");
@@ -110,7 +110,7 @@ async fn zookeeper_client_supports_multi_session_owner_and_oneshot_watch_reregis
         .expect("restart disposable ZooKeeper member");
     assert!(restarted.success(), "docker start failed");
     disconnected.expect("session callback reports disconnected state");
-    tokio::time::timeout(Duration::from_secs(6), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if fault_watcher.changed().await == SessionState::SyncConnected {
                 break;

@@ -482,6 +482,8 @@ impl ZookeeperCoordination {
         if stat.ephemeral_owner != self.client.session_id().0
             || candidate.process != member.process.as_str()
             || candidate.session_identity != member.session_identity
+            || candidate.connection_generation != member.connection_generation
+            || candidate.witness != member.witness
             || candidate.join_id != nonce.as_str()
         {
             return Err(Error::Conflict);
@@ -713,8 +715,18 @@ impl PartitionCoordination for ZookeeperCoordination {
                 let path = format!("{}/{}", paths.candidates, name);
                 let (data, stat) = self.client.get_data(&path).await.map_err(map_read_error)?;
                 let record: CandidateRecord = decode(&data)?;
+                let (witness_data, witness_stat) = self
+                    .client
+                    .get_data(&record.witness)
+                    .await
+                    .map_err(map_read_error)?;
+                let witness: WitnessRecord = decode(&witness_data)?;
                 if stat.ephemeral_owner.to_string() != record.session_identity
                     || record.join_id.is_empty()
+                    || witness_stat.ephemeral_owner != stat.ephemeral_owner
+                    || witness.process != record.process
+                    || witness.session_identity != record.session_identity
+                    || witness.connection_generation != record.connection_generation
                 {
                     return Err(Error::Conflict);
                 }
@@ -861,6 +873,9 @@ impl PartitionCoordination for ZookeeperCoordination {
             let candidate_record: CandidateRecord = decode(&candidate_data)?;
             if candidate_stat.ephemeral_owner != self.client.session_id().0
                 || candidate_record.process != candidacy.registration.process.as_str()
+                || candidate_record.session_identity != candidacy.registration.session_identity
+                || candidate_record.connection_generation != generation
+                || candidate_record.witness != candidacy.registration.witness
                 || candidate_record.join_id != candidacy.join_id.as_str()
             {
                 return Err(Error::Expired);
@@ -991,6 +1006,7 @@ impl PartitionCoordination for ZookeeperCoordination {
             if witness.epoch != claim.epoch
                 || witness.process != claim.process.as_str()
                 || witness.session_identity.as_str() != self.client.session_id().0.to_string()
+                || witness_stat.ephemeral_owner != self.client.session_id().0
             {
                 return Err(Error::Expired);
             }
