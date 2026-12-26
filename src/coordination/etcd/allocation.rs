@@ -2,14 +2,17 @@
 
 use super::{encode_segment, EtcdCoordination};
 use crate::coordination::allocation::{
-    validate_transition, AllocationAuthority, AllocationFuture, AllocationState, AuthorityError,
-    Change, ChangeId, CommittedChange, EvidenceRef, Expected, Invalidation, RecordRevision,
-    Resolution, Scope,
+    validate_transition, AllocationAuthority, AllocationFuture, AllocationState, AssignmentProof,
+    AuthorityError, Change, ChangeId, CommittedChange, EvidenceChange, EvidenceDecision,
+    EvidenceEnvelope, EvidenceRef, Expected, Invalidation, RecordRevision, Resolution, Scope,
+    TrustedEvidenceVerifier,
 };
 use crate::election::ControllerAuthority;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// etcd-backed allocation state whose writes require a current controller lease.
 ///
@@ -18,6 +21,7 @@ use std::sync::atomic::Ordering;
 pub struct EtcdAllocationAuthority {
     coordination: EtcdCoordination,
     authority: ControllerAuthority,
+    evidence_verifier: Option<Arc<dyn TrustedEvidenceVerifier>>,
 }
 
 impl EtcdAllocationAuthority {
@@ -32,7 +36,21 @@ impl EtcdAllocationAuthority {
         Ok(Self {
             coordination,
             authority,
+            evidence_verifier: None,
         })
+    }
+
+    /// Configure the trusted framework evidence verifier for evidence-bearing
+    /// allocation transitions.
+    pub fn with_evidence_verifier(
+        mut self,
+        verifier: Arc<dyn TrustedEvidenceVerifier>,
+    ) -> Result<Self, AuthorityError> {
+        if verifier.issuer().is_empty() {
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        self.evidence_verifier = Some(verifier);
+        Ok(self)
     }
 
     fn state_key(&self, scope: &Scope) -> String {
@@ -58,7 +76,7 @@ impl EtcdAllocationAuthority {
         ))
     }
 
-    fn evidence_key(&self, scope: &Scope, evidence: &EvidenceRef) -> String {
+    fn evidence_record_key(&self, scope: &Scope, record: &str) -> String {
         self.coordination.metadata_key(&format!(
             "allocation-evidence/{}/{}/{}/{}/{}/{}",
             encode_segment(scope.cluster_incarnation()),
@@ -66,8 +84,52 @@ impl EtcdAllocationAuthority {
             encode_segment(scope.resource_incarnation()),
             encode_segment(scope.partition().as_str()),
             encode_segment(scope.placement_digest()),
-            encode_segment(evidence.record()),
+            encode_segment(record),
         ))
+    }
+
+    fn evidence_key(&self, scope: &Scope, evidence: &EvidenceRef) -> String {
+        self.evidence_record_key(scope, evidence.record())
+    }
+
+    async fn persist_evidence(
+        &self,
+        scope: &Scope,
+        envelope: &EvidenceEnvelope,
+    ) -> Result<RecordRevision, AuthorityError> {
+        let key = self.evidence_record_key(scope, envelope.record());
+        let bytes = serde_json::to_vec(envelope)
+            .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+        let response = self
+            .coordination
+            .kv_client()
+            .txn(
+                Txn::new()
+                    .when([Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
+                    .and_then([TxnOp::put(key.clone(), bytes.clone(), None)]),
+            )
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?;
+        if response.succeeded() {
+            let revision = response
+                .header()
+                .map(|header| header.revision())
+                .filter(|revision| *revision > 0)
+                .ok_or(AuthorityError::UnknownCompletion)?;
+            return Ok(RecordRevision::new(revision as u64));
+        }
+        let existing = self
+            .coordination
+            .kv_client()
+            .get(key, None)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?;
+        match existing.kvs().first() {
+            Some(kv) if kv.value() == bytes.as_slice() => {
+                Ok(RecordRevision::new(kv.mod_revision() as u64))
+            }
+            _ => Err(AuthorityError::Conflict),
+        }
     }
 
     fn evidence(change: &Change) -> Option<&EvidenceRef> {
@@ -125,6 +187,100 @@ impl EtcdAllocationAuthority {
         receipt.revision = RecordRevision::new(kv.mod_revision() as u64);
         Ok(Some(receipt))
     }
+
+    /// Verify, persist, and atomically consume framework evidence for one
+    /// evidence-bearing allocation transition.
+    pub async fn submit_verified(
+        &self,
+        expected: Expected,
+        change: EvidenceChange,
+        envelope: EvidenceEnvelope,
+    ) -> Result<CommittedChange, AuthorityError> {
+        let verifier = self
+            .evidence_verifier
+            .as_ref()
+            .ok_or(AuthorityError::InvalidEvidence)?;
+        if envelope.issuer() != verifier.issuer() || evidence_expired(&envelope) {
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        let (allocation, decision) = match &change {
+            EvidenceChange::Bootstrap(binding) => (
+                binding.allocation.clone(),
+                EvidenceDecision::FreshEmptyStore,
+            ),
+            EvidenceChange::Admit(allocation) => {
+                (allocation.clone(), EvidenceDecision::CatchUpComplete)
+            }
+            EvidenceChange::Assign { allocation, .. } => {
+                (allocation.clone(), EvidenceDecision::AssignmentSafe)
+            }
+            EvidenceChange::Activate(allocation) => {
+                (allocation.clone(), EvidenceDecision::TermInstalled)
+            }
+        };
+        let claims = verifier.verify(&envelope).await?;
+        if evidence_expired(&envelope)
+            || claims.scope != expected.scope
+            || claims.revision != expected.revision
+            || claims.term != expected.term
+            || claims.generation != expected.generation
+            || claims.allocation != allocation
+            || claims.round.is_empty()
+            || claims.decision != decision
+            || matches!(&change, EvidenceChange::Bootstrap(_)) && !claims.protected.is_empty()
+        {
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        if let EvidenceChange::Bootstrap(binding) = &change {
+            if claims.store_uuid != binding.store_uuid || claims.session != binding.session {
+                return Err(AuthorityError::InvalidEvidence);
+            }
+        }
+        let record_revision = self.persist_evidence(&expected.scope, &envelope).await?;
+        let evidence = EvidenceRef::verified(
+            claims.scope,
+            claims.revision,
+            claims.term,
+            claims.generation,
+            claims.allocation,
+            claims.store_uuid,
+            claims.session,
+            claims.round,
+            claims.decision,
+            claims.protected,
+            envelope.record().to_owned(),
+            record_revision,
+        )
+        .map_err(|_| AuthorityError::InvalidEvidence)?;
+        let change = match change {
+            EvidenceChange::Bootstrap(binding) => Change::Bootstrap { binding, evidence },
+            EvidenceChange::Admit(allocation) => Change::Admit {
+                allocation,
+                evidence,
+            },
+            EvidenceChange::Assign {
+                allocation,
+                retained,
+            } => Change::Assign {
+                allocation,
+                proof: AssignmentProof::verified(retained, evidence),
+            },
+            EvidenceChange::Activate(allocation) => Change::Activate {
+                allocation,
+                evidence,
+            },
+        };
+        AllocationAuthority::submit(self, expected, change).await
+    }
+}
+
+fn evidence_expired(envelope: &EvidenceEnvelope) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().min(u64::MAX as u128) as u64
+        });
+    envelope.expires_at_unix_ms() <= now
 }
 
 impl AllocationAuthority for EtcdAllocationAuthority {

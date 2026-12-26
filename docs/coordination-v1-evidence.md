@@ -21,6 +21,7 @@ Passed on this checkpoint:
 - `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --test etcd_runtime --features controller-assigned -- --test-threads=1` — 67 passed against etcd 3.7.5.
 - `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --test etcd_runtime --features controller-assigned allocation_authority_commits_resolves_retry_and_fences_replaced_controller -- --nocapture` — named C05 live test passed against a disposable single-member etcd 3.7.5 process. It checks active process sessions, exact state revision, durable receipt resolution, changed-content conflict, and a replacement controller fencing the old authority.
 - The same named C05 test passed against a disposable three-member etcd 3.7.5 cluster using `CLUSTODIAN_ETCD_TEST_ENDPOINT='http://127.0.0.1:23801,http://127.0.0.1:23802,http://127.0.0.1:23803'`. The integration fixture accepts an endpoint list and the test passed its full controller replacement and state assertions through that cluster.
+- `allocation_authority_verifies_persists_and_retries_framework_evidence` passed against a live etcd 3.7.5 fixture. It exercises the configured verifier port, immutable evidence persistence, exact claim binding, expiry rejection, conflicting record replay rejection, and same-change retry. Its verifier is a test implementation; this is not SearchKernel evidence validation.
 
 The workspace ran out of disk during an earlier debug-symbol-heavy test build. After cleaning generated artifacts and using debug-disabled profiles, the live ZooKeeper tests below passed.
 
@@ -49,8 +50,8 @@ Both named live tests passed on ZooKeeper 3.9.3. Scope descriptor, epoch and gua
 
 ## Outstanding acceptance work
 
-- Finish the trusted framework evidence verifier and wire the controller reconciliation worker. The etcd adapter atomically stores allocation state and durable change outcomes behind controller lease, participant session, and record-revision comparisons, but evidence admission/assignment has not been exercised end to end.
-- Add actual allocation-authority failover tests against a disposable multi-member etcd ensemble, plus ambiguous commit, stale evidence and replay cases.
+- Wire the trusted verifier to the SearchKernel framework binding and controller reconciliation worker. Clustodian now accepts immutable envelopes through a configured verifier, checks issuer/expiry and exact allocation claims, persists each envelope before transition, and atomically compares/consumes its exact backend revision. The live test above validates the port with test claims only; application evidence has not been exercised.
+- Add controller-crash-before/after-commit and stale-evidence cases against a disposable multi-member etcd ensemble. The existing multi-member test covers controller replacement and the evidence test covers expiry and conflicting record replay on a single-member backend.
 - Close C02 gaps for cluster-wide non-reused guard/incarnation lifecycle, predecessor watches and race/ambiguous-completion fault tests. Current per-scope tombstones are persistent and external to the election parent, but deletion of the entire configured namespace is outside the provider's control.
 - Complete the remaining named C04/C06 fault cases, including storage replacement and controller crash around commit.
 - Record the final immutable source revision and fixture digest in the upstream handoff. No SearchKernel dependency or application was changed here.

@@ -10,6 +10,8 @@ use std::pin::Pin;
 
 pub type AllocationFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, AuthorityError>> + Send + 'a>>;
+pub type EvidenceFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<VerifiedEvidenceClaims, AuthorityError>> + Send + 'a>>;
 
 /// Immutable incarnation and placement boundary for one allocation record.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -205,8 +207,15 @@ impl AllocationState {
     }
 }
 
-/// Evidence coordinates are constructed by the trusted framework binding.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// Evidence coordinates are constructed by the verified framework binding.
+///
+/// Evidence references cannot be reconstructed from serialized caller input:
+///
+/// ```compile_fail
+/// use clustodian::coordination::allocation::EvidenceRef;
+/// let _: EvidenceRef = serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct EvidenceRef {
     scope: Scope,
     revision: RecordRevision,
@@ -228,6 +237,89 @@ pub enum EvidenceDecision {
     CatchUpComplete,
     AssignmentSafe,
     TermInstalled,
+}
+
+/// Immutable evidence envelope supplied by an authenticated framework binding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EvidenceEnvelope {
+    issuer: String,
+    record: String,
+    expires_at_unix_ms: u64,
+    payload: Vec<u8>,
+}
+
+impl EvidenceEnvelope {
+    pub fn new(
+        issuer: impl Into<String>,
+        record: impl Into<String>,
+        expires_at_unix_ms: u64,
+        payload: impl Into<Vec<u8>>,
+    ) -> Result<Self, AuthorityError> {
+        let envelope = Self {
+            issuer: issuer.into(),
+            record: record.into(),
+            expires_at_unix_ms,
+            payload: payload.into(),
+        };
+        if envelope.issuer.is_empty()
+            || envelope.record.is_empty()
+            || envelope.expires_at_unix_ms == 0
+            || envelope.payload.is_empty()
+        {
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        Ok(envelope)
+    }
+
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+    pub fn record(&self) -> &str {
+        &self.record
+    }
+    pub const fn expires_at_unix_ms(&self) -> u64 {
+        self.expires_at_unix_ms
+    }
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+}
+
+/// Claims returned only after a configured verifier validates the envelope.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VerifiedEvidenceClaims {
+    pub scope: Scope,
+    pub revision: RecordRevision,
+    pub term: AssignmentTerm,
+    pub generation: MembershipGeneration,
+    pub allocation: AllocationId,
+    pub store_uuid: String,
+    pub session: SessionId,
+    pub round: String,
+    pub decision: EvidenceDecision,
+    pub protected: BTreeSet<AllocationId>,
+}
+
+/// Framework-owned verifier for signed or otherwise authenticated evidence.
+///
+/// Applications must configure the verifier from their trusted framework
+/// binding; an envelope alone never proves a successful decision.
+pub trait TrustedEvidenceVerifier: Send + Sync {
+    fn issuer(&self) -> &str;
+
+    fn verify<'a>(&'a self, envelope: &'a EvidenceEnvelope) -> EvidenceFuture<'a>;
+}
+
+/// Evidence-bearing operations accepted through the configured verifier.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum EvidenceChange {
+    Bootstrap(StoreBinding),
+    Admit(AllocationId),
+    Assign {
+        allocation: AllocationId,
+        retained: BTreeSet<AllocationId>,
+    },
+    Activate(AllocationId),
 }
 
 impl EvidenceRef {
@@ -278,7 +370,7 @@ impl EvidenceRef {
 }
 
 /// Typed subset proof for assignment; omissions are explicit.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AssignmentProof {
     retained: BTreeSet<AllocationId>,
     evidence: EvidenceRef,
@@ -304,6 +396,15 @@ pub struct Expected {
 }
 
 /// Durable result of one controller-authorized transition.
+///
+/// An election claim from the partition port is not a controller allocation
+/// receipt:
+///
+/// ```compile_fail
+/// use clustodian::coordination::allocation::CommittedChange;
+/// use clustodian::coordination::partition::EpochClaim;
+/// fn mistaken_receipt(claim: EpochClaim) -> CommittedChange { claim }
+/// ```
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CommittedChange {
     pub scope: Scope,
@@ -357,7 +458,7 @@ pub trait AllocationAuthority: Send + Sync {
 }
 
 /// Requested authoritative membership transition.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum Change {
     Bootstrap {
         binding: StoreBinding,

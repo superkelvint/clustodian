@@ -278,6 +278,143 @@ async fn allocation_authority_commits_resolves_retry_and_fences_replaced_control
     drop(replacement_leadership);
 }
 
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_verifies_persists_and_retries_framework_evidence() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AssignmentTerm, EvidenceChange, EvidenceDecision,
+        EvidenceEnvelope, EvidenceFuture, Expected, MembershipGeneration, RecordRevision,
+        Scope as AllocationScope, StoreBinding, TrustedEvidenceVerifier, VerifiedEvidenceClaims,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestVerifier(VerifiedEvidenceClaims);
+    impl TrustedEvidenceVerifier for TestVerifier {
+        fn issuer(&self) -> &str {
+            "test-framework"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            let claims = self.0.clone();
+            Box::pin(async move { Ok(claims) })
+        }
+    }
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("evidence-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let scope = AllocationScope::new(
+        "evidence-cluster-i1",
+        resource("evidence-resource"),
+        "resource-i1",
+        partition("shard-evidence"),
+        "placement-sha256",
+    )
+    .expect("allocation scope");
+    let participant = backend
+        .register(
+            instance("evidence-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant session registered");
+    let binding = StoreBinding::new(
+        AllocationId::new("evidence-allocation").unwrap(),
+        "evidence-store-uuid",
+        instance("evidence-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+    let claims = VerifiedEvidenceClaims {
+        scope: scope.clone(),
+        revision: RecordRevision::new(0),
+        term: AssignmentTerm::new(0),
+        generation: MembershipGeneration::new(0),
+        allocation: binding.allocation.clone(),
+        store_uuid: binding.store_uuid.clone(),
+        session: binding.session,
+        round: String::from("genesis-round-1"),
+        decision: EvidenceDecision::FreshEmptyStore,
+        protected: BTreeSet::new(),
+    };
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .unwrap()
+        .with_evidence_verifier(Arc::new(TestVerifier(claims)))
+        .unwrap();
+    let initial = authority.read(&scope).await.unwrap();
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: clustodian::coordination::allocation::ChangeId::new("genesis-evidence-1").unwrap(),
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let envelope = EvidenceEnvelope::new(
+        "test-framework",
+        "fresh-store-evidence-1",
+        now + 60_000,
+        b"signed-test-evidence".to_vec(),
+    )
+    .unwrap();
+    let change = EvidenceChange::Bootstrap(binding.clone());
+    let expired = EvidenceEnvelope::new(
+        "test-framework",
+        "expired-evidence",
+        now.saturating_sub(1),
+        b"signed-test-evidence".to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        authority
+            .submit_verified(expected.clone(), change.clone(), expired)
+            .await,
+        Err(clustodian::coordination::allocation::AuthorityError::InvalidEvidence)
+    );
+    let committed = authority
+        .submit_verified(expected.clone(), change.clone(), envelope.clone())
+        .await
+        .expect("verified genesis evidence commits on etcd");
+    assert_eq!(committed.primary, Some(binding.allocation.clone()));
+    assert_eq!(committed.protected, BTreeSet::from([binding.allocation]));
+    assert_eq!(
+        authority
+            .submit_verified(expected.clone(), change.clone(), envelope)
+            .await
+            .expect("same evidence and change resolve idempotently"),
+        committed
+    );
+    let conflicting_replay = EvidenceEnvelope::new(
+        "test-framework",
+        "fresh-store-evidence-1",
+        now + 60_000,
+        b"different-payload".to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        authority
+            .submit_verified(expected, change, conflicting_replay)
+            .await,
+        Err(clustodian::coordination::allocation::AuthorityError::Conflict)
+    );
+}
+
 #[tokio::test]
 async fn public_cluster_facade_rejects_invalid_configuration_before_connecting() {
     let invalid_configs = [
