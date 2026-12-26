@@ -245,11 +245,17 @@ impl EtcdFixture {
                     }
                 }
             }
-            if let Ok(backend) = EtcdCoordination::connect(EtcdCoordinationConfig {
-                endpoint: self.endpoint.clone(),
-                prefix: prefix.to_owned(),
-                cluster: cluster.to_owned(),
-            })
+            let endpoints = self
+                .endpoint
+                .split(',')
+                .map(str::trim)
+                .filter(|endpoint| !endpoint.is_empty())
+                .collect::<Vec<_>>();
+            if let Ok(backend) = EtcdCoordination::connect_endpoints(
+                endpoints,
+                prefix.to_owned(),
+                cluster.to_owned(),
+            )
             .await
             {
                 if backend.get_metadata("readiness-probe").await.is_ok() {

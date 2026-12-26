@@ -20,6 +20,7 @@ Passed on this checkpoint:
 - `cargo test --lib --features controller-assigned` — 152 passed, including permanent allocation ID retirement.
 - `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --test etcd_runtime --features controller-assigned -- --test-threads=1` — 67 passed against etcd 3.7.5.
 - `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --test etcd_runtime --features controller-assigned allocation_authority_commits_resolves_retry_and_fences_replaced_controller -- --nocapture` — named C05 live test passed against a disposable single-member etcd 3.7.5 process. It checks active process sessions, exact state revision, durable receipt resolution, changed-content conflict, and a replacement controller fencing the old authority.
+- The same named C05 test passed against a disposable three-member etcd 3.7.5 cluster using `CLUSTODIAN_ETCD_TEST_ENDPOINT='http://127.0.0.1:23801,http://127.0.0.1:23802,http://127.0.0.1:23803'`. The integration fixture accepts an endpoint list and the test passed its full controller replacement and state assertions through that cluster.
 
 The workspace ran out of disk during an earlier debug-symbol-heavy test build. After cleaning generated artifacts and using debug-disabled profiles, the live ZooKeeper tests below passed.
 
