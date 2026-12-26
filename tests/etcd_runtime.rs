@@ -580,6 +580,246 @@ async fn controller_runtime_scopes_allocation_worker_to_leadership() {
     );
 }
 
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_exclusion_and_promotion_race_on_one_expected_revision() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AllocationState, AssignmentTerm, Change, ChangeId,
+        EvidenceChange, EvidenceDecision, EvidenceEnvelope, EvidenceFuture, Expected,
+        MembershipGeneration, RecordRevision, Scope as AllocationScope, StoreBinding,
+        TrustedEvidenceVerifier, VerifiedEvidenceClaims,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+    use std::sync::Mutex as StdMutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct MutableVerifier(Arc<StdMutex<VerifiedEvidenceClaims>>);
+    impl TrustedEvidenceVerifier for MutableVerifier {
+        fn issuer(&self) -> &str {
+            "race-framework"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            let claims = self.0.lock().unwrap().clone();
+            Box::pin(async move { Ok(claims) })
+        }
+    }
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("membership-race-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let scope = AllocationScope::new(
+        "membership-race-cluster",
+        resource("membership-race-resource"),
+        "resource-i1",
+        partition("race-shard"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let mut participants = Vec::new();
+    let mut bindings = Vec::new();
+    for name in ["race-a", "race-b", "race-c"] {
+        let participant = backend
+            .register(
+                instance(name),
+                RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+            )
+            .await
+            .expect("participant session registered");
+        bindings.push(
+            StoreBinding::new(
+                AllocationId::new(format!("allocation-{name}")).unwrap(),
+                format!("store-{name}"),
+                instance(name),
+                participant.session_id(),
+            )
+            .unwrap(),
+        );
+        participants.push(participant);
+    }
+    let binding_a = bindings[0].clone();
+    let claims = Arc::new(StdMutex::new(VerifiedEvidenceClaims {
+        scope: scope.clone(),
+        revision: RecordRevision::new(0),
+        term: AssignmentTerm::new(0),
+        generation: MembershipGeneration::new(0),
+        allocation: binding_a.allocation.clone(),
+        store_uuid: binding_a.store_uuid.clone(),
+        session: binding_a.session,
+        round: String::from("genesis"),
+        decision: EvidenceDecision::FreshEmptyStore,
+        protected: BTreeSet::new(),
+    }));
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .unwrap()
+        .with_evidence_verifier(Arc::new(MutableVerifier(claims.clone())))
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let envelope = |record: &str| {
+        EvidenceEnvelope::new(
+            "race-framework",
+            record,
+            now + 120_000,
+            record.as_bytes().to_vec(),
+        )
+        .unwrap()
+    };
+    let expected = |state: &AllocationState, change: &str| Expected {
+        scope: state.scope.clone(),
+        revision: state.revision,
+        term: state.term,
+        generation: state.generation,
+        change: ChangeId::new(change).unwrap(),
+    };
+    let set_claims = |state: &AllocationState,
+                      binding: &StoreBinding,
+                      decision: EvidenceDecision,
+                      round: &str| {
+        *claims.lock().unwrap() = VerifiedEvidenceClaims {
+            scope: state.scope.clone(),
+            revision: state.revision,
+            term: state.term,
+            generation: state.generation,
+            allocation: binding.allocation.clone(),
+            store_uuid: binding.store_uuid.clone(),
+            session: binding.session,
+            round: round.to_owned(),
+            decision,
+            protected: state.protected.clone(),
+        };
+    };
+
+    let initial = authority.read(&scope).await.unwrap();
+    authority
+        .submit_verified(
+            expected(&initial, "race-bootstrap"),
+            EvidenceChange::Bootstrap(binding_a.clone()),
+            envelope("race-bootstrap-proof"),
+        )
+        .await
+        .expect("genesis evidence bootstraps primary A");
+    let preparing_a = authority.read(&scope).await.unwrap();
+    set_claims(
+        &preparing_a,
+        &binding_a,
+        EvidenceDecision::TermInstalled,
+        "activate-a",
+    );
+    authority
+        .submit_verified(
+            expected(&preparing_a, "race-activate-a"),
+            EvidenceChange::Activate(binding_a.allocation.clone()),
+            envelope("race-activate-proof"),
+        )
+        .await
+        .expect("primary A activated");
+
+    for index in [1, 2] {
+        let current = authority.read(&scope).await.unwrap();
+        authority
+            .submit(
+                expected(&current, &format!("race-add-{index}")),
+                Change::AddRecovering(bindings[index].clone()),
+            )
+            .await
+            .expect("recovering copy recorded");
+    }
+    for (index, name) in [(1, "b"), (2, "c")] {
+        let current = authority.read(&scope).await.unwrap();
+        set_claims(
+            &current,
+            &bindings[index],
+            EvidenceDecision::CatchUpComplete,
+            &format!("catch-up-{name}"),
+        );
+        authority
+            .submit_verified(
+                expected(&current, &format!("race-admit-{name}")),
+                EvidenceChange::Admit(bindings[index].allocation.clone()),
+                envelope(&format!("race-admit-proof-{name}")),
+            )
+            .await
+            .expect("verified copy admitted");
+    }
+    let race_state = authority.read(&scope).await.unwrap();
+    assert_eq!(race_state.primary, Some(binding_a.allocation.clone()));
+    assert_eq!(race_state.protected.len(), 3);
+    set_claims(
+        &race_state,
+        &bindings[1],
+        EvidenceDecision::AssignmentSafe,
+        "promotion-b",
+    );
+
+    let remove_c = BTreeSet::from([bindings[2].allocation.clone()]);
+    let retain_b_only = BTreeSet::from([bindings[1].allocation.clone()]);
+    let (exclusion, promotion) = tokio::join!(
+        authority.submit(
+            expected(&race_state, "race-exclude-c"),
+            Change::Exclude {
+                requester: binding_a.allocation.clone(),
+                session: binding_a.session,
+                remove: remove_c,
+            },
+        ),
+        authority.submit_verified(
+            expected(&race_state, "race-promote-b"),
+            EvidenceChange::Assign {
+                allocation: bindings[1].allocation.clone(),
+                retained: retain_b_only,
+            },
+            envelope("race-promote-proof-b"),
+        ),
+    );
+    assert_ne!(exclusion.is_ok(), promotion.is_ok());
+    assert!(
+        matches!(
+            &exclusion,
+            Err(clustodian::coordination::allocation::AuthorityError::StaleExpected)
+        ) || matches!(
+            &promotion,
+            Err(clustodian::coordination::allocation::AuthorityError::StaleExpected)
+        ),
+        "the losing expected revision must be rejected: exclusion={exclusion:?}, promotion={promotion:?}"
+    );
+    let final_state = authority.read(&scope).await.unwrap();
+    if exclusion.is_ok() {
+        assert_eq!(final_state.primary, Some(binding_a.allocation));
+        assert_eq!(
+            final_state.protected,
+            BTreeSet::from([
+                bindings[0].allocation.clone(),
+                bindings[1].allocation.clone()
+            ])
+        );
+    } else {
+        assert_eq!(final_state.primary, Some(bindings[1].allocation.clone()));
+        assert_eq!(
+            final_state.phase,
+            clustodian::coordination::allocation::Phase::Preparing
+        );
+        assert_eq!(
+            final_state.protected,
+            BTreeSet::from([bindings[1].allocation.clone()])
+        );
+    }
+}
+
 #[cfg(all(feature = "controller-assigned", feature = "m13-failpoints"))]
 #[tokio::test]
 async fn allocation_authority_resolves_ambiguous_commit_once() {

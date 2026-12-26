@@ -316,7 +316,12 @@ impl AllocationAuthority for EtcdAllocationAuthority {
 
             let (state, current_mod_revision) = self.read_raw(&expected.scope).await?;
             let validated = validate_transition(&state, &expected, &change)
-                .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+                .map_err(|error| match error {
+                    crate::coordination::allocation::Error::StaleExpected => {
+                        AuthorityError::StaleExpected
+                    }
+                    error => AuthorityError::InvalidTransition(error.to_string()),
+                })?;
             let key = self.state_key(&expected.scope);
             let outcome_key = self.outcome_key(&expected.scope, &expected.change);
             let mut next = validated.next;
