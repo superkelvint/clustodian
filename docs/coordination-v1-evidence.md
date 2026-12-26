@@ -17,10 +17,13 @@ Passed on this checkpoint:
 - `cargo check --no-default-features --features zookeeper`
 - `cargo check`
 - `cargo check --features 'controller-assigned zookeeper'`
-- `cargo test --lib --features controller-assigned` — 151 passed.
-- `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --test etcd_runtime --features controller-assigned` — 66 passed against etcd 3.7.5.
+- `cargo test --lib --features controller-assigned` — 152 passed, including permanent allocation ID retirement.
+- `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --test etcd_runtime --features controller-assigned -- --test-threads=1` — 67 passed against etcd 3.7.5.
+- `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --test etcd_runtime --features controller-assigned allocation_authority_commits_resolves_retry_and_fences_replaced_controller -- --nocapture` — named C05 live test passed against a disposable single-member etcd 3.7.5 process. It checks active process sessions, exact state revision, durable receipt resolution, changed-content conflict, and a replacement controller fencing the old authority.
 
 The workspace ran out of disk during an earlier debug-symbol-heavy test build. After cleaning generated artifacts and using debug-disabled profiles, the live ZooKeeper tests below passed.
+
+One unconstrained parallel run of the existing etcd suite had a timeout in `public_facade_participant_runs_resource_handler_lifecycle`; that test passed by itself and the complete 67-test suite passed with one test thread.
 
 ## Live ZooKeeper evidence
 
@@ -45,7 +48,8 @@ Both named live tests passed on ZooKeeper 3.9.3. The client contract verifies mu
 
 ## Outstanding acceptance work
 
-- Implement the C05 etcd allocation-authority transaction adapter, controller ownership boundary, durable change outcomes, and actual controller failover conformance.
+- Finish the trusted framework evidence verifier and wire the controller reconciliation worker. The etcd adapter atomically stores allocation state and durable change outcomes behind controller lease, participant session, and record-revision comparisons, but evidence admission/assignment has not been exercised end to end.
+- Add actual allocation-authority failover tests against a disposable multi-member etcd ensemble, plus ambiguous commit, stale evidence and replay cases.
 - Close C02 gaps for unique non-reused guard/incarnation lifecycle, per-attempt registration witnesses, predecessor watches and race/ambiguous-completion fault tests.
-- Run the default live etcd regression suite again on the same final source revision and complete the named C04/C06 fault cases.
+- Complete the remaining named C04/C06 fault cases, including storage replacement and controller crash around commit.
 - Record the final immutable source revision and fixture digest in the upstream handoff. No SearchKernel dependency or application was changed here.

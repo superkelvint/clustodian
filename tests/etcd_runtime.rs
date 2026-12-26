@@ -123,6 +123,161 @@ async fn coordination_connection_rejects_invalid_inputs_before_network() {
     }
 }
 
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_commits_resolves_retry_and_fences_replaced_controller() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, Change, ChangeId, Expected, Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .expect("live controller authority accepted");
+    let scope = AllocationScope::new(
+        "allocation-cluster-i1",
+        resource("allocation-resource"),
+        "resource-i1",
+        partition("shard-1"),
+        "placement-sha256",
+    )
+    .expect("allocation scope");
+    let participant_a = backend
+        .register(
+            instance("node-a"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("allocation process registered");
+    let initial = authority.read(&scope).await.expect("unassigned state");
+    let change_id = ChangeId::new("add-recovering-copy").expect("change ID");
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: change_id.clone(),
+    };
+    let binding = StoreBinding::new(
+        clustodian::coordination::allocation::AllocationId::new("allocation-a").unwrap(),
+        "store-uuid-a",
+        instance("node-a"),
+        participant_a.session_id(),
+    )
+    .expect("store binding");
+    let committed = authority
+        .submit(expected.clone(), Change::AddRecovering(binding))
+        .await
+        .expect("controller-fenced change committed");
+    assert!(committed.revision.value() > initial.revision.value());
+    assert_eq!(committed.generation, initial.generation);
+    assert_eq!(
+        authority.resolve(&scope, &change_id).await.unwrap(),
+        clustodian::coordination::allocation::Resolution::Applied(committed.clone())
+    );
+    assert_eq!(
+        authority
+            .submit(
+                expected.clone(),
+                Change::AddRecovering(
+                    StoreBinding::new(
+                        clustodian::coordination::allocation::AllocationId::new("allocation-a",)
+                            .unwrap(),
+                        "store-uuid-a",
+                        instance("node-a"),
+                        participant_a.session_id(),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("same request resolves without a second commit"),
+        committed
+    );
+    let changed_retry = Change::AddRecovering(
+        StoreBinding::new(
+            clustodian::coordination::allocation::AllocationId::new("allocation-b").unwrap(),
+            "store-uuid-b",
+            instance("node-b"),
+            SessionId::from_wire_value(72),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        authority.submit(expected, changed_retry).await,
+        Err(clustodian::coordination::allocation::AuthorityError::Conflict)
+    );
+    let current = authority
+        .read(&scope)
+        .await
+        .expect("read committed allocation");
+    assert!(current
+        .recovering
+        .iter()
+        .any(|id| id.as_str() == "allocation-a"));
+    assert_eq!(current.revision, committed.revision);
+
+    drop(leadership);
+    let replacement_election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-controller-b"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("replacement election configured");
+    let replacement_leadership = replacement_election
+        .acquire()
+        .await
+        .expect("replacement controller acquires after lease expiry");
+    let participant_b = backend
+        .register(
+            instance("node-b"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("second allocation process registered");
+    let stale_expected = Expected {
+        scope: scope.clone(),
+        revision: current.revision,
+        term: current.term,
+        generation: current.generation,
+        change: ChangeId::new("stale-controller-change").unwrap(),
+    };
+    let stale_change = Change::AddRecovering(
+        StoreBinding::new(
+            clustodian::coordination::allocation::AllocationId::new("allocation-b").unwrap(),
+            "store-uuid-b",
+            instance("node-b"),
+            participant_b.session_id(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        authority.submit(stale_expected, stale_change).await,
+        Err(clustodian::coordination::allocation::AuthorityError::StaleExpected)
+    );
+    let after_rejection = authority.read(&scope).await.unwrap();
+    assert_eq!(after_rejection.recovering.len(), 1);
+    drop(replacement_leadership);
+}
+
 #[tokio::test]
 async fn public_cluster_facade_rejects_invalid_configuration_before_connecting() {
     let invalid_configs = [

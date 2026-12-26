@@ -2,6 +2,7 @@
 //! authority. This module contains no etcd transport or evidence verifier.
 
 use crate::model::{InstanceId, PartitionId, ResourceId, SessionId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
@@ -11,7 +12,7 @@ pub type AllocationFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, AuthorityError>> + Send + 'a>>;
 
 /// Immutable incarnation and placement boundary for one allocation record.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Scope {
     cluster_incarnation: String,
     resource: ResourceId,
@@ -43,10 +44,26 @@ impl Scope {
         }
         Ok(scope)
     }
+
+    pub fn cluster_incarnation(&self) -> &str {
+        &self.cluster_incarnation
+    }
+    pub fn resource(&self) -> &ResourceId {
+        &self.resource
+    }
+    pub fn resource_incarnation(&self) -> &str {
+        &self.resource_incarnation
+    }
+    pub fn partition(&self) -> &PartitionId {
+        &self.partition
+    }
+    pub fn placement_digest(&self) -> &str {
+        &self.placement_digest
+    }
 }
 
 /// Permanent identity for one stored copy. Retired IDs are never reused.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct AllocationId(String);
 
 impl AllocationId {
@@ -63,7 +80,7 @@ impl AllocationId {
 }
 
 /// Stable store and current process binding for an allocation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StoreBinding {
     pub allocation: AllocationId,
     pub store_uuid: String,
@@ -91,7 +108,9 @@ impl StoreBinding {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
 pub struct RecordRevision(u64);
 
 impl RecordRevision {
@@ -103,7 +122,7 @@ impl RecordRevision {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct AssignmentTerm(u64);
 
 impl AssignmentTerm {
@@ -115,7 +134,7 @@ impl AssignmentTerm {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct MembershipGeneration(u64);
 
 impl MembershipGeneration {
@@ -127,7 +146,7 @@ impl MembershipGeneration {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ChangeId(String);
 
 impl ChangeId {
@@ -138,9 +157,13 @@ impl ChangeId {
         }
         Ok(Self(value))
     }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Phase {
     Unassigned,
     Preparing,
@@ -149,9 +172,10 @@ pub enum Phase {
 }
 
 /// Authoritative allocation and protected membership state.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AllocationState {
     pub scope: Scope,
+    #[serde(skip)]
     pub revision: RecordRevision,
     pub term: AssignmentTerm,
     pub generation: MembershipGeneration,
@@ -159,6 +183,8 @@ pub struct AllocationState {
     pub copies: BTreeMap<AllocationId, StoreBinding>,
     pub protected: BTreeSet<AllocationId>,
     pub recovering: BTreeSet<AllocationId>,
+    #[serde(default)]
+    pub retired: BTreeSet<AllocationId>,
     pub phase: Phase,
 }
 
@@ -173,13 +199,14 @@ impl AllocationState {
             copies: BTreeMap::new(),
             protected: BTreeSet::new(),
             recovering: BTreeSet::new(),
+            retired: BTreeSet::new(),
             phase: Phase::Unassigned,
         }
     }
 }
 
 /// Evidence coordinates are constructed by the trusted framework binding.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EvidenceRef {
     scope: Scope,
     revision: RecordRevision,
@@ -192,9 +219,10 @@ pub struct EvidenceRef {
     decision: EvidenceDecision,
     protected: BTreeSet<AllocationId>,
     record: String,
+    record_revision: RecordRevision,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum EvidenceDecision {
     FreshEmptyStore,
     CatchUpComplete,
@@ -215,8 +243,13 @@ impl EvidenceRef {
         decision: EvidenceDecision,
         protected: BTreeSet<AllocationId>,
         record: String,
+        record_revision: RecordRevision,
     ) -> Result<Self, Error> {
-        if record.is_empty() || store_uuid.is_empty() || round.is_empty() {
+        if record.is_empty()
+            || store_uuid.is_empty()
+            || round.is_empty()
+            || record_revision.value() == 0
+        {
             return Err(Error::InvalidIdentity);
         }
         Ok(Self {
@@ -231,12 +264,21 @@ impl EvidenceRef {
             decision,
             protected,
             record,
+            record_revision,
         })
+    }
+
+    pub(crate) fn record(&self) -> &str {
+        &self.record
+    }
+
+    pub(crate) const fn record_revision(&self) -> RecordRevision {
+        self.record_revision
     }
 }
 
 /// Typed subset proof for assignment; omissions are explicit.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AssignmentProof {
     retained: BTreeSet<AllocationId>,
     evidence: EvidenceRef,
@@ -246,9 +288,13 @@ impl AssignmentProof {
     pub(crate) fn verified(retained: BTreeSet<AllocationId>, evidence: EvidenceRef) -> Self {
         Self { retained, evidence }
     }
+
+    pub(crate) fn evidence(&self) -> &EvidenceRef {
+        &self.evidence
+    }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Expected {
     pub scope: Scope,
     pub revision: RecordRevision,
@@ -258,7 +304,7 @@ pub struct Expected {
 }
 
 /// Durable result of one controller-authorized transition.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CommittedChange {
     pub scope: Scope,
     pub change: ChangeId,
@@ -266,29 +312,31 @@ pub struct CommittedChange {
     pub old_generation: MembershipGeneration,
     pub generation: MembershipGeneration,
     pub term: AssignmentTerm,
+    #[serde(skip)]
     pub revision: RecordRevision,
     pub primary: Option<AllocationId>,
     pub protected: BTreeSet<AllocationId>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Resolution {
     Applied(CommittedChange),
     Rejected(String),
     Unknown,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Invalidation {
     pub generation: MembershipGeneration,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum AuthorityError {
     Unavailable,
     StaleExpected,
     Conflict,
     UnknownCompletion,
+    InvalidEvidence,
     InvalidTransition(String),
 }
 
@@ -309,7 +357,7 @@ pub trait AllocationAuthority: Send + Sync {
 }
 
 /// Requested authoritative membership transition.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Change {
     Bootstrap {
         binding: StoreBinding,
@@ -337,7 +385,7 @@ pub enum Change {
 }
 
 /// Purely validated next state. The etcd adapter must commit this with CAS.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ValidatedChange {
     pub next: AllocationState,
     pub membership_changed: bool,
@@ -399,6 +447,7 @@ pub fn validate_transition(
                 || !state.copies.is_empty()
                 || !state.protected.is_empty()
                 || !state.recovering.is_empty()
+                || !state.retired.is_empty()
             {
                 return Err(Error::InvalidTransition(
                     "bootstrap is allowed only for a new empty allocation record",
@@ -415,7 +464,10 @@ pub fn validate_transition(
         }
         Change::AddRecovering(binding) => {
             let id = &binding.allocation;
-            if state.copies.contains_key(id) || state.recovering.contains(id) {
+            if state.copies.contains_key(id)
+                || state.recovering.contains(id)
+                || state.retired.contains(id)
+            {
                 return Err(Error::InvalidTransition("allocation already exists"));
             }
             next.copies.insert(id.clone(), binding.clone());
@@ -522,6 +574,7 @@ pub fn validate_transition(
             if next.copies.remove(allocation).is_none() {
                 return Err(Error::InvalidTransition("unknown allocation"));
             }
+            next.retired.insert(allocation.clone());
             false
         }
     };
@@ -594,6 +647,9 @@ fn validate_state(state: &AllocationState) -> Result<(), Error> {
         || !state.protected.is_subset(&copy_ids)
         || !state.recovering.is_subset(&copy_ids)
         || !state.protected.is_disjoint(&state.recovering)
+        || !state.retired.is_disjoint(&copy_ids)
+        || !state.retired.is_disjoint(&state.protected)
+        || !state.retired.is_disjoint(&state.recovering)
     {
         return Err(Error::InvalidTransition(
             "allocation state has inconsistent membership",
@@ -674,6 +730,7 @@ mod tests {
             decision,
             state.protected.clone(),
             format!("evidence-{}", allocation.as_str()),
+            RecordRevision::new(1),
         )
         .unwrap()
     }
@@ -725,6 +782,34 @@ mod tests {
             validate_transition(&state, &stale, &Change::AddRecovering(binding("a", 1))),
             Err(Error::StaleExpected)
         );
+    }
+
+    #[test]
+    fn retired_allocation_identity_cannot_be_reused() {
+        let mut state = AllocationState::unassigned(scope());
+        let primary = binding("primary", 1);
+        let retired = binding("retired", 2);
+        state.primary = Some(primary.allocation.clone());
+        state.protected.insert(primary.allocation.clone());
+        state.copies.insert(primary.allocation.clone(), primary);
+        state.copies.insert(retired.allocation.clone(), retired);
+        state.phase = Phase::Active;
+        let retired_state = validate_transition(
+            &state,
+            &expected(&state, "retire-copy"),
+            &Change::Retire(id("retired")),
+        )
+        .unwrap()
+        .next;
+        assert!(retired_state.retired.contains(&id("retired")));
+        assert!(matches!(
+            validate_transition(
+                &retired_state,
+                &expected(&retired_state, "reuse-copy"),
+                &Change::AddRecovering(binding("retired", 3)),
+            ),
+            Err(Error::InvalidTransition(_))
+        ));
     }
 
     #[test]
@@ -802,6 +887,7 @@ mod tests {
             EvidenceDecision::FreshEmptyStore,
             BTreeSet::new(),
             "fresh-proof".into(),
+            RecordRevision::new(1),
         )
         .unwrap();
         let next = validate_transition(

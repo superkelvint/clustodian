@@ -1,5 +1,7 @@
 //! Concrete etcd coordination backend.
 
+#[cfg(feature = "controller-assigned")]
+mod allocation;
 mod metadata;
 mod session;
 mod watch;
@@ -13,6 +15,9 @@ use etcd_client::Client;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
+
+#[cfg(feature = "controller-assigned")]
+pub use allocation::EtcdAllocationAuthority;
 
 /// Connection settings for one isolated etcd coordination namespace.
 #[derive(Clone, Debug, Eq, PartialEq)]
