@@ -580,6 +580,109 @@ async fn controller_runtime_scopes_allocation_worker_to_leadership() {
     );
 }
 
+#[cfg(all(feature = "controller-assigned", feature = "m13-failpoints"))]
+#[tokio::test]
+async fn allocation_authority_resolves_ambiguous_commit_once() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AuthorityError, Change, ChangeId, Expected,
+        Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("ambiguous-allocation-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "ambiguous-cluster-i1",
+        resource("ambiguous-resource"),
+        "resource-i1",
+        partition("shard-ambiguous"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let participant = backend
+        .register(
+            instance("ambiguous-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant session registered");
+    let binding = StoreBinding::new(
+        AllocationId::new("ambiguous-copy").unwrap(),
+        "ambiguous-store-uuid",
+        instance("ambiguous-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+    let initial = authority.read(&scope).await.unwrap();
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: ChangeId::new("ambiguous-change-1").unwrap(),
+    };
+    fail::cfg("controller_allocation_before_txn", "return(before)").unwrap();
+    assert_eq!(
+        authority
+            .submit(expected.clone(), Change::AddRecovering(binding.clone()))
+            .await,
+        Err(AuthorityError::Unavailable)
+    );
+    fail::remove("controller_allocation_before_txn");
+    assert!(authority.read(&scope).await.unwrap().copies.is_empty());
+
+    fail::cfg("controller_allocation_after_txn", "return(after)").unwrap();
+    assert_eq!(
+        authority
+            .submit(expected.clone(), Change::AddRecovering(binding.clone()))
+            .await,
+        Err(AuthorityError::UnknownCompletion)
+    );
+    fail::remove("controller_allocation_after_txn");
+    let applied = match authority.resolve(&scope, &expected.change).await.unwrap() {
+        clustodian::coordination::allocation::Resolution::Applied(receipt) => receipt,
+        other => panic!("expected durable applied receipt, got {other:?}"),
+    };
+    assert_eq!(
+        authority
+            .submit(expected.clone(), Change::AddRecovering(binding))
+            .await
+            .expect("retry returns the original receipt"),
+        applied
+    );
+    assert_eq!(
+        authority
+            .submit(
+                expected,
+                Change::AddRecovering(
+                    StoreBinding::new(
+                        AllocationId::new("different-copy").unwrap(),
+                        "different-store-uuid",
+                        instance("different-node"),
+                        SessionId::from_wire_value(990),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .await,
+        Err(AuthorityError::Conflict)
+    );
+}
+
 #[tokio::test]
 async fn public_cluster_facade_rejects_invalid_configuration_before_connecting() {
     let invalid_configs = [

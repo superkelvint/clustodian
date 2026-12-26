@@ -26,6 +26,7 @@ Passed on this checkpoint:
 - The evidence test now routes requests through `ControllerAllocationWorker`, which owns the lease-fenced authority and returns committed receipts over a bounded channel. The named live test passed again after this worker wiring.
 - The current owner-loss implementation and worker path passed the full 69-test sequential etcd runtime suite; the model test also verifies that pre-loss assignment evidence cannot promote a returning copy.
 - `controller_runtime_scopes_allocation_worker_to_leadership` passed against live etcd. It checks that the runtime delivers a worker handle after leadership, accepts a request under that lease, and closes the worker when leadership shuts down.
+- `allocation_authority_resolves_ambiguous_commit_once` passed with `m13-failpoints` against both the local live etcd fixture and the disposable three-member cluster. A pre-transaction injected return leaves state unchanged; a post-transaction return reports `UnknownCompletion`, resolves to one durable receipt, returns that receipt on retry, and conflicts on changed content.
 
 The workspace ran out of disk during an earlier debug-symbol-heavy test build. After cleaning generated artifacts and using debug-disabled profiles, the live ZooKeeper tests below passed.
 
@@ -54,8 +55,8 @@ Both named live tests passed on ZooKeeper 3.9.3. Scope descriptor, epoch and gua
 
 ## Outstanding acceptance work
 
-- Wire the trusted verifier to the SearchKernel framework binding and connect the request-driven worker to `ControllerRuntime` reconciliation. Clustodian now accepts immutable envelopes through a configured verifier, checks issuer/expiry and exact allocation claims, persists each envelope before transition, and atomically compares/consumes its exact backend revision. The live test above validates the port with test claims only; application evidence has not been exercised.
+- Wire the trusted verifier to the SearchKernel framework binding. Clustodian now accepts immutable envelopes through a configured verifier, checks issuer/expiry and exact allocation claims, persists each envelope before transition, and atomically compares/consumes its exact backend revision. The live test above validates the port with test claims only; application evidence has not been exercised.
 - Add controller-crash-before/after-commit and stale-evidence cases against a disposable multi-member etcd ensemble. The existing multi-member test covers controller replacement and the evidence test covers expiry and conflicting record replay on a single-member backend.
 - Close C02 gaps for cluster-wide non-reused guard/incarnation lifecycle and race/ambiguous-completion fault tests. Candidate-node watches are now in place. Current per-scope tombstones are persistent and external to the election parent, but deletion of the entire configured namespace is outside the provider's control.
-- Complete the remaining named C04/C06 fault cases, including storage replacement, controller crash around commit, concurrent exclusion/promotion, and resnapshot after lost watches.
+- Complete the remaining named C04/C06 fault cases, including storage replacement, actual controller process death around commit, concurrent exclusion/promotion, and resnapshot after lost watches. Before/after-transaction return injection and durable ambiguity resolution are covered; process death is not.
 - Record the final immutable source revision and fixture digest in the upstream handoff. No SearchKernel dependency or application was changed here.
