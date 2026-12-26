@@ -1204,6 +1204,24 @@ impl PartitionCoordination for ZookeeperCoordination {
                 .list_and_watch_children(&paths.ready)
                 .await
                 .map_err(map_read_error)?;
+            let mut candidate_watches = tokio::task::JoinSet::new();
+            for candidate in &after.election_order {
+                match self
+                    .client
+                    .get_and_watch_data(&candidate.candidate_path)
+                    .await
+                {
+                    Ok((_, _, watch)) => {
+                        candidate_watches.spawn(async move { watch.changed().await });
+                    }
+                    Err(zookeeper_client::Error::NoNode) => {
+                        return Ok(Invalidation {
+                            generation: self.bump_invalidation()?,
+                        });
+                    }
+                    Err(error) => return Err(map_read_error(error)),
+                }
+            }
             let current = self.observe(&after.scope).await?;
             let names_changed = children.len() != after.election_order.len()
                 || after.election_order.iter().any(|candidate| {
@@ -1230,6 +1248,7 @@ impl PartitionCoordination for ZookeeperCoordination {
             }
             tokio::select! {
                 _ = child_watch.changed() => {},
+                Some(_) = candidate_watches.join_next(), if !candidate_watches.is_empty() => {},
                 _ = epoch_watch.changed() => {},
                 _ = guard_watch.changed() => {},
                 _ = ready_watch.changed() => {},
