@@ -9,37 +9,47 @@ extern crate shuttle_tokio as tokio;
 #[cfg(not(all(feature = "shuttle", test)))]
 extern crate tokio;
 
+#[cfg(feature = "etcd-runtime")]
 pub mod admin;
+#[cfg(feature = "etcd-runtime")]
 mod cluster;
 pub mod controller;
 pub mod coordination;
+#[cfg(feature = "etcd-runtime")]
 pub mod election;
 pub mod model;
 pub mod observability;
+#[cfg(feature = "etcd-runtime")]
 pub mod observe;
+#[cfg(feature = "etcd-runtime")]
 pub mod participant;
 pub mod rebalance;
 pub mod routing;
+#[cfg(feature = "etcd-runtime")]
 pub mod runtime;
 pub mod transition;
 
+#[cfg(feature = "etcd-runtime")]
 pub use cluster::{
     Admin, ApplicationError, Cluster, ClusterConfig, ClusterSpec, ConfigError, ControllerBuilder,
     InstanceSpec, ParticipantBuilder, Placement, PlacementBuilder, ResourceSpec, StateModel,
     Topology, TransitionLimit, TransitionType,
 };
+#[cfg(feature = "etcd-runtime")]
 pub use coordination::etcd::{EtcdConnectionOptions, EtcdCoordinationConfig};
 pub use observability::{RuntimeEvent, RuntimeEventHook};
+#[cfg(feature = "etcd-runtime")]
 pub use observe::{Observer, Snapshot};
+#[cfg(feature = "etcd-runtime")]
 pub use participant::{
     CancellationToken, ResourceHandler, ResourceState, ResourceTransition, TransitionAttemptId,
     TransitionContext, TransitionError,
 };
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(all(test, feature = "shuttle", feature = "etcd-runtime"))]
 mod shuttle_tests;
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(all(test, not(feature = "shuttle"), feature = "etcd-runtime"))]
 pub(crate) mod participant_test_support;
 
 #[cfg(feature = "m13-failpoints")]

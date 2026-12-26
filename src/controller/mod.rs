@@ -4,6 +4,7 @@ mod intermediate_state;
 mod message_generation;
 mod message_selection;
 mod message_throttle;
+#[cfg(feature = "etcd-runtime")]
 mod runtime;
 
 pub use intermediate_state::IntermediateState;
@@ -14,5 +15,7 @@ pub use message_throttle::{
     OperationalPendingTransition, RebalanceType, ResourceTransitionInput,
     StateTransitionThrottleConfig, ThrottleScope,
 };
+#[cfg(feature = "etcd-runtime")]
 pub(crate) use runtime::LeaderRunResult;
+#[cfg(feature = "etcd-runtime")]
 pub use runtime::{ControllerReconciler, ControllerRuntimeError, PublishedTransition};
