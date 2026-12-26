@@ -1,0 +1,689 @@
+//! Domain types and pure transition checks for controller-assigned allocation
+//! authority. This module contains no etcd transport or evidence verifier.
+
+use crate::model::{InstanceId, PartitionId, ResourceId, SessionId};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+pub type AllocationFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, AuthorityError>> + Send + 'a>>;
+
+/// Immutable incarnation and placement boundary for one allocation record.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Scope {
+    cluster_incarnation: String,
+    resource: ResourceId,
+    resource_incarnation: String,
+    partition: PartitionId,
+    placement_digest: String,
+}
+
+impl Scope {
+    pub fn new(
+        cluster_incarnation: impl Into<String>,
+        resource: ResourceId,
+        resource_incarnation: impl Into<String>,
+        partition: PartitionId,
+        placement_digest: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let scope = Self {
+            cluster_incarnation: cluster_incarnation.into(),
+            resource,
+            resource_incarnation: resource_incarnation.into(),
+            partition,
+            placement_digest: placement_digest.into(),
+        };
+        if scope.cluster_incarnation.is_empty()
+            || scope.resource_incarnation.is_empty()
+            || scope.placement_digest.is_empty()
+        {
+            return Err(Error::InvalidScope);
+        }
+        Ok(scope)
+    }
+}
+
+/// Permanent identity for one stored copy. Retired IDs are never reused.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct AllocationId(String);
+
+impl AllocationId {
+    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(Self(value))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Stable store and current process binding for an allocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoreBinding {
+    pub allocation: AllocationId,
+    pub store_uuid: String,
+    pub node: InstanceId,
+    pub session: SessionId,
+}
+
+impl StoreBinding {
+    pub fn new(
+        allocation: AllocationId,
+        store_uuid: impl Into<String>,
+        node: InstanceId,
+        session: SessionId,
+    ) -> Result<Self, Error> {
+        let store_uuid = store_uuid.into();
+        if store_uuid.is_empty() {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(Self {
+            allocation,
+            store_uuid,
+            node,
+            session,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RecordRevision(u64);
+
+impl RecordRevision {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct AssignmentTerm(u64);
+
+impl AssignmentTerm {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct MembershipGeneration(u64);
+
+impl MembershipGeneration {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ChangeId(String);
+
+impl ChangeId {
+    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(Self(value))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Unassigned,
+    Preparing,
+    Active,
+    Unavailable,
+}
+
+/// Authoritative allocation and protected membership state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AllocationState {
+    pub scope: Scope,
+    pub revision: RecordRevision,
+    pub term: AssignmentTerm,
+    pub generation: MembershipGeneration,
+    pub primary: Option<AllocationId>,
+    pub copies: BTreeMap<AllocationId, StoreBinding>,
+    pub protected: BTreeSet<AllocationId>,
+    pub recovering: BTreeSet<AllocationId>,
+    pub phase: Phase,
+}
+
+impl AllocationState {
+    pub fn unassigned(scope: Scope) -> Self {
+        Self {
+            scope,
+            revision: RecordRevision::new(0),
+            term: AssignmentTerm::new(0),
+            generation: MembershipGeneration::new(0),
+            primary: None,
+            copies: BTreeMap::new(),
+            protected: BTreeSet::new(),
+            recovering: BTreeSet::new(),
+            phase: Phase::Unassigned,
+        }
+    }
+}
+
+/// Evidence coordinates are constructed by the trusted framework binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceRef {
+    scope: Scope,
+    revision: RecordRevision,
+    generation: MembershipGeneration,
+    allocation: AllocationId,
+    session: SessionId,
+    decision: EvidenceDecision,
+    record: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceDecision {
+    FreshEmptyStore,
+    CatchUpComplete,
+    AssignmentSafe,
+    TermInstalled,
+}
+
+impl EvidenceRef {
+    pub(crate) fn verified(
+        scope: Scope,
+        revision: RecordRevision,
+        generation: MembershipGeneration,
+        allocation: AllocationId,
+        session: SessionId,
+        decision: EvidenceDecision,
+        record: String,
+    ) -> Result<Self, Error> {
+        if record.is_empty() {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(Self {
+            scope,
+            revision,
+            generation,
+            allocation,
+            session,
+            decision,
+            record,
+        })
+    }
+}
+
+/// Typed subset proof for assignment; omissions are explicit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssignmentProof {
+    retained: BTreeSet<AllocationId>,
+    evidence: EvidenceRef,
+}
+
+impl AssignmentProof {
+    pub(crate) fn verified(retained: BTreeSet<AllocationId>, evidence: EvidenceRef) -> Self {
+        Self { retained, evidence }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Expected {
+    pub scope: Scope,
+    pub revision: RecordRevision,
+    pub term: AssignmentTerm,
+    pub generation: MembershipGeneration,
+    pub change: ChangeId,
+}
+
+/// Durable result of one controller-authorized transition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedChange {
+    pub scope: Scope,
+    pub change: ChangeId,
+    pub request_digest: String,
+    pub old_generation: MembershipGeneration,
+    pub generation: MembershipGeneration,
+    pub term: AssignmentTerm,
+    pub revision: RecordRevision,
+    pub primary: Option<AllocationId>,
+    pub protected: BTreeSet<AllocationId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Resolution {
+    Applied(CommittedChange),
+    Rejected(String),
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Invalidation {
+    pub generation: MembershipGeneration,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AuthorityError {
+    Unavailable,
+    StaleExpected,
+    Conflict,
+    UnknownCompletion,
+    InvalidTransition(String),
+}
+
+/// Authority port for reading, proposing, and resolving allocation changes.
+pub trait AllocationAuthority: Send + Sync {
+    fn read<'a>(&'a self, scope: &'a Scope) -> AllocationFuture<'a, AllocationState>;
+    fn submit<'a>(
+        &'a self,
+        expected: Expected,
+        change: Change,
+    ) -> AllocationFuture<'a, CommittedChange>;
+    fn resolve<'a>(
+        &'a self,
+        scope: &'a Scope,
+        change: &'a ChangeId,
+    ) -> AllocationFuture<'a, Resolution>;
+    fn changed<'a>(&'a self, seen: &'a AllocationState) -> AllocationFuture<'a, Invalidation>;
+}
+
+/// Requested authoritative membership transition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Change {
+    AddRecovering(StoreBinding),
+    Exclude {
+        requester: AllocationId,
+        session: SessionId,
+        remove: BTreeSet<AllocationId>,
+    },
+    Admit {
+        allocation: AllocationId,
+        evidence: EvidenceRef,
+    },
+    Assign {
+        allocation: AllocationId,
+        proof: AssignmentProof,
+    },
+    Activate {
+        allocation: AllocationId,
+        evidence: EvidenceRef,
+    },
+    Retire(AllocationId),
+}
+
+/// Purely validated next state. The etcd adapter must commit this with CAS.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedChange {
+    pub next: AllocationState,
+    pub membership_changed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidIdentity,
+    InvalidScope,
+    StaleExpected,
+    InvalidTransition(&'static str),
+    CounterOverflow,
+    InvalidEvidence,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidIdentity => formatter.write_str("allocation identity must not be empty"),
+            Self::InvalidScope => formatter.write_str("allocation scope fields must not be empty"),
+            Self::StaleExpected => formatter.write_str("allocation expectation is stale"),
+            Self::InvalidTransition(reason) => formatter.write_str(reason),
+            Self::CounterOverflow => formatter.write_str("allocation counter overflow"),
+            Self::InvalidEvidence => {
+                formatter.write_str("evidence does not match current allocation state")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Validate one proposed operation against the exact state the caller read.
+pub fn validate_transition(
+    state: &AllocationState,
+    expected: &Expected,
+    change: &Change,
+) -> Result<ValidatedChange, Error> {
+    if state.scope != expected.scope
+        || state.revision != expected.revision
+        || state.term != expected.term
+        || state.generation != expected.generation
+    {
+        return Err(Error::StaleExpected);
+    }
+    let mut next = state.clone();
+    next.revision = RecordRevision(
+        state
+            .revision
+            .0
+            .checked_add(1)
+            .ok_or(Error::CounterOverflow)?,
+    );
+    let membership_changed = match change {
+        Change::AddRecovering(binding) => {
+            let id = &binding.allocation;
+            if state.copies.contains_key(id) || state.recovering.contains(id) {
+                return Err(Error::InvalidTransition("allocation already exists"));
+            }
+            next.copies.insert(id.clone(), binding.clone());
+            next.recovering.insert(id.clone());
+            false
+        }
+        Change::Exclude {
+            requester,
+            session,
+            remove,
+        } => {
+            if state.phase != Phase::Active || state.primary.as_ref() != Some(requester) {
+                return Err(Error::InvalidTransition(
+                    "only the active primary may exclude copies",
+                ));
+            }
+            let owner = state.copies.get(requester).ok_or(Error::InvalidEvidence)?;
+            if owner.session != *session || remove.is_empty() || remove.contains(requester) {
+                return Err(Error::InvalidTransition(
+                    "exclusion requester or removal set is invalid",
+                ));
+            }
+            if !remove.is_subset(&state.protected) || remove.len() >= state.protected.len() {
+                return Err(Error::InvalidTransition(
+                    "exclusion must retain a nonempty protected set",
+                ));
+            }
+            for id in remove {
+                next.protected.remove(id);
+            }
+            true
+        }
+        Change::Admit {
+            allocation,
+            evidence,
+        } => {
+            validate_evidence(
+                state,
+                evidence,
+                allocation,
+                EvidenceDecision::CatchUpComplete,
+            )?;
+            if !state.recovering.contains(allocation) {
+                return Err(Error::InvalidTransition(
+                    "only a recovering allocation can be admitted",
+                ));
+            }
+            next.recovering.remove(allocation);
+            next.protected.insert(allocation.clone());
+            true
+        }
+        Change::Assign { allocation, proof } => {
+            validate_evidence(
+                state,
+                &proof.evidence,
+                allocation,
+                EvidenceDecision::AssignmentSafe,
+            )?;
+            if !state.protected.contains(allocation)
+                || !proof.retained.contains(allocation)
+                || !proof.retained.is_subset(&state.protected)
+            {
+                return Err(Error::InvalidTransition(
+                    "assignment must retain a protected candidate subset",
+                ));
+            }
+            if proof.evidence.session
+                != state
+                    .copies
+                    .get(allocation)
+                    .ok_or(Error::InvalidEvidence)?
+                    .session
+            {
+                return Err(Error::InvalidEvidence);
+            }
+            next.term = AssignmentTerm(state.term.0.checked_add(1).ok_or(Error::CounterOverflow)?);
+            next.primary = Some(allocation.clone());
+            next.protected = proof.retained.clone();
+            next.phase = Phase::Preparing;
+            true
+        }
+        Change::Activate {
+            allocation,
+            evidence,
+        } => {
+            validate_evidence(state, evidence, allocation, EvidenceDecision::TermInstalled)?;
+            if state.phase != Phase::Preparing || state.primary.as_ref() != Some(allocation) {
+                return Err(Error::InvalidTransition(
+                    "only the preparing owner can activate",
+                ));
+            }
+            next.phase = Phase::Active;
+            false
+        }
+        Change::Retire(allocation) => {
+            if state.primary.as_ref() == Some(allocation)
+                || state.protected.contains(allocation)
+                || state.recovering.contains(allocation)
+            {
+                return Err(Error::InvalidTransition(
+                    "only unprotected nonprimary allocations can retire",
+                ));
+            }
+            if next.copies.remove(allocation).is_none() {
+                return Err(Error::InvalidTransition("unknown allocation"));
+            }
+            false
+        }
+    };
+    if membership_changed {
+        next.generation = MembershipGeneration(
+            state
+                .generation
+                .0
+                .checked_add(1)
+                .ok_or(Error::CounterOverflow)?,
+        );
+    }
+    Ok(ValidatedChange {
+        next,
+        membership_changed,
+    })
+}
+
+fn validate_evidence(
+    state: &AllocationState,
+    evidence: &EvidenceRef,
+    allocation: &AllocationId,
+    decision: EvidenceDecision,
+) -> Result<(), Error> {
+    let binding = state.copies.get(allocation).ok_or(Error::InvalidEvidence)?;
+    if evidence.scope != state.scope
+        || evidence.revision != state.revision
+        || evidence.generation != state.generation
+        || &evidence.allocation != allocation
+        || evidence.decision != decision
+        || evidence.record.is_empty()
+        || evidence.session != binding.session
+    {
+        return Err(Error::InvalidEvidence);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope() -> Scope {
+        Scope::new(
+            "cluster-i1",
+            ResourceId::new("resource").unwrap(),
+            "resource-i1",
+            PartitionId::new("shard1").unwrap(),
+            "placement-sha256",
+        )
+        .unwrap()
+    }
+
+    fn id(value: &str) -> AllocationId {
+        AllocationId::new(value).unwrap()
+    }
+
+    fn binding(value: &str, session: u64) -> StoreBinding {
+        StoreBinding::new(
+            id(value),
+            format!("store-{value}"),
+            InstanceId::new(format!("node-{value}")).unwrap(),
+            SessionId::from_wire_value(session),
+        )
+        .unwrap()
+    }
+
+    fn expected(state: &AllocationState, value: &str) -> Expected {
+        Expected {
+            scope: state.scope.clone(),
+            revision: state.revision,
+            term: state.term,
+            generation: state.generation,
+            change: ChangeId::new(value).unwrap(),
+        }
+    }
+
+    fn evidence(
+        state: &AllocationState,
+        allocation: &AllocationId,
+        decision: EvidenceDecision,
+    ) -> EvidenceRef {
+        EvidenceRef::verified(
+            state.scope.clone(),
+            state.revision,
+            state.generation,
+            allocation.clone(),
+            state.copies[allocation].session,
+            decision,
+            format!("evidence-{}", allocation.as_str()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn exclusion_is_atomic_and_cannot_remove_primary_or_last_protected_copy() {
+        let mut state = AllocationState::unassigned(scope());
+        for (id_str, session) in [("a", 1), ("b", 2), ("c", 3)] {
+            let binding = binding(id_str, session);
+            state.copies.insert(binding.allocation.clone(), binding);
+            state.protected.insert(id(id_str));
+        }
+        state.primary = Some(id("a"));
+        state.phase = Phase::Active;
+        state.revision = RecordRevision::new(4);
+        state.generation = MembershipGeneration::new(2);
+
+        let accepted = validate_transition(
+            &state,
+            &expected(&state, "exclude-c"),
+            &Change::Exclude {
+                requester: id("a"),
+                session: SessionId::from_wire_value(1),
+                remove: BTreeSet::from([id("c")]),
+            },
+        )
+        .unwrap();
+        assert_eq!(accepted.next.protected, BTreeSet::from([id("a"), id("b")]));
+        assert_eq!(accepted.next.generation.value(), 3);
+
+        let rejected = validate_transition(
+            &state,
+            &expected(&state, "exclude-a"),
+            &Change::Exclude {
+                requester: id("a"),
+                session: SessionId::from_wire_value(1),
+                remove: BTreeSet::from([id("a"), id("b"), id("c")]),
+            },
+        );
+        assert!(matches!(rejected, Err(Error::InvalidTransition(_))));
+    }
+
+    #[test]
+    fn stale_expectation_cannot_apply_to_newer_membership() {
+        let state = AllocationState::unassigned(scope());
+        let mut stale = expected(&state, "add-a");
+        stale.revision = RecordRevision::new(1);
+        assert_eq!(
+            validate_transition(&state, &stale, &Change::AddRecovering(binding("a", 1))),
+            Err(Error::StaleExpected)
+        );
+    }
+
+    #[test]
+    fn recovery_requires_matching_evidence_then_assignment_stays_preparing_until_activation() {
+        let mut state = AllocationState::unassigned(scope());
+        let primary = binding("primary", 1);
+        let recovering = binding("copy", 2);
+        state.primary = Some(primary.allocation.clone());
+        state.phase = Phase::Active;
+        state.protected.insert(primary.allocation.clone());
+        state.copies.insert(primary.allocation.clone(), primary);
+        state.recovering.insert(recovering.allocation.clone());
+        state
+            .copies
+            .insert(recovering.allocation.clone(), recovering);
+        state.revision = RecordRevision::new(8);
+        state.term = AssignmentTerm::new(3);
+        state.generation = MembershipGeneration::new(5);
+
+        let admitted = validate_transition(
+            &state,
+            &expected(&state, "admit-copy"),
+            &Change::Admit {
+                allocation: id("copy"),
+                evidence: evidence(&state, &id("copy"), EvidenceDecision::CatchUpComplete),
+            },
+        )
+        .unwrap()
+        .next;
+        assert_eq!(admitted.phase, Phase::Active);
+        assert_eq!(admitted.generation.value(), 6);
+
+        let assignment_evidence =
+            evidence(&admitted, &id("copy"), EvidenceDecision::AssignmentSafe);
+        let assigned = validate_transition(
+            &admitted,
+            &expected(&admitted, "assign-copy"),
+            &Change::Assign {
+                allocation: id("copy"),
+                proof: AssignmentProof::verified(BTreeSet::from([id("copy")]), assignment_evidence),
+            },
+        )
+        .unwrap()
+        .next;
+        assert_eq!(assigned.phase, Phase::Preparing);
+        assert_eq!(assigned.term.value(), 4);
+
+        let active = validate_transition(
+            &assigned,
+            &expected(&assigned, "activate-copy"),
+            &Change::Activate {
+                allocation: id("copy"),
+                evidence: evidence(&assigned, &id("copy"), EvidenceDecision::TermInstalled),
+            },
+        )
+        .unwrap()
+        .next;
+        assert_eq!(active.phase, Phase::Active);
+        assert_eq!(active.generation.value(), 7);
+    }
+}

@@ -242,7 +242,14 @@ impl ParticipantSessionState {
         session_id: SessionId,
     ) -> Result<(), SessionError> {
         match self.live_instances.get(instance_id) {
-            Some(live_instance) if live_instance.session_id == session_id => Ok(()),
+            Some(live_instance)
+                if crate::coordination::session::session_is_current(
+                    session_id,
+                    Some(live_instance.session_id),
+                ) =>
+            {
+                Ok(())
+            }
             Some(live_instance) => Err(SessionError::SessionMismatch {
                 instance_id: instance_id.clone(),
                 expected: live_instance.session_id,

@@ -329,7 +329,8 @@ impl ParticipantCompletionFence {
 
     #[cfg(all(test, feature = "shuttle"))]
     pub(crate) fn matches(&self, active_session: SessionId, pending_message: bool) -> bool {
-        self.session_id == active_session && pending_message
+        crate::coordination::session::session_is_current(self.session_id, Some(active_session))
+            && pending_message
     }
 }
 
@@ -881,7 +882,10 @@ impl EtcdCoordination {
             if response.succeeded() {
                 return Ok(TransitionClaim::Claimed(entry.revision()));
             }
-            if self.live_session(instance).await? != Some(session_id) {
+            if !crate::coordination::session::session_is_current(
+                session_id,
+                self.live_session(instance).await?,
+            ) {
                 return Ok(TransitionClaim::SessionLost);
             }
             // A failed compare may only mean that another queue entry was
@@ -989,7 +993,10 @@ impl EtcdCoordination {
             )?));
         }
 
-        if self.live_session(&fence.instance).await? == Some(fence.session_id) {
+        if crate::coordination::session::session_is_current(
+            fence.session_id,
+            self.live_session(&fence.instance).await?,
+        ) {
             return Err(CoordinationError::StaleRevision);
         }
 
