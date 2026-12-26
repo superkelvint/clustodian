@@ -237,6 +237,9 @@ impl EtcdAllocationAuthority {
             }
         }
         let record_revision = self.persist_evidence(&expected.scope, &envelope).await?;
+        if evidence_expired(&envelope) {
+            return Err(AuthorityError::InvalidEvidence);
+        }
         let evidence = EvidenceRef::verified(
             claims.scope,
             claims.revision,
