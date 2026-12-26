@@ -45,13 +45,14 @@ resolver = "2"
 default = ["etcd-runtime"]
 etcd-runtime = ["dep:etcd-client"]
 partition-election = []
-zookeeper = ["partition-election"]
+zookeeper = ["partition-election", "dep:zookeeper-client"]
 controller-assigned = ["etcd-runtime"]
 shuttle = ["dep:shuttle", "dep:shuttle-tokio", "shuttle-tokio/shuttle"]
 m13-failpoints = ["dep:fail", "fail/failpoints"]
 
 [dependencies]
 etcd-client = { version = "0.15.0", features = ["tls", "tls-roots"], optional = true }
+zookeeper-client = { version = "0.11.3", features = ["tokio"], optional = true }
 fail = { version = "0.5.1", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
