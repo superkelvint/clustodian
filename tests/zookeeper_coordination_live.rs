@@ -34,6 +34,26 @@ async fn election_claim_readiness_withdrawal_and_readmission_are_fenced() {
     let second = ZookeeperCoordination::connect(config())
         .await
         .expect("second client");
+    let race_scope = Scope::new(
+        format!("cluster-{suffix}"),
+        ResourceId::new("resource").expect("resource"),
+        "resource-incarnation",
+        PartitionId::new("initialization-race").expect("partition"),
+        "sha256:fixture-configuration",
+    )
+    .expect("race scope");
+    let (race_first, race_second) = tokio::join!(
+        first.register(
+            Slot::new(race_scope.clone(), 0),
+            ProcessId::new("race-a").unwrap(),
+        ),
+        second.register(
+            Slot::new(race_scope.clone(), 1),
+            ProcessId::new("race-b").unwrap(),
+        ),
+    );
+    race_first.expect("first concurrent scope registration");
+    race_second.expect("second concurrent scope registration");
     let scope = Scope::new(
         format!("cluster-{suffix}"),
         ResourceId::new("resource").expect("resource"),

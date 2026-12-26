@@ -291,11 +291,31 @@ impl ZookeeperCoordination {
                 &CreateMode::Persistent.with_acls(Acls::creator_all()),
             )
             .map_err(map_write_error)?;
-        multi
-            .commit()
-            .await
-            .map_err(|error| map_write_error(error.into()))?;
-        Ok(())
+        match multi.commit().await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                // Another initializer may have won the atomic create while
+                // this client was racing on the same scope. Accept only the
+                // complete, matching record set; never repair partial state.
+                let descriptor_exists = self
+                    .client
+                    .check_stat(&paths.descriptor)
+                    .await
+                    .map_err(map_read_error)?
+                    .is_some();
+                let guard_exists = self
+                    .client
+                    .check_stat(&paths.guard)
+                    .await
+                    .map_err(map_read_error)?
+                    .is_some();
+                if descriptor_exists && guard_exists {
+                    self.validate_scope_records(paths, scope).await
+                } else {
+                    Err(map_write_error(error.into()))
+                }
+            }
+        }
     }
 
     async fn validate_scope_records(&self, paths: &ScopePaths, scope: &Scope) -> Result<(), Error> {
