@@ -42,13 +42,21 @@ async fn election_claim_readiness_withdrawal_and_readmission_are_fenced() {
         "sha256:fixture-configuration",
     )
     .expect("scope");
-    let first_member = first
+    let first_registration = first
         .register(
             Slot::new(scope.clone(), 0),
             ProcessId::new("participant-a").unwrap(),
         )
         .await
         .expect("register first participant");
+    let first_member = first
+        .register(
+            Slot::new(scope.clone(), 0),
+            ProcessId::new("participant-a").unwrap(),
+        )
+        .await
+        .expect("create a fresh registration attempt witness");
+    assert_ne!(first_registration, first_member);
     let second_member = second
         .register(
             Slot::new(scope.clone(), 1),
@@ -176,4 +184,17 @@ async fn election_claim_readiness_withdrawal_and_readmission_are_fenced() {
         )
         .await
         .expect("publish replacement ready state");
+    second
+        .tombstone_scope(&scope)
+        .await
+        .expect("scope guard tombstoned");
+    second
+        .tombstone_scope(&scope)
+        .await
+        .expect("scope tombstone is idempotent");
+    assert_eq!(
+        second.observe(&scope).await.unwrap_err(),
+        clustodian::coordination::partition::Error::UnsupportedConfiguration
+    );
+    assert!(first.observe(&second_scope).await.is_ok());
 }

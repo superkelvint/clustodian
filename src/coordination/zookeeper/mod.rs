@@ -77,6 +77,7 @@ impl ZookeeperCoordinationConfig {
 pub struct ZookeeperCoordination {
     client: Client,
     root: String,
+    registration_attempt: AtomicU64,
     connection_generation: Arc<AtomicU64>,
     invalidation_generation: Arc<AtomicU64>,
 }
@@ -131,6 +132,7 @@ impl ZookeeperCoordination {
         Ok(Self {
             client,
             root: config.root,
+            registration_attempt: AtomicU64::new(0),
             connection_generation,
             invalidation_generation,
         })
@@ -160,7 +162,14 @@ impl ZookeeperCoordination {
         ScopePaths {
             base: base.clone(),
             descriptor: format!("{base}/descriptor"),
-            guard: format!("{base}/guard"),
+            guard: format!(
+                "{}/incarnation-guards/{}/{}/{}/{}",
+                self.root,
+                encode_segment(scope.cluster_incarnation()),
+                encode_segment(scope.resource().as_str()),
+                encode_segment(scope.resource_incarnation()),
+                encode_segment(scope.partition().as_str()),
+            ),
             epoch: format!("{base}/epoch"),
             slots: format!("{base}/slots"),
             witnesses: format!("{base}/witnesses"),
@@ -212,6 +221,14 @@ impl ZookeeperCoordination {
         ))
         .await?;
         self.ensure_directory(&paths.base).await?;
+        self.ensure_directory(
+            paths
+                .guard
+                .rsplit_once('/')
+                .expect("guard path has parent")
+                .0,
+        )
+        .await?;
         for path in [
             &paths.slots,
             &paths.witnesses,
@@ -222,43 +239,99 @@ impl ZookeeperCoordination {
         ] {
             self.ensure_directory(path).await?;
         }
-        self.ensure_persistent(&paths.descriptor, scope.configuration_digest().as_bytes())
-            .await?;
-        let guard = serde_json::to_vec(&GuardRecord {
+        let descriptor_exists = self
+            .client
+            .check_stat(&paths.descriptor)
+            .await
+            .map_err(map_read_error)?
+            .is_some();
+        let guard_exists = self
+            .client
+            .check_stat(&paths.guard)
+            .await
+            .map_err(map_read_error)?
+            .is_some();
+        if !descriptor_exists && guard_exists {
+            return Err(Error::Conflict);
+        }
+        if !descriptor_exists {
+            self.create_scope_records(&paths, scope).await?;
+        } else if !guard_exists {
+            return Err(Error::Conflict);
+        }
+        self.validate_scope_records(&paths, scope).await?;
+        Ok(paths)
+    }
+
+    async fn create_scope_records(&self, paths: &ScopePaths, scope: &Scope) -> Result<(), Error> {
+        let guard = GuardRecord {
             active: true,
+            generation: 1,
             configuration_digest: scope.configuration_digest().to_owned(),
-        })
-        .map_err(|_| Error::Conflict)?;
-        self.ensure_persistent(&paths.guard, &guard).await?;
-        self.ensure_epoch(&paths.epoch).await?;
-        let (data, _) = self
+        };
+        let mut multi = self.client.new_multi_writer();
+        multi
+            .add_create(
+                &paths.descriptor,
+                scope.configuration_digest().as_bytes(),
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            )
+            .map_err(map_write_error)?;
+        multi
+            .add_create(
+                &paths.guard,
+                &encode(&guard)?,
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            )
+            .map_err(map_write_error)?;
+        multi
+            .add_create(
+                &paths.epoch,
+                &encode(&EpochRecord::empty())?,
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            )
+            .map_err(map_write_error)?;
+        multi
+            .commit()
+            .await
+            .map_err(|error| map_write_error(error.into()))?;
+        Ok(())
+    }
+
+    async fn validate_scope_records(&self, paths: &ScopePaths, scope: &Scope) -> Result<(), Error> {
+        let (descriptor, descriptor_stat) = self
             .client
             .get_data(&paths.descriptor)
             .await
             .map_err(map_read_error)?;
-        if data != scope.configuration_digest().as_bytes() {
+        if descriptor != scope.configuration_digest().as_bytes()
+            || descriptor_stat.ephemeral_owner != 0
+        {
             return Err(Error::UnsupportedConfiguration);
         }
-        let (_, guard_stat) = self
+        let (guard_bytes, guard_stat) = self
             .client
             .get_data(&paths.guard)
             .await
             .map_err(map_read_error)?;
-        let guard_data: GuardRecord = decode(
-            &self
-                .client
-                .get_data(&paths.guard)
-                .await
-                .map_err(map_read_error)?
-                .0,
-        )?;
-        if !guard_data.active || guard_data.configuration_digest != scope.configuration_digest() {
+        let guard: GuardRecord = decode(&guard_bytes)?;
+        if guard_stat.ephemeral_owner != 0
+            || !guard.active
+            || guard.generation == 0
+            || guard.configuration_digest != scope.configuration_digest()
+        {
             return Err(Error::UnsupportedConfiguration);
         }
-        if guard_stat.ephemeral_owner != 0 {
+        let (epoch_data, epoch_stat) = self
+            .client
+            .get_data(&paths.epoch)
+            .await
+            .map_err(map_read_error)?;
+        let _: EpochRecord = decode(&epoch_data)?;
+        if epoch_stat.ephemeral_owner != 0 {
             return Err(Error::Conflict);
         }
-        Ok(paths)
+        Ok(())
     }
 
     async fn ensure_directory(&self, path: &str) -> Result<(), Error> {
@@ -292,54 +365,6 @@ impl ZookeeperCoordination {
         Ok(())
     }
 
-    async fn ensure_persistent(&self, path: &str, data: &[u8]) -> Result<(), Error> {
-        match self
-            .client
-            .create(
-                path,
-                data,
-                &CreateMode::Persistent.with_acls(Acls::creator_all()),
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(zookeeper_client::Error::NodeExists) => {
-                let (existing, stat) = self.client.get_data(path).await.map_err(map_read_error)?;
-                if stat.ephemeral_owner == 0 && existing == data {
-                    Ok(())
-                } else {
-                    Err(Error::Conflict)
-                }
-            }
-            Err(error) => Err(map_write_error(error)),
-        }
-    }
-
-    async fn ensure_epoch(&self, path: &str) -> Result<(), Error> {
-        let data = encode(&EpochRecord::empty())?;
-        match self
-            .client
-            .create(
-                path,
-                &data,
-                &CreateMode::Persistent.with_acls(Acls::creator_all()),
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(zookeeper_client::Error::NodeExists) => {
-                let (existing, stat) = self.client.get_data(path).await.map_err(map_read_error)?;
-                let _: EpochRecord = decode(&existing)?;
-                if stat.ephemeral_owner == 0 {
-                    Ok(())
-                } else {
-                    Err(Error::Conflict)
-                }
-            }
-            Err(error) => Err(map_write_error(error)),
-        }
-    }
-
     async fn guard(&self, paths: &ScopePaths, scope: &Scope) -> Result<(GuardRecord, Stat), Error> {
         let (data, stat) = self
             .client
@@ -349,6 +374,7 @@ impl ZookeeperCoordination {
         let guard: GuardRecord = decode(&data)?;
         if stat.ephemeral_owner != 0
             || !guard.active
+            || guard.generation == 0
             || guard.configuration_digest != scope.configuration_digest()
         {
             return Err(Error::UnsupportedConfiguration);
@@ -365,9 +391,10 @@ impl ZookeeperCoordination {
         process: &ProcessId,
         session: &str,
         generation: u64,
+        attempt: u64,
     ) -> String {
         format!(
-            "{}/{}/{}-{generation}",
+            "{}/{}/{}-{generation}-{attempt}",
             paths.witnesses,
             encode_segment(process.as_str()),
             encode_segment(session)
@@ -399,12 +426,17 @@ impl ZookeeperCoordination {
         {
             return Err(Error::StaleObservation);
         }
-        let (_, witness_stat) = self
+        let (witness_data, witness_stat) = self
             .client
             .get_data(&member.witness)
             .await
             .map_err(map_read_error)?;
-        if witness_stat.ephemeral_owner != self.client.session_id().0 {
+        let witness: WitnessRecord = decode(&witness_data)?;
+        if witness_stat.ephemeral_owner != self.client.session_id().0
+            || witness.process != record.process
+            || witness.session_identity != record.session_identity
+            || witness.connection_generation != record.connection_generation
+        {
             return Err(Error::Expired);
         }
         Ok((paths, slot_path, witness_stat))
@@ -426,12 +458,17 @@ impl ZookeeperCoordination {
         if actual != *expected || stat.ephemeral_owner != self.client.session_id().0 {
             return Err(Error::Conflict);
         }
-        let (_, witness_stat) = self
+        let (witness_data, witness_stat) = self
             .client
             .get_data(&expected.witness)
             .await
             .map_err(map_read_error)?;
-        if witness_stat.ephemeral_owner != self.client.session_id().0 {
+        let witness: WitnessRecord = decode(&witness_data)?;
+        if witness_stat.ephemeral_owner != self.client.session_id().0
+            || witness.process != expected.process
+            || witness.session_identity != expected.session_identity
+            || witness.connection_generation != expected.connection_generation
+        {
             return Err(Error::Conflict);
         }
         Ok(Registration::observed(
@@ -539,6 +576,56 @@ impl ZookeeperCoordination {
     fn bump_invalidation(&self) -> Result<u64, Error> {
         increment_atomic(&self.invalidation_generation)
     }
+
+    /// Permanently deactivate one scoped authority incarnation.
+    ///
+    /// The guard lives outside the election parent and is never deleted or
+    /// reactivated. Deleting the descriptor or election tree cannot mint a new
+    /// guard for the same scope while this marker remains.
+    pub async fn tombstone_scope(&self, scope: &Scope) -> Result<(), Error> {
+        let paths = self.scope_paths(scope);
+        let (data, stat) = self
+            .client
+            .get_data(&paths.guard)
+            .await
+            .map_err(map_read_error)?;
+        let mut guard: GuardRecord = decode(&data)?;
+        if stat.ephemeral_owner != 0 || guard.configuration_digest != scope.configuration_digest() {
+            return Err(Error::UnsupportedConfiguration);
+        }
+        if !guard.active {
+            return Ok(());
+        }
+        guard.active = false;
+        guard.generation = guard.generation.checked_add(1).ok_or(Error::Unavailable)?;
+        let next = encode(&guard)?;
+        let mut multi = self.client.new_multi_writer();
+        multi
+            .add_check_version(&paths.guard, stat.version)
+            .map_err(map_write_error)?;
+        multi
+            .add_set_data(&paths.guard, &next, Some(stat.version))
+            .map_err(map_write_error)?;
+        match multi.commit().await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let (observed, observed_stat) = self
+                    .client
+                    .get_data(&paths.guard)
+                    .await
+                    .map_err(map_read_error)?;
+                let observed: GuardRecord = decode(&observed)?;
+                if observed_stat.ephemeral_owner == 0
+                    && !observed.active
+                    && observed.generation == guard.generation
+                {
+                    Ok(())
+                } else {
+                    Err(map_write_error(error.into()))
+                }
+            }
+        }
+    }
 }
 
 impl PartitionCoordination for ZookeeperCoordination {
@@ -552,7 +639,9 @@ impl PartitionCoordination for ZookeeperCoordination {
             let paths = self.ensure_scope(slot.scope()).await?;
             let session_identity = self.client.session_id().0.to_string();
             let slot_path = Self::slot_path(&paths, slot.rank());
-            let witness = Self::witness_path(&paths, &process, &session_identity, generation);
+            let attempt = increment_atomic(&self.registration_attempt)?;
+            let witness =
+                Self::witness_path(&paths, &process, &session_identity, generation, attempt);
             self.ensure_directory(witness.rsplit_once('/').expect("witness has parent").0)
                 .await?;
             let record = RegistrationRecord {
@@ -1085,6 +1174,11 @@ impl PartitionCoordination for ZookeeperCoordination {
                 .get_and_watch_data(&paths.epoch)
                 .await
                 .map_err(map_read_error)?;
+            let (_, _, guard_watch) = self
+                .client
+                .get_and_watch_data(&paths.guard)
+                .await
+                .map_err(map_read_error)?;
             let (ready_children, ready_watch) = self
                 .client
                 .list_and_watch_children(&paths.ready)
@@ -1117,6 +1211,7 @@ impl PartitionCoordination for ZookeeperCoordination {
             tokio::select! {
                 _ = child_watch.changed() => {},
                 _ = epoch_watch.changed() => {},
+                _ = guard_watch.changed() => {},
                 _ = ready_watch.changed() => {},
             }
             Ok(Invalidation {
@@ -1276,6 +1371,7 @@ struct ScopePaths {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct GuardRecord {
     active: bool,
+    generation: u64,
     configuration_digest: String,
 }
 
