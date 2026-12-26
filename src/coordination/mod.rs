@@ -10,3 +10,5 @@ pub mod allocation;
 pub mod etcd;
 #[cfg(feature = "partition-election")]
 pub mod partition;
+#[cfg(feature = "zookeeper")]
+pub mod zookeeper;

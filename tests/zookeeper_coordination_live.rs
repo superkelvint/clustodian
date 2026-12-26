@@ -1,0 +1,141 @@
+#![cfg(feature = "zookeeper")]
+
+use clustodian::coordination::partition::{
+    ActivationId, JoinId, PartitionCoordination, ProcessId, ReadyBinding, RoundId, Scope, Slot,
+};
+use clustodian::coordination::zookeeper::{ZookeeperCoordination, ZookeeperCoordinationConfig};
+use clustodian::model::{PartitionId, ResourceId};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// End-to-end C02 conformance against a disposable authenticated ZooKeeper ensemble.
+#[tokio::test]
+#[ignore = "requires a disposable live ZooKeeper ensemble"]
+async fn election_claim_readiness_withdrawal_and_readmission_are_fenced() {
+    let endpoints = std::env::var("CLUSTODIAN_ZK_ENDPOINTS")
+        .expect("set CLUSTODIAN_ZK_ENDPOINTS to the disposable ZooKeeper ensemble");
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let config = || {
+        ZookeeperCoordinationConfig::new(
+            endpoints.clone(),
+            "/clustodian-live-contract-v1",
+            "digest",
+            b"clustodian:secret".to_vec(),
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        )
+        .expect("valid configuration")
+    };
+    let first = ZookeeperCoordination::connect(config())
+        .await
+        .expect("first client");
+    let second = ZookeeperCoordination::connect(config())
+        .await
+        .expect("second client");
+    let scope = Scope::new(
+        format!("cluster-{suffix}"),
+        ResourceId::new("resource").expect("resource"),
+        "resource-incarnation",
+        PartitionId::new("partition").expect("partition"),
+        "sha256:fixture-configuration",
+    )
+    .expect("scope");
+    let first_member = first
+        .register(
+            Slot::new(scope.clone(), 0),
+            ProcessId::new("participant-a").unwrap(),
+        )
+        .await
+        .expect("register first participant");
+    let second_member = second
+        .register(
+            Slot::new(scope.clone(), 1),
+            ProcessId::new("participant-b").unwrap(),
+        )
+        .await
+        .expect("register second participant");
+    let first_candidate = first
+        .join(&first_member, JoinId::new("join-a").unwrap())
+        .await
+        .expect("first candidacy");
+    let before_second_join = first.observe(&scope).await.expect("initial observation");
+    let second_candidate = second
+        .join(&second_member, JoinId::new("join-b").unwrap())
+        .await
+        .expect("second candidacy");
+    first
+        .changed(&before_second_join)
+        .await
+        .expect("candidate watch invalidates observation");
+
+    let election = first.observe(&scope).await.expect("ordered election");
+    assert_eq!(election.election_order().len(), 2);
+    assert_eq!(
+        election.election_order()[0].process.as_str(),
+        "participant-a"
+    );
+    let first_claim = first
+        .acquire(
+            &first_candidate,
+            &election,
+            RoundId::new("round-a").unwrap(),
+        )
+        .await
+        .expect("first candidate claims epoch");
+    let second_view = second.observe(&scope).await.expect("second view");
+    assert_eq!(
+        second
+            .acquire(
+                &second_candidate,
+                &second_view,
+                RoundId::new("round-b").unwrap()
+            )
+            .await
+            .expect_err("non-head candidate cannot claim"),
+        clustodian::coordination::partition::Error::Conflict
+    );
+    first
+        .advertise(
+            &first_claim,
+            ReadyBinding::new(ActivationId::new("activation-a").unwrap(), "http://a").unwrap(),
+        )
+        .await
+        .expect("publish ready state");
+    let ready = second.observe(&scope).await.expect("ready observation");
+    assert_eq!(
+        ready.ready_owner().expect("ready owner").process.as_str(),
+        "participant-a"
+    );
+
+    first
+        .withdraw(&first_member)
+        .await
+        .expect("atomic withdrawal");
+    let after_withdrawal = second
+        .observe(&scope)
+        .await
+        .expect("post-withdrawal observation");
+    assert_eq!(after_withdrawal.election_order().len(), 1);
+    assert_eq!(
+        after_withdrawal.election_order()[0].process.as_str(),
+        "participant-b"
+    );
+    let second_claim = second
+        .acquire(
+            &second_candidate,
+            &after_withdrawal,
+            RoundId::new("round-b2").unwrap(),
+        )
+        .await
+        .expect("remaining candidate claims next epoch");
+    assert_eq!(second_claim.epoch(), first_claim.epoch() + 1);
+    second
+        .advertise(
+            &second_claim,
+            ReadyBinding::new(ActivationId::new("activation-b").unwrap(), "http://b").unwrap(),
+        )
+        .await
+        .expect("publish replacement ready state");
+}

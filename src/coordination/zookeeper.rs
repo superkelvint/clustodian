@@ -1,0 +1,1439 @@
+//! ZooKeeper-backed participant election for partition authority.
+//!
+//! The ZooKeeper queue grants an epoch candidate only. It does not decide
+//! whether the candidate's application data is safe to serve.
+
+use super::partition::{
+    ActivationId, Candidacy, Candidate, CoordinationFuture, EpochClaim, Error, Invalidation,
+    JoinId, Observation, PartitionCoordination, ProcessId, ReadyBinding, ReadyOwner, Registration,
+    RoundId, Scope, Slot,
+};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use zookeeper_client::{Acls, Client, CreateMode, SessionState, Stat};
+
+const ROOT_MARKER: &[u8] = b"clustodian-coordination-v1";
+
+/// ZooKeeper connection and private namespace settings.
+#[derive(Clone)]
+pub struct ZookeeperCoordinationConfig {
+    endpoints: String,
+    root: String,
+    auth_scheme: String,
+    auth: Vec<u8>,
+    session_timeout: Duration,
+    connection_timeout: Duration,
+}
+
+impl fmt::Debug for ZookeeperCoordinationConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ZookeeperCoordinationConfig")
+            .field("endpoints", &self.endpoints)
+            .field("root", &self.root)
+            .field("auth_scheme", &self.auth_scheme)
+            .field("auth", &"<redacted>")
+            .field("session_timeout", &self.session_timeout)
+            .field("connection_timeout", &self.connection_timeout)
+            .finish()
+    }
+}
+
+impl ZookeeperCoordinationConfig {
+    /// Create a configuration that requires authenticated creator-only ACLs.
+    pub fn new(
+        endpoints: impl Into<String>,
+        root: impl Into<String>,
+        auth_scheme: impl Into<String>,
+        auth: impl Into<Vec<u8>>,
+        session_timeout: Duration,
+        connection_timeout: Duration,
+    ) -> Result<Self, Error> {
+        let value = Self {
+            endpoints: endpoints.into(),
+            root: root.into(),
+            auth_scheme: auth_scheme.into(),
+            auth: auth.into(),
+            session_timeout,
+            connection_timeout,
+        };
+        if value.endpoints.is_empty()
+            || value.auth_scheme.is_empty()
+            || value.auth.is_empty()
+            || !valid_root(&value.root)
+            || value.session_timeout.is_zero()
+            || value.connection_timeout.is_zero()
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(value)
+    }
+}
+
+/// One ZooKeeper session owner. Clones of the client share this single session.
+pub struct ZookeeperCoordination {
+    client: Client,
+    root: String,
+    connection_generation: Arc<AtomicU64>,
+    invalidation_generation: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for ZookeeperCoordination {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ZookeeperCoordination")
+            .field("root", &self.root)
+            .field("session_id", &self.client.session_id())
+            .field(
+                "connection_generation",
+                &self.connection_generation.load(Ordering::Acquire),
+            )
+            .finish()
+    }
+}
+
+impl ZookeeperCoordination {
+    /// Connect and start session-generation tracking.
+    pub async fn connect(config: ZookeeperCoordinationConfig) -> Result<Self, Error> {
+        let client = Client::connector()
+            .with_session_timeout(config.session_timeout)
+            .with_connection_timeout(config.connection_timeout)
+            .with_readonly(false)
+            .with_auth(&config.auth_scheme, &config.auth)
+            .connect(&config.endpoints)
+            .await
+            .map_err(map_read_error)?;
+        if client.state() != SessionState::SyncConnected {
+            return Err(session_error(client.state()));
+        }
+        let connection_generation = Arc::new(AtomicU64::new(1));
+        let invalidation_generation = Arc::new(AtomicU64::new(1));
+        let mut watcher = client.state_watcher();
+        let mut previous = watcher.state();
+        let generations = Arc::clone(&connection_generation);
+        let invalidations = Arc::clone(&invalidation_generation);
+        tokio::spawn(async move {
+            loop {
+                let state = watcher.changed().await;
+                if state != previous {
+                    let _ = increment_atomic(&generations);
+                    let _ = increment_atomic(&invalidations);
+                    previous = state;
+                }
+                if state.is_terminated() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            client,
+            root: config.root,
+            connection_generation,
+            invalidation_generation,
+        })
+    }
+
+    fn check_connected(&self) -> Result<u64, Error> {
+        match self.client.state() {
+            SessionState::SyncConnected => Ok(self.connection_generation.load(Ordering::Acquire)),
+            SessionState::Expired | SessionState::AuthFailed | SessionState::Closed => {
+                Err(Error::Expired)
+            }
+            SessionState::Disconnected | SessionState::ConnectedReadOnly => {
+                Err(Error::Disconnected)
+            }
+        }
+    }
+
+    fn scope_paths(&self, scope: &Scope) -> ScopePaths {
+        let base = format!(
+            "{}/clusters/{}/resources/{}/{}/partitions/{}",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+            encode_segment(scope.partition().as_str()),
+        );
+        ScopePaths {
+            base: base.clone(),
+            descriptor: format!("{base}/descriptor"),
+            guard: format!("{base}/guard"),
+            epoch: format!("{base}/epoch"),
+            slots: format!("{base}/slots"),
+            witnesses: format!("{base}/witnesses"),
+            joins: format!("{base}/joins"),
+            candidates: format!("{base}/candidates"),
+            claims: format!("{base}/claims"),
+            ready: format!("{base}/ready"),
+        }
+    }
+
+    async fn ensure_scope(&self, scope: &Scope) -> Result<ScopePaths, Error> {
+        let paths = self.scope_paths(scope);
+        self.ensure_directory(&self.root).await?;
+        self.ensure_directory(&format!("{}/clusters", self.root))
+            .await?;
+        self.ensure_directory(&format!(
+            "{}/clusters/{}",
+            self.root,
+            encode_segment(scope.cluster_incarnation())
+        ))
+        .await?;
+        self.ensure_directory(&format!(
+            "{}/clusters/{}/resources",
+            self.root,
+            encode_segment(scope.cluster_incarnation())
+        ))
+        .await?;
+        self.ensure_directory(&format!(
+            "{}/clusters/{}/resources/{}",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str())
+        ))
+        .await?;
+        self.ensure_directory(&format!(
+            "{}/clusters/{}/resources/{}/{}",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation())
+        ))
+        .await?;
+        self.ensure_directory(&format!(
+            "{}/clusters/{}/resources/{}/{}/partitions",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation())
+        ))
+        .await?;
+        self.ensure_directory(&paths.base).await?;
+        for path in [
+            &paths.slots,
+            &paths.witnesses,
+            &paths.joins,
+            &paths.candidates,
+            &paths.claims,
+            &paths.ready,
+        ] {
+            self.ensure_directory(path).await?;
+        }
+        self.ensure_persistent(&paths.descriptor, scope.configuration_digest().as_bytes())
+            .await?;
+        let guard = serde_json::to_vec(&GuardRecord {
+            active: true,
+            configuration_digest: scope.configuration_digest().to_owned(),
+        })
+        .map_err(|_| Error::Conflict)?;
+        self.ensure_persistent(&paths.guard, &guard).await?;
+        self.ensure_epoch(&paths.epoch).await?;
+        let (data, _) = self
+            .client
+            .get_data(&paths.descriptor)
+            .await
+            .map_err(map_read_error)?;
+        if data != scope.configuration_digest().as_bytes() {
+            return Err(Error::UnsupportedConfiguration);
+        }
+        let (_, guard_stat) = self
+            .client
+            .get_data(&paths.guard)
+            .await
+            .map_err(map_read_error)?;
+        let guard_data: GuardRecord = decode(
+            &self
+                .client
+                .get_data(&paths.guard)
+                .await
+                .map_err(map_read_error)?
+                .0,
+        )?;
+        if !guard_data.active || guard_data.configuration_digest != scope.configuration_digest() {
+            return Err(Error::UnsupportedConfiguration);
+        }
+        if guard_stat.ephemeral_owner != 0 {
+            return Err(Error::Conflict);
+        }
+        Ok(paths)
+    }
+
+    async fn ensure_directory(&self, path: &str) -> Result<(), Error> {
+        let mut current = String::new();
+        for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+            current.push('/');
+            current.push_str(segment);
+            match self
+                .client
+                .create(
+                    &current,
+                    ROOT_MARKER,
+                    &CreateMode::Persistent.with_acls(Acls::creator_all()),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(zookeeper_client::Error::NodeExists) => {
+                    let (_, stat) = self
+                        .client
+                        .get_data(&current)
+                        .await
+                        .map_err(map_read_error)?;
+                    if stat.ephemeral_owner != 0 {
+                        return Err(Error::Conflict);
+                    }
+                }
+                Err(error) => return Err(map_write_error(error)),
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_persistent(&self, path: &str, data: &[u8]) -> Result<(), Error> {
+        match self
+            .client
+            .create(
+                path,
+                data,
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(zookeeper_client::Error::NodeExists) => {
+                let (existing, stat) = self.client.get_data(path).await.map_err(map_read_error)?;
+                if stat.ephemeral_owner == 0 && existing == data {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict)
+                }
+            }
+            Err(error) => Err(map_write_error(error)),
+        }
+    }
+
+    async fn ensure_epoch(&self, path: &str) -> Result<(), Error> {
+        let data = encode(&EpochRecord::empty())?;
+        match self
+            .client
+            .create(
+                path,
+                &data,
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(zookeeper_client::Error::NodeExists) => {
+                let (existing, stat) = self.client.get_data(path).await.map_err(map_read_error)?;
+                let _: EpochRecord = decode(&existing)?;
+                if stat.ephemeral_owner == 0 {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict)
+                }
+            }
+            Err(error) => Err(map_write_error(error)),
+        }
+    }
+
+    async fn guard(&self, paths: &ScopePaths, scope: &Scope) -> Result<(GuardRecord, Stat), Error> {
+        let (data, stat) = self
+            .client
+            .get_data(&paths.guard)
+            .await
+            .map_err(map_read_error)?;
+        let guard: GuardRecord = decode(&data)?;
+        if stat.ephemeral_owner != 0
+            || !guard.active
+            || guard.configuration_digest != scope.configuration_digest()
+        {
+            return Err(Error::UnsupportedConfiguration);
+        }
+        Ok((guard, stat))
+    }
+
+    fn slot_path(paths: &ScopePaths, rank: u32) -> String {
+        format!("{}/{}", paths.slots, rank)
+    }
+
+    fn witness_path(
+        paths: &ScopePaths,
+        process: &ProcessId,
+        session: &str,
+        generation: u64,
+    ) -> String {
+        format!(
+            "{}/{}/{}-{generation}",
+            paths.witnesses,
+            encode_segment(process.as_str()),
+            encode_segment(session)
+        )
+    }
+
+    async fn validate_registration(
+        &self,
+        member: &Registration,
+    ) -> Result<(ScopePaths, String, Stat), Error> {
+        let generation = self.check_connected()?;
+        let session = self.client.session_id().0.to_string();
+        if member.session_identity != session || member.connection_generation != generation {
+            return Err(Error::StaleObservation);
+        }
+        let paths = self.ensure_scope(member.slot.scope()).await?;
+        let slot_path = Self::slot_path(&paths, member.slot.rank());
+        let (slot_data, slot_stat) = self
+            .client
+            .get_data(&slot_path)
+            .await
+            .map_err(map_read_error)?;
+        let record: RegistrationRecord = decode(&slot_data)?;
+        if slot_stat.ephemeral_owner != self.client.session_id().0
+            || record.process != member.process.as_str()
+            || record.session_identity != member.session_identity
+            || record.connection_generation != member.connection_generation
+            || record.witness != member.witness
+        {
+            return Err(Error::StaleObservation);
+        }
+        let (_, witness_stat) = self
+            .client
+            .get_data(&member.witness)
+            .await
+            .map_err(map_read_error)?;
+        if witness_stat.ephemeral_owner != self.client.session_id().0 {
+            return Err(Error::Expired);
+        }
+        Ok((paths, slot_path, witness_stat))
+    }
+
+    async fn resolve_registration(
+        &self,
+        slot: &Slot,
+        expected: &RegistrationRecord,
+    ) -> Result<Registration, Error> {
+        let paths = self.scope_paths(slot.scope());
+        let slot_path = Self::slot_path(&paths, slot.rank());
+        let (data, stat) = self
+            .client
+            .get_data(&slot_path)
+            .await
+            .map_err(map_read_error)?;
+        let actual: RegistrationRecord = decode(&data)?;
+        if actual != *expected || stat.ephemeral_owner != self.client.session_id().0 {
+            return Err(Error::Conflict);
+        }
+        let (_, witness_stat) = self
+            .client
+            .get_data(&expected.witness)
+            .await
+            .map_err(map_read_error)?;
+        if witness_stat.ephemeral_owner != self.client.session_id().0 {
+            return Err(Error::Conflict);
+        }
+        Ok(Registration::observed(
+            slot.clone(),
+            ProcessId::new(expected.process.clone()).map_err(|_| Error::InvalidIdentity)?,
+            expected.session_identity.clone(),
+            expected.connection_generation,
+            expected.witness.clone(),
+        ))
+    }
+
+    async fn resolve_candidacy(
+        &self,
+        member: &Registration,
+        nonce: &JoinId,
+    ) -> Result<Candidacy, Error> {
+        let (paths, _, _) = self.validate_registration(member).await?;
+        let marker = join_marker(&paths, nonce);
+        let (marker_data, marker_stat) = self
+            .client
+            .get_data(&marker)
+            .await
+            .map_err(map_read_error)?;
+        let marker_record: JoinRecord = decode(&marker_data)?;
+        if marker_stat.ephemeral_owner != self.client.session_id().0
+            || marker_record.process != member.process.as_str()
+            || marker_record.session_identity != member.session_identity
+            || marker_record.nonce != nonce.as_str()
+        {
+            return Err(Error::Conflict);
+        }
+        let children = self
+            .client
+            .list_children(&paths.candidates)
+            .await
+            .map_err(map_read_error)?;
+        let prefix = candidate_prefix(nonce);
+        let matches: Vec<_> = children
+            .into_iter()
+            .filter(|name| name.starts_with(&prefix))
+            .collect();
+        if matches.len() != 1 {
+            return Err(Error::Conflict);
+        }
+        let path = format!("{}/{}", paths.candidates, matches[0]);
+        let (data, stat) = self.client.get_data(&path).await.map_err(map_read_error)?;
+        let candidate: CandidateRecord = decode(&data)?;
+        if stat.ephemeral_owner != self.client.session_id().0
+            || candidate.process != member.process.as_str()
+            || candidate.session_identity != member.session_identity
+            || candidate.join_id != nonce.as_str()
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(Candidacy::observed(member.clone(), nonce.clone(), path))
+    }
+
+    async fn resolve_claim(
+        &self,
+        seen: &Observation,
+        candidacy: &Candidacy,
+        round: &RoundId,
+    ) -> Result<EpochClaim, Error> {
+        let paths = self.scope_paths(&seen.scope);
+        let (data, _) = self
+            .client
+            .get_data(&paths.epoch)
+            .await
+            .map_err(map_read_error)?;
+        let record: EpochRecord = decode(&data)?;
+        if record.owner.as_deref() != Some(candidacy.registration.process.as_str())
+            || record.session_identity.as_deref() != Some(&candidacy.registration.session_identity)
+            || record.connection_generation != candidacy.registration.connection_generation
+            || record.round.as_deref() != Some(round.as_str())
+            || record.candidate_path.as_deref() != Some(candidacy.candidate_path.as_str())
+        {
+            return Err(Error::Conflict);
+        }
+        let witness_path = record.claim_witness.ok_or(Error::Conflict)?;
+        let (witness_data, witness_stat) = self
+            .client
+            .get_data(&witness_path)
+            .await
+            .map_err(map_read_error)?;
+        let witness: ClaimWitness = decode(&witness_data)?;
+        if witness_stat.ephemeral_owner != self.client.session_id().0
+            || witness.epoch != record.epoch
+            || witness.process != candidacy.registration.process.as_str()
+            || witness.round != round.as_str()
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(EpochClaim::observed(
+            seen.scope.clone(),
+            record.epoch,
+            candidacy.registration.process.clone(),
+            candidacy.registration.connection_generation,
+            round.clone(),
+            witness_path,
+        ))
+    }
+
+    fn bump_invalidation(&self) -> Result<u64, Error> {
+        increment_atomic(&self.invalidation_generation)
+    }
+}
+
+impl PartitionCoordination for ZookeeperCoordination {
+    fn register<'a>(
+        &'a self,
+        slot: Slot,
+        process: ProcessId,
+    ) -> CoordinationFuture<'a, Registration> {
+        Box::pin(async move {
+            let generation = self.check_connected()?;
+            let paths = self.ensure_scope(slot.scope()).await?;
+            let session_identity = self.client.session_id().0.to_string();
+            let slot_path = Self::slot_path(&paths, slot.rank());
+            let witness = Self::witness_path(&paths, &process, &session_identity, generation);
+            self.ensure_directory(witness.rsplit_once('/').expect("witness has parent").0)
+                .await?;
+            let record = RegistrationRecord {
+                process: process.as_str().to_owned(),
+                session_identity: session_identity.clone(),
+                connection_generation: generation,
+                witness: witness.clone(),
+            };
+            let record_data = encode(&record)?;
+            let witness_data = encode(&WitnessRecord {
+                process: process.as_str().to_owned(),
+                session_identity: session_identity.clone(),
+                connection_generation: generation,
+            })?;
+            let (_, guard_stat) = self.guard(&paths, slot.scope()).await?;
+            let existing = self.client.get_data(&slot_path).await;
+            let mut multi = self.client.new_multi_writer();
+            multi
+                .add_check_version(&paths.guard, guard_stat.version)
+                .map_err(map_write_error)?;
+            match existing {
+                Ok((data, stat)) => {
+                    let old: RegistrationRecord = decode(&data)?;
+                    if stat.ephemeral_owner != self.client.session_id().0
+                        || old.process != record.process
+                        || old.session_identity != record.session_identity
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    if old == record {
+                        return self.resolve_registration(&slot, &record).await;
+                    }
+                    let witness_exists = self
+                        .client
+                        .check_stat(&witness)
+                        .await
+                        .map_err(map_read_error)?
+                        .is_some();
+                    if witness_exists {
+                        return self.resolve_registration(&slot, &record).await;
+                    }
+                    multi
+                        .add_check_version(&slot_path, stat.version)
+                        .map_err(map_write_error)?;
+                    multi
+                        .add_set_data(&slot_path, &record_data, Some(stat.version))
+                        .map_err(map_write_error)?;
+                    multi
+                        .add_create(
+                            &witness,
+                            &witness_data,
+                            &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                        )
+                        .map_err(map_write_error)?;
+                }
+                Err(zookeeper_client::Error::NoNode) => {
+                    multi
+                        .add_create(
+                            &slot_path,
+                            &record_data,
+                            &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                        )
+                        .map_err(map_write_error)?;
+                    multi
+                        .add_create(
+                            &witness,
+                            &witness_data,
+                            &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                        )
+                        .map_err(map_write_error)?;
+                }
+                Err(error) => return Err(map_read_error(error)),
+            }
+            match multi.commit().await {
+                Ok(_) => self.resolve_registration(&slot, &record).await,
+                Err(error) => match self.resolve_registration(&slot, &record).await {
+                    Ok(registration) => Ok(registration),
+                    Err(_) => Err(map_write_error(error.into())),
+                },
+            }
+        })
+    }
+
+    fn join<'a>(
+        &'a self,
+        member: &'a Registration,
+        nonce: JoinId,
+    ) -> CoordinationFuture<'a, Candidacy> {
+        Box::pin(async move {
+            let (paths, _, witness_stat) = self.validate_registration(member).await?;
+            let marker = join_marker(&paths, &nonce);
+            if self
+                .client
+                .check_stat(&marker)
+                .await
+                .map_err(map_read_error)?
+                .is_some()
+            {
+                return self.resolve_candidacy(member, &nonce).await;
+            }
+            let (_, guard_stat) = self.guard(&paths, member.slot.scope()).await?;
+            let marker_data = encode(&JoinRecord {
+                process: member.process.as_str().to_owned(),
+                session_identity: member.session_identity.clone(),
+                connection_generation: member.connection_generation,
+                witness: member.witness.clone(),
+                nonce: nonce.as_str().to_owned(),
+            })?;
+            let candidate_data = encode(&CandidateRecord {
+                process: member.process.as_str().to_owned(),
+                session_identity: member.session_identity.clone(),
+                connection_generation: member.connection_generation,
+                witness: member.witness.clone(),
+                join_id: nonce.as_str().to_owned(),
+            })?;
+            let mut multi = self.client.new_multi_writer();
+            multi
+                .add_check_version(&paths.guard, guard_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_check_version(&member.witness, witness_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_create(
+                    &marker,
+                    &marker_data,
+                    &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                )
+                .map_err(map_write_error)?;
+            multi
+                .add_create(
+                    &format!("{}/{}", paths.candidates, candidate_prefix(&nonce)),
+                    &candidate_data,
+                    &CreateMode::EphemeralSequential.with_acls(Acls::creator_all()),
+                )
+                .map_err(map_write_error)?;
+            match multi.commit().await {
+                Ok(_) => self.resolve_candidacy(member, &nonce).await,
+                Err(error) => match self.resolve_candidacy(member, &nonce).await {
+                    Ok(candidacy) => Ok(candidacy),
+                    Err(_) => Err(map_write_error(error.into())),
+                },
+            }
+        })
+    }
+
+    fn observe<'a>(&'a self, scope: &'a Scope) -> CoordinationFuture<'a, Observation> {
+        Box::pin(async move {
+            let session_generation = self.check_connected()?;
+            let paths = self.ensure_scope(scope).await?;
+            let token = self.invalidation_generation.load(Ordering::Acquire);
+            let children = self
+                .client
+                .list_children(&paths.candidates)
+                .await
+                .map_err(map_read_error)?;
+            let mut ordered = Vec::with_capacity(children.len());
+            for name in children {
+                let sequence = candidate_sequence(&name)?;
+                let path = format!("{}/{}", paths.candidates, name);
+                let (data, stat) = self.client.get_data(&path).await.map_err(map_read_error)?;
+                let record: CandidateRecord = decode(&data)?;
+                if stat.ephemeral_owner.to_string() != record.session_identity
+                    || record.join_id.is_empty()
+                {
+                    return Err(Error::Conflict);
+                }
+                ordered.push((
+                    sequence,
+                    Candidate {
+                        process: ProcessId::new(record.process).map_err(|_| Error::Conflict)?,
+                        join_id: JoinId::new(record.join_id).map_err(|_| Error::Conflict)?,
+                        candidate_path: path,
+                    },
+                ));
+            }
+            ordered.sort_by_key(|(sequence, _)| *sequence);
+            if ordered.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(Error::Conflict);
+            }
+            let election_order: Vec<_> = ordered
+                .into_iter()
+                .map(|(_, candidate)| candidate)
+                .collect();
+            let (epoch_data, _) = self
+                .client
+                .get_data(&paths.epoch)
+                .await
+                .map_err(map_read_error)?;
+            let epoch: EpochRecord = decode(&epoch_data)?;
+            let mut claim = None;
+            let mut ready_owner = None;
+            if let (
+                Some(process),
+                Some(session),
+                Some(round),
+                Some(candidate_path),
+                Some(witness),
+            ) = (
+                epoch.owner.as_ref(),
+                epoch.session_identity.as_ref(),
+                epoch.round.as_ref(),
+                epoch.candidate_path.as_ref(),
+                epoch.claim_witness.as_ref(),
+            ) {
+                if let Ok((claim_data, claim_stat)) = self.client.get_data(witness).await {
+                    let claim_record: ClaimWitness = decode(&claim_data)?;
+                    if claim_stat.ephemeral_owner.to_string() == *session
+                        && claim_record.epoch == epoch.epoch
+                        && claim_record.process == *process
+                        && claim_record.round == *round
+                        && claim_record.candidate_path == *candidate_path
+                    {
+                        claim = Some(EpochClaim::observed(
+                            scope.clone(),
+                            epoch.epoch,
+                            ProcessId::new(process.clone()).map_err(|_| Error::Conflict)?,
+                            epoch.connection_generation,
+                            RoundId::new(round.clone()).map_err(|_| Error::Conflict)?,
+                            witness.clone(),
+                        ));
+                        let ready_path = ready_path(&paths, round);
+                        if let Ok((ready_data, ready_stat)) =
+                            self.client.get_data(&ready_path).await
+                        {
+                            let ready: ReadyRecord = decode(&ready_data)?;
+                            if ready_stat.ephemeral_owner.to_string() == *session
+                                && ready.epoch == epoch.epoch
+                                && ready.process == *process
+                                && ready.round == *round
+                            {
+                                ready_owner = Some(ReadyOwner {
+                                    process: ProcessId::new(process.clone())
+                                        .map_err(|_| Error::Conflict)?,
+                                    epoch: epoch.epoch,
+                                    binding: ReadyBinding::new(
+                                        ActivationId::new(ready.activation_id)
+                                            .map_err(|_| Error::Conflict)?,
+                                        ready.endpoint,
+                                    )?,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if self.invalidation_generation.load(Ordering::Acquire) != token
+                || self.connection_generation.load(Ordering::Acquire) != session_generation
+            {
+                return Err(Error::StaleObservation);
+            }
+            Ok(Observation::observed(
+                scope.clone(),
+                session_generation,
+                election_order,
+                claim,
+                ready_owner,
+                token,
+            ))
+        })
+    }
+
+    fn acquire<'a>(
+        &'a self,
+        candidacy: &'a Candidacy,
+        seen: &'a Observation,
+        round: RoundId,
+    ) -> CoordinationFuture<'a, EpochClaim> {
+        Box::pin(async move {
+            let generation = self.check_connected()?;
+            if candidacy.registration.slot.scope() != &seen.scope
+                || seen.session_generation != generation
+                || seen.refresh_token != self.invalidation_generation.load(Ordering::Acquire)
+            {
+                return Err(Error::StaleObservation);
+            }
+            let first = seen.election_order.first().ok_or(Error::Unavailable)?;
+            if first.join_id != candidacy.join_id
+                || first.process != *candidacy.registration.process()
+                || first.candidate_path != candidacy.candidate_path
+            {
+                return Err(Error::Conflict);
+            }
+            let (paths, _, witness_stat) =
+                self.validate_registration(&candidacy.registration).await?;
+            let current_candidates = self
+                .client
+                .list_children(&paths.candidates)
+                .await
+                .map_err(map_read_error)?;
+            let mut ordered: Vec<_> = current_candidates
+                .iter()
+                .map(|name| candidate_sequence(name).map(|sequence| (sequence, name)))
+                .collect::<Result<_, _>>()?;
+            ordered.sort_by_key(|(sequence, _)| *sequence);
+            if ordered
+                .first()
+                .map(|(_, name)| format!("{}/{}", paths.candidates, name))
+                != Some(candidacy.candidate_path.clone())
+            {
+                return Err(Error::Conflict);
+            }
+            let (candidate_data, candidate_stat) = self
+                .client
+                .get_data(&candidacy.candidate_path)
+                .await
+                .map_err(map_read_error)?;
+            let candidate_record: CandidateRecord = decode(&candidate_data)?;
+            if candidate_stat.ephemeral_owner != self.client.session_id().0
+                || candidate_record.process != candidacy.registration.process.as_str()
+                || candidate_record.join_id != candidacy.join_id.as_str()
+            {
+                return Err(Error::Expired);
+            }
+            let (_, guard_stat) = self
+                .guard(&paths, candidacy.registration.slot.scope())
+                .await?;
+            let (epoch_data, epoch_stat) = self
+                .client
+                .get_data(&paths.epoch)
+                .await
+                .map_err(map_read_error)?;
+            let current: EpochRecord = decode(&epoch_data)?;
+            let round_path = claim_path(&paths, &round);
+            if current.owner.as_deref() == Some(candidacy.registration.process.as_str())
+                && current.session_identity.as_deref()
+                    == Some(&candidacy.registration.session_identity)
+                && current.connection_generation == generation
+                && current.round.as_deref() == Some(round.as_str())
+            {
+                if let Some(witness) = current.claim_witness.as_ref() {
+                    if let Ok((data, stat)) = self.client.get_data(witness).await {
+                        let record: ClaimWitness = decode(&data)?;
+                        if stat.ephemeral_owner == self.client.session_id().0
+                            && record.epoch == current.epoch
+                        {
+                            return Ok(EpochClaim::observed(
+                                seen.scope.clone(),
+                                current.epoch,
+                                candidacy.registration.process.clone(),
+                                generation,
+                                round,
+                                witness.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+            let next_epoch = current.epoch.checked_add(1).ok_or(Error::Unavailable)?;
+            let next = EpochRecord {
+                epoch: next_epoch,
+                owner: Some(candidacy.registration.process.as_str().to_owned()),
+                session_identity: Some(candidacy.registration.session_identity.clone()),
+                connection_generation: generation,
+                round: Some(round.as_str().to_owned()),
+                candidate_path: Some(candidacy.candidate_path.clone()),
+                claim_witness: Some(round_path.clone()),
+            };
+            let witness = ClaimWitness {
+                epoch: next_epoch,
+                process: candidacy.registration.process.as_str().to_owned(),
+                session_identity: candidacy.registration.session_identity.clone(),
+                connection_generation: generation,
+                round: round.as_str().to_owned(),
+                candidate_path: candidacy.candidate_path.clone(),
+            };
+            let mut multi = self.client.new_multi_writer();
+            multi
+                .add_check_version(&paths.guard, guard_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_check_version(&candidacy.candidate_path, candidate_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_check_version(&candidacy.registration.witness, witness_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_check_version(&paths.epoch, epoch_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_set_data(&paths.epoch, &encode(&next)?, Some(epoch_stat.version))
+                .map_err(map_write_error)?;
+            multi
+                .add_create(
+                    &round_path,
+                    &encode(&witness)?,
+                    &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                )
+                .map_err(map_write_error)?;
+            match multi.commit().await {
+                Ok(_) => Ok(EpochClaim::observed(
+                    seen.scope.clone(),
+                    next_epoch,
+                    candidacy.registration.process.clone(),
+                    generation,
+                    round,
+                    round_path,
+                )),
+                Err(error) => match self.resolve_claim(seen, candidacy, &round).await {
+                    Ok(claim) => Ok(claim),
+                    Err(_) => Err(map_write_error(error.into())),
+                },
+            }
+        })
+    }
+
+    fn advertise<'a>(
+        &'a self,
+        claim: &'a EpochClaim,
+        ready: ReadyBinding,
+    ) -> CoordinationFuture<'a, ()> {
+        Box::pin(async move {
+            let generation = self.check_connected()?;
+            if claim.session_generation != generation {
+                return Err(Error::StaleObservation);
+            }
+            let paths = self.ensure_scope(&claim.scope).await?;
+            let (_, guard_stat) = self.guard(&paths, &claim.scope).await?;
+            let (epoch_data, epoch_stat) = self
+                .client
+                .get_data(&paths.epoch)
+                .await
+                .map_err(map_read_error)?;
+            let epoch: EpochRecord = decode(&epoch_data)?;
+            if epoch.epoch != claim.epoch
+                || epoch.owner.as_deref() != Some(claim.process.as_str())
+                || epoch.connection_generation != claim.session_generation
+                || epoch.claim_witness.as_deref() != Some(claim.claim_witness.as_str())
+            {
+                return Err(Error::StaleObservation);
+            }
+            let (witness_data, witness_stat) = self
+                .client
+                .get_data(&claim.claim_witness)
+                .await
+                .map_err(map_read_error)?;
+            let witness: ClaimWitness = decode(&witness_data)?;
+            if witness.epoch != claim.epoch
+                || witness.process != claim.process.as_str()
+                || witness.session_identity.as_str() != self.client.session_id().0.to_string()
+            {
+                return Err(Error::Expired);
+            }
+            let candidate_path = epoch.candidate_path.clone().ok_or(Error::Conflict)?;
+            let (_, candidate_stat) = self
+                .client
+                .get_data(&candidate_path)
+                .await
+                .map_err(map_read_error)?;
+            if candidate_stat.ephemeral_owner != self.client.session_id().0 {
+                return Err(Error::Expired);
+            }
+            let path = ready_path(&paths, claim.round.as_str());
+            let record = ReadyRecord {
+                epoch: claim.epoch,
+                process: claim.process.as_str().to_owned(),
+                session_identity: self.client.session_id().0.to_string(),
+                connection_generation: generation,
+                round: claim.round.as_str().to_owned(),
+                activation_id: ready.activation_id().as_str().to_owned(),
+                endpoint: ready.endpoint().to_owned(),
+            };
+            let bytes = encode(&record)?;
+            if let Ok((existing, stat)) = self.client.get_data(&path).await {
+                if existing == bytes && stat.ephemeral_owner == self.client.session_id().0 {
+                    return Ok(());
+                }
+                return Err(Error::Conflict);
+            }
+            let mut multi = self.client.new_multi_writer();
+            multi
+                .add_check_version(&paths.guard, guard_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_check_version(&paths.epoch, epoch_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_check_version(&candidate_path, candidate_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_check_version(&claim.claim_witness, witness_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_create(
+                    &path,
+                    &bytes,
+                    &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                )
+                .map_err(map_write_error)?;
+            match multi.commit().await {
+                Ok(_) => Ok(()),
+                Err(error) => match self.client.get_data(&path).await {
+                    Ok((existing, stat))
+                        if existing == bytes
+                            && stat.ephemeral_owner == self.client.session_id().0 =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(map_write_error(error.into())),
+                },
+            }
+        })
+    }
+
+    fn changed<'a>(&'a self, after: &'a Observation) -> CoordinationFuture<'a, Invalidation> {
+        Box::pin(async move {
+            self.check_connected()?;
+            let paths = self.ensure_scope(&after.scope).await?;
+            let (children, child_watch) = self
+                .client
+                .list_and_watch_children(&paths.candidates)
+                .await
+                .map_err(map_read_error)?;
+            let (epoch_data, _, epoch_watch) = self
+                .client
+                .get_and_watch_data(&paths.epoch)
+                .await
+                .map_err(map_read_error)?;
+            let current = self.observe(&after.scope).await?;
+            let names_changed = children.len() != after.election_order.len()
+                || after.election_order.iter().any(|candidate| {
+                    !children.iter().any(|name| {
+                        format!("{}/{}", paths.candidates, name) == candidate.candidate_path
+                    })
+                });
+            let epoch_changed = decode::<EpochRecord>(&epoch_data)?.epoch
+                != after.claim.as_ref().map_or(0, EpochClaim::epoch)
+                && after.claim.is_some();
+            if names_changed
+                || epoch_changed
+                || current.ready_owner != after.ready_owner
+                || current.claim != after.claim
+            {
+                return Ok(Invalidation {
+                    generation: self.bump_invalidation()?,
+                });
+            }
+            tokio::select! {
+                _ = child_watch.changed() => {},
+                _ = epoch_watch.changed() => {},
+            }
+            Ok(Invalidation {
+                generation: self.bump_invalidation()?,
+            })
+        })
+    }
+
+    fn withdraw<'a>(&'a self, member: &'a Registration) -> CoordinationFuture<'a, ()> {
+        Box::pin(async move {
+            let (paths, slot_path, witness_stat) = self.validate_registration(member).await?;
+            let (slot_data, slot_stat) = self
+                .client
+                .get_data(&slot_path)
+                .await
+                .map_err(map_read_error)?;
+            let (_, guard_stat) = self.guard(&paths, member.slot.scope()).await?;
+            let slots: RegistrationRecord = decode(&slot_data)?;
+            if slots.witness != member.witness {
+                return Err(Error::StaleObservation);
+            }
+            let mut targets = vec![
+                (slot_path, slot_stat),
+                (member.witness.clone(), witness_stat),
+            ];
+            let markers = self
+                .client
+                .list_children(&paths.joins)
+                .await
+                .map_err(map_read_error)?;
+            for child in markers {
+                let path = format!("{}/{}", paths.joins, child);
+                let Ok((data, marker_stat)) = self.client.get_data(&path).await else {
+                    continue;
+                };
+                let Ok(marker): Result<JoinRecord, _> = decode(&data) else {
+                    continue;
+                };
+                if marker.process == member.process.as_str()
+                    && marker.session_identity == member.session_identity
+                {
+                    let children = self
+                        .client
+                        .list_children(&paths.candidates)
+                        .await
+                        .map_err(map_read_error)?;
+                    let prefix = candidate_prefix_from_raw(&marker.nonce);
+                    for candidate_name in children.iter().filter(|name| name.starts_with(&prefix)) {
+                        let candidate_path = format!("{}/{}", paths.candidates, candidate_name);
+                        if let Ok((_, stat)) = self.client.get_data(&candidate_path).await {
+                            if stat.ephemeral_owner == self.client.session_id().0 {
+                                targets.push((candidate_path, stat));
+                            }
+                        }
+                    }
+                    targets.push((path, marker_stat));
+                }
+            }
+            let claim_children = self
+                .client
+                .list_children(&paths.claims)
+                .await
+                .map_err(map_read_error)?;
+            for child in claim_children {
+                let path = format!("{}/{}", paths.claims, child);
+                if let Ok((data, stat)) = self.client.get_data(&path).await {
+                    if let Ok(record) = decode::<ClaimWitness>(&data) {
+                        if record.process == member.process.as_str()
+                            && record.session_identity == member.session_identity
+                            && stat.ephemeral_owner == self.client.session_id().0
+                            && !targets.iter().any(|(target, _)| target == &path)
+                        {
+                            targets.push((path, stat));
+                        }
+                    }
+                }
+            }
+            let ready_children = self
+                .client
+                .list_children(&paths.ready)
+                .await
+                .map_err(map_read_error)?;
+            for child in ready_children {
+                let path = format!("{}/{}", paths.ready, child);
+                if let Ok((data, stat)) = self.client.get_data(&path).await {
+                    if let Ok(record) = decode::<ReadyRecord>(&data) {
+                        if record.process == member.process.as_str()
+                            && record.session_identity == member.session_identity
+                            && stat.ephemeral_owner == self.client.session_id().0
+                            && !targets.iter().any(|(target, _)| target == &path)
+                        {
+                            targets.push((path, stat));
+                        }
+                    }
+                }
+            }
+            targets.sort_by(|left, right| left.0.cmp(&right.0));
+            targets.dedup_by(|left, right| left.0 == right.0);
+            if targets.len() > 48 {
+                return Err(Error::Unavailable);
+            }
+            let mut multi = self.client.new_multi_writer();
+            multi
+                .add_check_version(&paths.guard, guard_stat.version)
+                .map_err(map_write_error)?;
+            for (path, stat) in &targets {
+                multi
+                    .add_check_version(path, stat.version)
+                    .map_err(map_write_error)?;
+            }
+            for (path, stat) in &targets {
+                multi
+                    .add_delete(path, Some(stat.version))
+                    .map_err(map_write_error)?;
+            }
+            match multi.commit().await {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    let mut all_missing = true;
+                    for (path, _) in &targets {
+                        if self
+                            .client
+                            .check_stat(path)
+                            .await
+                            .map_err(map_read_error)?
+                            .is_some()
+                        {
+                            all_missing = false;
+                            break;
+                        }
+                    }
+                    if all_missing {
+                        Ok(())
+                    } else {
+                        Err(map_write_error(error.into()))
+                    }
+                }
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+struct ScopePaths {
+    base: String,
+    descriptor: String,
+    guard: String,
+    epoch: String,
+    slots: String,
+    witnesses: String,
+    joins: String,
+    candidates: String,
+    claims: String,
+    ready: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct GuardRecord {
+    active: bool,
+    configuration_digest: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct RegistrationRecord {
+    process: String,
+    session_identity: String,
+    connection_generation: u64,
+    witness: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct WitnessRecord {
+    process: String,
+    session_identity: String,
+    connection_generation: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct JoinRecord {
+    process: String,
+    session_identity: String,
+    connection_generation: u64,
+    witness: String,
+    nonce: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct CandidateRecord {
+    process: String,
+    session_identity: String,
+    connection_generation: u64,
+    witness: String,
+    join_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct EpochRecord {
+    epoch: u64,
+    owner: Option<String>,
+    session_identity: Option<String>,
+    connection_generation: u64,
+    round: Option<String>,
+    candidate_path: Option<String>,
+    claim_witness: Option<String>,
+}
+
+impl EpochRecord {
+    fn empty() -> Self {
+        Self {
+            epoch: 0,
+            owner: None,
+            session_identity: None,
+            connection_generation: 0,
+            round: None,
+            candidate_path: None,
+            claim_witness: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct ClaimWitness {
+    epoch: u64,
+    process: String,
+    session_identity: String,
+    connection_generation: u64,
+    round: String,
+    candidate_path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct ReadyRecord {
+    epoch: u64,
+    process: String,
+    session_identity: String,
+    connection_generation: u64,
+    round: String,
+    activation_id: String,
+    endpoint: String,
+}
+
+fn valid_root(root: &str) -> bool {
+    root.starts_with('/')
+        && root.len() > 1
+        && !root.ends_with('/')
+        && !root.contains("//")
+        && root
+            .split('/')
+            .skip(1)
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && root
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'_' | b'-' | b'.'))
+}
+
+fn encode_segment(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        use std::fmt::Write;
+        let _ = write!(&mut encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+fn join_marker(paths: &ScopePaths, nonce: &JoinId) -> String {
+    format!("{}/{}", paths.joins, encode_segment(nonce.as_str()))
+}
+
+fn candidate_prefix(nonce: &JoinId) -> String {
+    candidate_prefix_from_raw(nonce.as_str())
+}
+
+fn candidate_prefix_from_raw(nonce: &str) -> String {
+    format!("candidate-{}-", encode_segment(nonce))
+}
+
+fn claim_path(paths: &ScopePaths, round: &RoundId) -> String {
+    format!("{}/{}", paths.claims, encode_segment(round.as_str()))
+}
+
+fn ready_path(paths: &ScopePaths, round: &str) -> String {
+    format!("{}/{}", paths.ready, encode_segment(round))
+}
+
+fn candidate_sequence(name: &str) -> Result<u64, Error> {
+    let (prefix, suffix) = name.rsplit_once('-').ok_or(Error::Conflict)?;
+    if !prefix.starts_with("candidate-")
+        || suffix.is_empty()
+        || !suffix.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(Error::Conflict);
+    }
+    suffix.parse().map_err(|_| Error::Conflict)
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
+    serde_json::to_vec(value).map_err(|_| Error::Conflict)
+}
+
+fn increment_atomic(value: &AtomicU64) -> Result<u64, Error> {
+    let mut current = value.load(Ordering::Acquire);
+    loop {
+        let next = current.checked_add(1).ok_or(Error::Unavailable)?;
+        match value.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(next),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn decode<T: for<'de> Deserialize<'de>>(data: &[u8]) -> Result<T, Error> {
+    serde_json::from_slice(data).map_err(|_| Error::Conflict)
+}
+
+fn session_error(state: SessionState) -> Error {
+    match state {
+        SessionState::Expired | SessionState::AuthFailed | SessionState::Closed => Error::Expired,
+        SessionState::Disconnected | SessionState::ConnectedReadOnly => Error::Disconnected,
+        SessionState::SyncConnected => Error::Unavailable,
+    }
+}
+
+fn map_read_error(error: zookeeper_client::Error) -> Error {
+    match error {
+        zookeeper_client::Error::SessionExpired
+        | zookeeper_client::Error::AuthFailed
+        | zookeeper_client::Error::ClientClosed => Error::Expired,
+        zookeeper_client::Error::ConnectionLoss
+        | zookeeper_client::Error::Timeout
+        | zookeeper_client::Error::NoHosts => Error::Unavailable,
+        zookeeper_client::Error::NoNode => Error::Conflict,
+        zookeeper_client::Error::NotReadOnly => Error::Disconnected,
+        zookeeper_client::Error::BadVersion
+        | zookeeper_client::Error::NodeExists
+        | zookeeper_client::Error::NoAuth => Error::Conflict,
+        _ => Error::Unavailable,
+    }
+}
+
+fn map_write_error(error: zookeeper_client::Error) -> Error {
+    match error {
+        zookeeper_client::Error::ConnectionLoss | zookeeper_client::Error::Timeout => {
+            Error::UnknownCompletion
+        }
+        other => map_read_error(other),
+    }
+}

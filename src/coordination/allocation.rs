@@ -183,10 +183,14 @@ impl AllocationState {
 pub struct EvidenceRef {
     scope: Scope,
     revision: RecordRevision,
+    term: AssignmentTerm,
     generation: MembershipGeneration,
     allocation: AllocationId,
+    store_uuid: String,
     session: SessionId,
+    round: String,
     decision: EvidenceDecision,
+    protected: BTreeSet<AllocationId>,
     record: String,
 }
 
@@ -202,22 +206,30 @@ impl EvidenceRef {
     pub(crate) fn verified(
         scope: Scope,
         revision: RecordRevision,
+        term: AssignmentTerm,
         generation: MembershipGeneration,
         allocation: AllocationId,
+        store_uuid: String,
         session: SessionId,
+        round: String,
         decision: EvidenceDecision,
+        protected: BTreeSet<AllocationId>,
         record: String,
     ) -> Result<Self, Error> {
-        if record.is_empty() {
+        if record.is_empty() || store_uuid.is_empty() || round.is_empty() {
             return Err(Error::InvalidIdentity);
         }
         Ok(Self {
             scope,
             revision,
+            term,
             generation,
             allocation,
+            store_uuid,
             session,
+            round,
             decision,
+            protected,
             record,
         })
     }
@@ -299,6 +311,10 @@ pub trait AllocationAuthority: Send + Sync {
 /// Requested authoritative membership transition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Change {
+    Bootstrap {
+        binding: StoreBinding,
+        evidence: EvidenceRef,
+    },
     AddRecovering(StoreBinding),
     Exclude {
         requester: AllocationId,
@@ -360,6 +376,7 @@ pub fn validate_transition(
     expected: &Expected,
     change: &Change,
 ) -> Result<ValidatedChange, Error> {
+    validate_state(state)?;
     if state.scope != expected.scope
         || state.revision != expected.revision
         || state.term != expected.term
@@ -376,6 +393,26 @@ pub fn validate_transition(
             .ok_or(Error::CounterOverflow)?,
     );
     let membership_changed = match change {
+        Change::Bootstrap { binding, evidence } => {
+            if state.phase != Phase::Unassigned
+                || state.primary.is_some()
+                || !state.copies.is_empty()
+                || !state.protected.is_empty()
+                || !state.recovering.is_empty()
+            {
+                return Err(Error::InvalidTransition(
+                    "bootstrap is allowed only for a new empty allocation record",
+                ));
+            }
+            validate_bootstrap_evidence(state, evidence, binding)?;
+            next.copies
+                .insert(binding.allocation.clone(), binding.clone());
+            next.protected.insert(binding.allocation.clone());
+            next.primary = Some(binding.allocation.clone());
+            next.term = AssignmentTerm(state.term.0.checked_add(1).ok_or(Error::CounterOverflow)?);
+            next.phase = Phase::Preparing;
+            true
+        }
         Change::AddRecovering(binding) => {
             let id = &binding.allocation;
             if state.copies.contains_key(id) || state.recovering.contains(id) {
@@ -497,6 +534,7 @@ pub fn validate_transition(
                 .ok_or(Error::CounterOverflow)?,
         );
     }
+    validate_state(&next)?;
     Ok(ValidatedChange {
         next,
         membership_changed,
@@ -512,15 +550,72 @@ fn validate_evidence(
     let binding = state.copies.get(allocation).ok_or(Error::InvalidEvidence)?;
     if evidence.scope != state.scope
         || evidence.revision != state.revision
+        || evidence.term != state.term
         || evidence.generation != state.generation
         || &evidence.allocation != allocation
         || evidence.decision != decision
         || evidence.record.is_empty()
+        || evidence.protected != state.protected
+        || evidence.store_uuid != binding.store_uuid
         || evidence.session != binding.session
     {
         return Err(Error::InvalidEvidence);
     }
     Ok(())
+}
+
+fn validate_bootstrap_evidence(
+    state: &AllocationState,
+    evidence: &EvidenceRef,
+    binding: &StoreBinding,
+) -> Result<(), Error> {
+    if evidence.scope != state.scope
+        || evidence.revision != state.revision
+        || evidence.term != state.term
+        || evidence.generation != state.generation
+        || evidence.allocation != binding.allocation
+        || evidence.store_uuid != binding.store_uuid
+        || evidence.session != binding.session
+        || evidence.decision != EvidenceDecision::FreshEmptyStore
+        || !evidence.protected.is_empty()
+        || evidence.record.is_empty()
+    {
+        return Err(Error::InvalidEvidence);
+    }
+    Ok(())
+}
+
+fn validate_state(state: &AllocationState) -> Result<(), Error> {
+    let copy_ids: BTreeSet<_> = state.copies.keys().cloned().collect();
+    if state
+        .copies
+        .iter()
+        .any(|(allocation, binding)| allocation != &binding.allocation)
+        || !state.protected.is_subset(&copy_ids)
+        || !state.recovering.is_subset(&copy_ids)
+        || !state.protected.is_disjoint(&state.recovering)
+    {
+        return Err(Error::InvalidTransition(
+            "allocation state has inconsistent membership",
+        ));
+    }
+    match state.phase {
+        Phase::Unassigned if state.primary.is_some() || !state.protected.is_empty() => Err(
+            Error::InvalidTransition("unassigned state has an owner or protected copies"),
+        ),
+        Phase::Preparing | Phase::Active
+            if state
+                .primary
+                .as_ref()
+                .map_or(true, |primary| !state.protected.contains(primary)) =>
+        {
+            Err(Error::InvalidTransition(
+                "assigned state has no protected primary",
+            ))
+        }
+        Phase::Unavailable => Ok(()),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -570,10 +665,14 @@ mod tests {
         EvidenceRef::verified(
             state.scope.clone(),
             state.revision,
+            state.term,
             state.generation,
             allocation.clone(),
+            state.copies[allocation].store_uuid.clone(),
             state.copies[allocation].session,
+            format!("round-{}", allocation.as_str()),
             decision,
+            state.protected.clone(),
             format!("evidence-{}", allocation.as_str()),
         )
         .unwrap()
@@ -685,5 +784,53 @@ mod tests {
         .next;
         assert_eq!(active.phase, Phase::Active);
         assert_eq!(active.generation.value(), 7);
+    }
+
+    #[test]
+    fn bootstrap_requires_one_use_fresh_store_evidence_and_starts_preparing() {
+        let state = AllocationState::unassigned(scope());
+        let first = binding("first", 8);
+        let evidence = EvidenceRef::verified(
+            state.scope.clone(),
+            state.revision,
+            state.term,
+            state.generation,
+            first.allocation.clone(),
+            first.store_uuid.clone(),
+            first.session,
+            "genesis-round".into(),
+            EvidenceDecision::FreshEmptyStore,
+            BTreeSet::new(),
+            "fresh-proof".into(),
+        )
+        .unwrap();
+        let next = validate_transition(
+            &state,
+            &expected(&state, "bootstrap-first"),
+            &Change::Bootstrap {
+                binding: first,
+                evidence,
+            },
+        )
+        .unwrap()
+        .next;
+        assert_eq!(next.phase, Phase::Preparing);
+        assert_eq!(next.term.value(), 1);
+        assert_eq!(next.generation.value(), 1);
+        assert_eq!(next.protected, BTreeSet::from([id("first")]));
+    }
+
+    #[test]
+    fn counter_overflow_fails_closed() {
+        let mut state = AllocationState::unassigned(scope());
+        state.revision = RecordRevision::new(u64::MAX);
+        assert_eq!(
+            validate_transition(
+                &state,
+                &expected(&state, "overflow"),
+                &Change::AddRecovering(binding("copy", 9)),
+            ),
+            Err(Error::CounterOverflow)
+        );
     }
 }

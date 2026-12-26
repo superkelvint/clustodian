@@ -114,11 +114,11 @@ opaque_id!(ActivationId);
 /// Fields are private so callers cannot manufacture current ownership.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Registration {
-    slot: Slot,
-    process: ProcessId,
-    session_identity: String,
-    connection_generation: u64,
-    witness: String,
+    pub(crate) slot: Slot,
+    pub(crate) process: ProcessId,
+    pub(crate) session_identity: String,
+    pub(crate) connection_generation: u64,
+    pub(crate) witness: String,
 }
 
 impl Registration {
@@ -136,9 +136,9 @@ impl Registration {
 /// One stable enrollment attempt for a registered process.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Candidacy {
-    registration: Registration,
-    join_id: JoinId,
-    candidate_path: String,
+    pub(crate) registration: Registration,
+    pub(crate) join_id: JoinId,
+    pub(crate) candidate_path: String,
 }
 
 impl Candidacy {
@@ -155,6 +155,7 @@ impl Candidacy {
 pub struct Candidate {
     pub process: ProcessId,
     pub join_id: JoinId,
+    pub(crate) candidate_path: String,
 }
 
 /// A ready endpoint published after application-level activation.
@@ -186,12 +187,12 @@ impl ReadyBinding {
 /// An immutable read model. It is not a linearizable multi-key snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Observation {
-    scope: Scope,
-    session_generation: u64,
-    election_order: Vec<Candidate>,
-    claim: Option<EpochClaim>,
-    ready_owner: Option<ReadyOwner>,
-    refresh_token: u64,
+    pub(crate) scope: Scope,
+    pub(crate) session_generation: u64,
+    pub(crate) election_order: Vec<Candidate>,
+    pub(crate) claim: Option<EpochClaim>,
+    pub(crate) ready_owner: Option<ReadyOwner>,
+    pub(crate) refresh_token: u64,
 }
 
 impl Observation {
@@ -219,12 +220,12 @@ pub struct ReadyOwner {
 /// Persistent, checked epoch acquired by one current election candidate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EpochClaim {
-    scope: Scope,
-    epoch: u64,
-    process: ProcessId,
-    session_generation: u64,
-    round: RoundId,
-    claim_witness: String,
+    pub(crate) scope: Scope,
+    pub(crate) epoch: u64,
+    pub(crate) process: ProcessId,
+    pub(crate) session_generation: u64,
+    pub(crate) round: RoundId,
+    pub(crate) claim_witness: String,
 }
 
 impl EpochClaim {
