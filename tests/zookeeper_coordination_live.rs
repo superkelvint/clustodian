@@ -217,4 +217,40 @@ async fn election_claim_readiness_withdrawal_and_readmission_are_fenced() {
         clustodian::coordination::partition::Error::UnsupportedConfiguration
     );
     assert!(first.observe(&second_scope).await.is_ok());
+
+    let raw_client = zookeeper_client::Client::connector()
+        .with_session_timeout(Duration::from_secs(10))
+        .with_connection_timeout(Duration::from_secs(3))
+        .with_auth("digest", b"clustodian:secret")
+        .connect(&endpoints)
+        .await
+        .expect("authenticated raw client");
+    let encode = |value: &str| {
+        value
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let descriptor = format!(
+        "/clustodian-live-contract-v1/clusters/{}/resources/{}/{}/partitions/{}/descriptor",
+        encode(scope.cluster_incarnation()),
+        encode(scope.resource().as_str()),
+        encode(scope.resource_incarnation()),
+        encode(scope.partition().as_str()),
+    );
+    raw_client
+        .delete(&descriptor, None)
+        .await
+        .expect("delete election descriptor while retaining external guard");
+    assert_eq!(
+        second
+            .register(
+                Slot::new(scope.clone(), 2),
+                ProcessId::new("must-not-resurrect").unwrap(),
+            )
+            .await
+            .unwrap_err(),
+        clustodian::coordination::partition::Error::Conflict
+    );
 }
