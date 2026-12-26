@@ -41,7 +41,7 @@ CLUSTODIAN_ZK_ENDPOINTS='127.0.0.1:22181,127.0.0.1:22281,127.0.0.1:22381' \
   --features zookeeper -- --ignored --nocapture
 ```
 
-Both named live tests passed on ZooKeeper 3.9.3. The client contract verifies multi, ephemeral owner, one-shot data watches and session disconnect/reconnect after stopping and restarting one ensemble member. The provider contract verifies two participant registrations, stable join IDs, election ordering, invalidation on a new candidate, first-candidate claim, rejection of a non-head claim, readiness publication and observation, withdrawal, and next-epoch reassignment. These do not cover injected lost replies, deletion/recreation races, watch predecessor races, session expiry, or multi-shard independence.
+Both named live tests passed on ZooKeeper 3.9.3. The client contract verifies multi, ephemeral owner, one-shot data watches and session disconnect/reconnect after stopping and restarting one ensemble member. The provider contract verifies two participant registrations, stable join IDs, election ordering, invalidation on a new candidate and on ready publication, first-candidate claim, rejection of a non-head claim, independent owners on two partitions, readiness observation, withdrawal, and next-epoch reassignment. These do not cover injected lost replies, deletion/recreation races, predecessor-specific watches, or session expiry.
 
 ## Outstanding acceptance work
 

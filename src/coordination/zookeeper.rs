@@ -1085,6 +1085,11 @@ impl PartitionCoordination for ZookeeperCoordination {
                 .get_and_watch_data(&paths.epoch)
                 .await
                 .map_err(map_read_error)?;
+            let (ready_children, ready_watch) = self
+                .client
+                .list_and_watch_children(&paths.ready)
+                .await
+                .map_err(map_read_error)?;
             let current = self.observe(&after.scope).await?;
             let names_changed = children.len() != after.election_order.len()
                 || after.election_order.iter().any(|candidate| {
@@ -1095,8 +1100,13 @@ impl PartitionCoordination for ZookeeperCoordination {
             let epoch_changed = decode::<EpochRecord>(&epoch_data)?.epoch
                 != after.claim.as_ref().map_or(0, EpochClaim::epoch)
                 && after.claim.is_some();
+            let ready_changed = after.claim.as_ref().is_some_and(|claim| {
+                ready_children.contains(&encode_segment(claim.round.as_str()))
+                    != after.ready_owner.is_some()
+            });
             if names_changed
                 || epoch_changed
+                || ready_changed
                 || current.ready_owner != after.ready_owner
                 || current.claim != after.claim
             {
@@ -1107,6 +1117,7 @@ impl PartitionCoordination for ZookeeperCoordination {
             tokio::select! {
                 _ = child_watch.changed() => {},
                 _ = epoch_watch.changed() => {},
+                _ = ready_watch.changed() => {},
             }
             Ok(Invalidation {
                 generation: self.bump_invalidation()?,

@@ -84,6 +84,41 @@ async fn election_claim_readiness_withdrawal_and_readmission_are_fenced() {
         )
         .await
         .expect("first candidate claims epoch");
+
+    let second_scope = Scope::new(
+        format!("cluster-{suffix}"),
+        ResourceId::new("resource").expect("resource"),
+        "resource-incarnation",
+        PartitionId::new("partition-2").expect("second partition"),
+        "sha256:fixture-configuration",
+    )
+    .expect("second scope");
+    let other_first = second
+        .register(
+            Slot::new(second_scope.clone(), 0),
+            ProcessId::new("participant-b").unwrap(),
+        )
+        .await
+        .expect("register independent shard participant");
+    let other_candidate = second
+        .join(&other_first, JoinId::new("join-b-shard2").unwrap())
+        .await
+        .expect("join independent shard");
+    let other_view = second
+        .observe(&second_scope)
+        .await
+        .expect("independent shard observation");
+    let other_claim = second
+        .acquire(
+            &other_candidate,
+            &other_view,
+            RoundId::new("round-b-shard2").unwrap(),
+        )
+        .await
+        .expect("independent shard claim");
+    assert_eq!(other_claim.epoch(), 1);
+    assert_eq!(first_claim.epoch(), 1);
+
     let second_view = second.observe(&scope).await.expect("second view");
     assert_eq!(
         second
@@ -96,13 +131,16 @@ async fn election_claim_readiness_withdrawal_and_readmission_are_fenced() {
             .expect_err("non-head candidate cannot claim"),
         clustodian::coordination::partition::Error::Conflict
     );
-    first
-        .advertise(
+    let no_ready_yet = second.observe(&scope).await.expect("pre-ready observation");
+    let (changed, advertised) = tokio::join!(
+        second.changed(&no_ready_yet),
+        first.advertise(
             &first_claim,
             ReadyBinding::new(ActivationId::new("activation-a").unwrap(), "http://a").unwrap(),
-        )
-        .await
-        .expect("publish ready state");
+        ),
+    );
+    changed.expect("ready publication invalidates observation");
+    advertised.expect("publish ready state");
     let ready = second.observe(&scope).await.expect("ready observation");
     assert_eq!(
         ready.ready_owner().expect("ready owner").process.as_str(),
