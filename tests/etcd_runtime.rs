@@ -416,6 +416,28 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
             .expect("same evidence and change resolve idempotently"),
         committed
     );
+    let before_loss = reader.read(&scope).await.unwrap();
+    assert_eq!(
+        worker_handle
+            .submit(
+                Expected {
+                    scope: scope.clone(),
+                    revision: before_loss.revision,
+                    term: before_loss.term,
+                    generation: before_loss.generation,
+                    change: clustodian::coordination::allocation::ChangeId::new(
+                        "live-owner-still-present",
+                    )
+                    .unwrap(),
+                },
+                AllocationOperation::MarkUnavailable {
+                    owner: binding.allocation.clone(),
+                    session: binding.session,
+                },
+            )
+            .await,
+        Err(clustodian::coordination::allocation::AuthorityError::StaleExpected)
+    );
     participant.revoke().await.expect("owner lease revoked");
     let before_loss = reader.read(&scope).await.unwrap();
     let unavailable = worker_handle
