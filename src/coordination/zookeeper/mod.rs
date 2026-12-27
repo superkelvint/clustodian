@@ -439,8 +439,21 @@ impl ZookeeperCoordination {
         member: &Registration,
     ) -> Result<(ScopePaths, String, Stat), Error> {
         let generation = self.check_connected()?;
+        if member.connection_generation != generation {
+            return Err(Error::StaleObservation);
+        }
+        self.validate_owned_registration(member).await
+    }
+
+    // Cleanup may retire an earlier connection generation of this same
+    // surviving session. Never use this weaker check to join or acquire.
+    async fn validate_owned_registration(
+        &self,
+        member: &Registration,
+    ) -> Result<(ScopePaths, String, Stat), Error> {
+        let generation = self.check_connected()?;
         if !self.session_is_current(&member.session_identity)
-            || member.connection_generation != generation
+            || member.connection_generation > generation
         {
             return Err(Error::StaleObservation);
         }
@@ -1524,7 +1537,8 @@ impl PartitionCoordination for ZookeeperCoordination {
 
     fn withdraw<'a>(&'a self, member: &'a Registration) -> CoordinationFuture<'a, ()> {
         Box::pin(async move {
-            let (paths, slot_path, witness_stat) = self.validate_registration(member).await?;
+            let (paths, slot_path, witness_stat) =
+                self.validate_owned_registration(member).await?;
             let (slot_data, slot_stat) = self
                 .client
                 .get_data(&slot_path)
@@ -1870,5 +1884,76 @@ fn map_write_error(error: zookeeper_client::Error) -> Error {
             Error::UnknownCompletion
         }
         other => map_read_error(other),
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use crate::model::{PartitionId, ResourceId};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    #[ignore = "requires a disposable live ZooKeeper ensemble"]
+    async fn surviving_session_retires_old_generation_without_reusing_its_grant() {
+        let endpoints = std::env::var("CLUSTODIAN_ZK_ENDPOINTS")
+            .expect("set CLUSTODIAN_ZK_ENDPOINTS to the disposable ZooKeeper ensemble");
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let config = {
+            ZookeeperCoordinationConfig::new(
+                endpoints.clone(),
+                "/clustodian-live-contract-v1",
+                "digest",
+                b"clustodian:secret".to_vec(),
+                Duration::from_secs(10),
+                Duration::from_secs(3),
+            )
+            .expect("valid configuration")
+        };
+        let first = ZookeeperCoordination::connect(config)
+            .await
+            .expect("first client");
+        let scope = Scope::new(
+            format!("cluster-{suffix}"),
+            ResourceId::new("resource").expect("resource"),
+            "resource-incarnation",
+            PartitionId::new("initialization-race").expect("partition"),
+            "sha256:fixture-configuration",
+        )
+        .expect("race scope");
+        let slot = Slot::new(scope.clone(), 0);
+        let process = ProcessId::new("a").unwrap();
+        let old = first.register(slot.clone(), process.clone()).await.unwrap();
+        let candidate = first.join(&old, JoinId::new("old").unwrap()).await.unwrap();
+        let seen = first.observe(&scope).await.unwrap();
+        let claim = first
+            .acquire(&candidate, &seen, RoundId::new("first").unwrap())
+            .await
+            .unwrap();
+        let ready = || ReadyBinding::new(ActivationId::new("one").unwrap(), "http://a").unwrap();
+        first.advertise(&claim, ready()).await.unwrap();
+
+        // Inject the watcher effect while retaining real ephemeral nodes.
+        increment_atomic(&first.connection_generation).unwrap();
+        increment_atomic(&first.invalidation_generation).unwrap();
+        assert!(first.advertise(&claim, ready()).await.is_err());
+        assert!(first.join(&old, JoinId::new("stale").unwrap()).await.is_err());
+        let new = first.register(slot, process).await.unwrap();
+        assert!(first.withdraw(&old).await.is_err());
+        let empty = first.observe(&scope).await.unwrap();
+        assert!(empty.ready_owner().is_none());
+        assert!(empty.election_order().is_empty());
+        let next = first.join(&new, JoinId::new("new").unwrap()).await.unwrap();
+        let seen = first.observe(&scope).await.unwrap();
+        let fresh = first
+            .acquire(&next, &seen, RoundId::new("second").unwrap())
+            .await
+            .unwrap();
+        assert!(fresh.epoch() > claim.epoch());
+        assert!(first.observe(&scope).await.unwrap().ready_owner().is_none());
+        first.withdraw(&new).await.unwrap();
     }
 }

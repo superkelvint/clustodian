@@ -219,6 +219,9 @@ pub struct AllocationState {
     pub term: AssignmentTerm,
     pub generation: MembershipGeneration,
     pub primary: Option<AllocationId>,
+    /// Previous owner retained across loss until a new assignment fences it.
+    #[serde(default)]
+    pub revoked_primary: Option<AllocationId>,
     pub copies: BTreeMap<AllocationId, StoreBinding>,
     pub protected: BTreeSet<AllocationId>,
     pub recovering: BTreeSet<AllocationId>,
@@ -237,6 +240,7 @@ impl AllocationState {
             term: AssignmentTerm::new(0),
             generation: MembershipGeneration::new(0),
             primary: None,
+            revoked_primary: None,
             copies: BTreeMap::new(),
             protected: BTreeSet::new(),
             recovering: BTreeSet::new(),
@@ -747,7 +751,14 @@ pub fn validate_transition(
                 ));
             }
             next.copies.insert(id.clone(), binding.clone());
-            false
+            // Storage identity survives restart. Serving permission does not.
+            if state.primary.as_ref() == Some(id) {
+                next.revoked_primary = next.primary.take();
+                next.phase = Phase::Unavailable;
+                true
+            } else {
+                false
+            }
         }
         Change::Exclude {
             requester,
@@ -799,7 +810,7 @@ pub fn validate_transition(
                     "only the current owner session can mark an allocation unavailable",
                 ));
             }
-            next.primary = None;
+            next.revoked_primary = next.primary.take();
             next.phase = Phase::Unavailable;
             true
         }
@@ -849,6 +860,17 @@ pub fn validate_transition(
             if proof.evidence.resulting_protected != proof.retained {
                 return Err(Error::InvalidEvidence);
             }
+            // Legacy Unavailable records lack predecessor identity. Fail closed.
+            let predecessor = state
+                .primary
+                .as_ref()
+                .or(state.revoked_primary.as_ref())
+                .ok_or(Error::InvalidTransition("missing predecessor identity"))?;
+            if predecessor != allocation && proof.retained.contains(predecessor) {
+                return Err(Error::InvalidTransition(
+                    "replacement cannot retain the former primary",
+                ));
+            }
             if !state.protected.contains(allocation)
                 || !proof.retained.contains(allocation)
                 || !proof.retained.is_subset(&state.protected)
@@ -868,6 +890,7 @@ pub fn validate_transition(
             }
             next.term = AssignmentTerm(state.term.0.checked_add(1).ok_or(Error::CounterOverflow)?);
             next.primary = Some(allocation.clone());
+            next.revoked_primary = None;
             next.protected = proof.retained.clone();
             next.phase = Phase::Preparing;
             true
@@ -1190,6 +1213,39 @@ mod tests {
         assert_eq!(unavailable.primary, None);
         assert_eq!(unavailable.protected, state.protected);
         assert_eq!(unavailable.generation.value(), 10);
+        let bytes = serde_json::to_vec(&unavailable).unwrap();
+        let reopened: AllocationState = serde_json::from_slice(&bytes).unwrap();
+        for current in [&state, &unavailable, &reopened] {
+            let mut proof = evidence(current, &id("b"), EvidenceDecision::AssignmentSafe);
+            let assign = |proof| Change::Assign {
+                allocation: id("b"),
+                proof: AssignmentProof::verified(current.protected.clone(), proof),
+            };
+            assert_eq!(
+                validate_transition(
+                    current,
+                    &expected(current, "retain-old"),
+                    &assign(proof.clone())
+                ),
+                Err(Error::InvalidTransition(
+                    "replacement cannot retain the former primary"
+                ))
+            );
+            let retained = BTreeSet::from([id("b"), id("c")]);
+            proof.resulting_protected = retained.clone();
+            let promoted = validate_transition(
+                current,
+                &expected(current, "replace"),
+                &Change::Assign {
+                    allocation: id("b"),
+                    proof: AssignmentProof::verified(retained.clone(), proof),
+                },
+            )
+            .unwrap()
+            .next;
+            assert_eq!(promoted.protected, retained);
+            assert_eq!(promoted.revoked_primary, None);
+        }
 
         assert_eq!(
             validate_transition(
@@ -1370,6 +1426,57 @@ mod tests {
             .is_err(),
             "a store UUID cannot be rebound under a second allocation identity",
         );
+    }
+
+    #[test]
+    fn primary_rebind_requires_new_assignment_and_activation() {
+        for phase in [Phase::Active, Phase::Preparing] {
+            let mut state = AllocationState::unassigned(scope());
+            state.phase = phase;
+            state.primary = Some(id("a"));
+            state.protected.insert(id("a"));
+            state.copies.insert(id("a"), binding("a", 1));
+            state.term = AssignmentTerm::new(9);
+            let lost = validate_transition(
+                &state,
+                &expected(&state, "restart"),
+                &Change::Rebind(binding("a", 2)),
+            )
+            .unwrap()
+            .next;
+            assert_eq!(lost.phase, Phase::Unavailable);
+            assert_eq!(lost.primary, None);
+            assert_eq!(lost.revoked_primary, Some(id("a")));
+            assert_eq!(lost.generation.value(), 1);
+            let activate = |s: &AllocationState| Change::Activate {
+                allocation: id("a"),
+                evidence: evidence(s, &id("a"), EvidenceDecision::TermInstalled),
+            };
+            assert!(validate_transition(&lost, &expected(&lost, "early"), &activate(&lost)).is_err());
+            let preparing = validate_transition(
+                &lost,
+                &expected(&lost, "assign"),
+                &Change::Assign {
+                    allocation: id("a"),
+                    proof: AssignmentProof::verified(
+                        lost.protected.clone(),
+                        evidence(&lost, &id("a"), EvidenceDecision::AssignmentSafe),
+                    ),
+                },
+            )
+            .unwrap()
+            .next;
+            assert_eq!(preparing.term.value(), 10);
+            assert_eq!(preparing.phase, Phase::Preparing);
+            let active = validate_transition(
+                &preparing,
+                &expected(&preparing, "activate"),
+                &activate(&preparing),
+            )
+            .unwrap()
+            .next;
+            assert_eq!(active.phase, Phase::Active);
+        }
     }
 
     #[test]
