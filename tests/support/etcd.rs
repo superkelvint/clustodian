@@ -388,6 +388,31 @@ impl EtcdFixture {
     }
 
     #[allow(dead_code)]
+    pub(crate) async fn replace_storage(&mut self) -> bool {
+        if !self.stop_process() {
+            return false;
+        }
+        let Some(data_dir) = &self.data_dir else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(data_dir.path()) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let result = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            if result.is_err() {
+                return false;
+            }
+        }
+        self.restart_process().await
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn prefix(&self) -> &str {
         &self.prefix
     }

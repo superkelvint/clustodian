@@ -443,7 +443,9 @@ impl AllocationAuthority for EtcdAllocationAuthority {
                 ));
                 operations.push(TxnOp::put(consumed_key, expected.change.as_str(), None));
             }
-            if crate::failpoints::controlled_error("controller_allocation_before_txn").is_err() {
+            if crate::failpoints::controlled_error_or_abort("controller_allocation_before_txn")
+                .is_err()
+            {
                 return Err(AuthorityError::Unavailable);
             }
             let response = self
@@ -477,7 +479,9 @@ impl AllocationAuthority for EtcdAllocationAuthority {
                 }
                 return Err(AuthorityError::StaleExpected);
             }
-            if crate::failpoints::controlled_error("controller_allocation_after_txn").is_err() {
+            if crate::failpoints::controlled_error_or_abort("controller_allocation_after_txn")
+                .is_err()
+            {
                 return Err(AuthorityError::UnknownCompletion);
             }
             let revision = response

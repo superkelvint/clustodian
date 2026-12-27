@@ -923,6 +923,304 @@ async fn allocation_authority_resolves_ambiguous_commit_once() {
     );
 }
 
+#[cfg(all(feature = "controller-assigned", feature = "m13-failpoints"))]
+#[tokio::test]
+async fn allocation_authority_crash_child_after_commit() {
+    if std::env::var_os("CLUSTODIAN_ALLOCATION_CRASH_CHILD").is_none() {
+        return;
+    }
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, Change, ChangeId, Expected,
+        Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let fixture = EtcdFixture::new().expect("parent provides an etcd endpoint");
+    let namespace = std::env::var("CLUSTODIAN_ALLOCATION_CRASH_NAMESPACE")
+        .expect("parent provides the namespace");
+    let backend = fixture
+        .connect_namespace(&namespace, "test")
+        .await
+        .expect("parent etcd is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-crash-controller"),
+            lease_ttl_ms: 1_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let participant = backend
+        .register(
+            instance("allocation-crash-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant is registered");
+    let authority = EtcdAllocationAuthority::new(backend, leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "allocation-crash-cluster-i1",
+        resource("allocation-crash-resource"),
+        "resource-i1",
+        partition("shard-crash"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let initial = authority.read(&scope).await.unwrap();
+    let expected = Expected {
+        scope,
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: ChangeId::new("allocation-crash-change").unwrap(),
+    };
+    let binding = StoreBinding::new(
+        AllocationId::new("allocation-crash-copy").unwrap(),
+        "allocation-crash-store",
+        instance("allocation-crash-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+    let phase = std::env::var("CLUSTODIAN_ALLOCATION_CRASH_PHASE")
+        .expect("parent provides the crash phase");
+    let failpoint = match phase.as_str() {
+        "before" => "controller_allocation_before_txn",
+        "after" => "controller_allocation_after_txn",
+        other => panic!("unsupported crash phase {other}"),
+    };
+    fail::cfg(failpoint, "return(abort)").unwrap();
+    let _ = authority.submit(expected, Change::AddRecovering(binding)).await;
+    panic!("the {phase}-transaction failpoint should abort this process");
+}
+
+#[cfg(all(feature = "controller-assigned", feature = "m13-failpoints"))]
+#[tokio::test]
+async fn allocation_authority_process_death_after_commit_preserves_receipt() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, ChangeId, Resolution, Scope as AllocationScope,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let fixture = EtcdFixture::new_isolated().expect("etcd is required for allocation tests");
+    let child = std::process::Command::new(
+        std::env::current_exe().expect("test executable path is available"),
+    )
+    .args([
+        "--exact",
+        "allocation_authority_crash_child_after_commit",
+        "--nocapture",
+    ])
+    .env("CLUSTODIAN_ALLOCATION_CRASH_CHILD", "1")
+    .env("CLUSTODIAN_ALLOCATION_CRASH_PHASE", "after")
+    .env("CLUSTODIAN_ALLOCATION_CRASH_NAMESPACE", fixture.prefix())
+    .env("CLUSTODIAN_ETCD_TEST_ENDPOINT", &fixture.endpoint)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .expect("crash child starts");
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .expect("wait task joins")
+        .expect("crash child exits");
+    assert!(
+        output.status.code().is_none(),
+        "child must abort at the after-transaction failpoint, status={:?}, stdout={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let backend = fixture.connect().await.expect("etcd remains available");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-crash-recovery-controller"),
+            lease_ttl_ms: 1_000,
+        },
+    )
+    .await
+    .expect("replacement controller election configured");
+    let mut leadership = None;
+    for _ in 0..50 {
+        if let Ok(acquired) = election.acquire().await {
+            leadership = Some(acquired);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let leadership = leadership.expect("replacement controller acquires after lease expiry");
+    let authority = EtcdAllocationAuthority::new(backend, leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "allocation-crash-cluster-i1",
+        resource("allocation-crash-resource"),
+        "resource-i1",
+        partition("shard-crash"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let change = ChangeId::new("allocation-crash-change").unwrap();
+    let receipt = match authority.resolve(&scope, &change).await.unwrap() {
+        Resolution::Applied(receipt) => receipt,
+        other => panic!("committed receipt must survive controller death: {other:?}"),
+    };
+    assert_eq!(receipt.change, change);
+    assert_ne!(
+        authority.read(&scope).await.unwrap().copies.len(),
+        0,
+        "the committed state survives controller process death"
+    );
+    assert_eq!(
+        authority.resolve(&scope, &ChangeId::new("missing-crash-change").unwrap()).await.unwrap(),
+        Resolution::Unknown
+    );
+}
+
+#[cfg(all(feature = "controller-assigned", feature = "m13-failpoints"))]
+#[tokio::test]
+async fn allocation_authority_process_death_before_commit_leaves_no_receipt() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, ChangeId, Resolution, Scope as AllocationScope,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let fixture = EtcdFixture::new_isolated().expect("etcd is required for allocation tests");
+    let child = std::process::Command::new(
+        std::env::current_exe().expect("test executable path is available"),
+    )
+    .args([
+        "--exact",
+        "allocation_authority_crash_child_after_commit",
+        "--nocapture",
+    ])
+    .env("CLUSTODIAN_ALLOCATION_CRASH_CHILD", "1")
+    .env("CLUSTODIAN_ALLOCATION_CRASH_PHASE", "before")
+    .env("CLUSTODIAN_ALLOCATION_CRASH_NAMESPACE", fixture.prefix())
+    .env("CLUSTODIAN_ETCD_TEST_ENDPOINT", &fixture.endpoint)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .expect("crash child starts");
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .expect("wait task joins")
+        .expect("crash child exits");
+    assert!(
+        output.status.code().is_none(),
+        "child must abort before the transaction, status={:?}, stdout={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let backend = fixture.connect().await.expect("etcd remains available");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-crash-before-recovery-controller"),
+            lease_ttl_ms: 1_000,
+        },
+    )
+    .await
+    .expect("replacement controller election configured");
+    let mut leadership = None;
+    for _ in 0..50 {
+        if let Ok(acquired) = election.acquire().await {
+            leadership = Some(acquired);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let leadership = leadership.expect("replacement controller acquires after lease expiry");
+    let authority = EtcdAllocationAuthority::new(backend, leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "allocation-crash-cluster-i1",
+        resource("allocation-crash-resource"),
+        "resource-i1",
+        partition("shard-crash"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let change = ChangeId::new("allocation-crash-change").unwrap();
+    assert_eq!(
+        authority.resolve(&scope, &change).await.unwrap(),
+        Resolution::Unknown
+    );
+    assert!(authority.read(&scope).await.unwrap().copies.is_empty());
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_fences_empty_storage_replacement() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AuthorityError, Change, ChangeId, Expected,
+        Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(mut fixture) = EtcdFixture::new_isolated() else {
+        return;
+    };
+    if !fixture.can_control_process() {
+        return;
+    }
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("storage-replacement-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "storage-replacement-cluster-i1",
+        resource("storage-replacement-resource"),
+        "resource-i1",
+        partition("shard-storage-replacement"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let participant = backend
+        .register(
+            instance("storage-replacement-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant registered");
+    let initial = authority.read(&scope).await.unwrap();
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: ChangeId::new("storage-replacement-change").unwrap(),
+    };
+    let binding = StoreBinding::new(
+        AllocationId::new("storage-replacement-copy").unwrap(),
+        "storage-replacement-store",
+        instance("storage-replacement-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+
+    assert!(fixture.replace_storage().await, "fresh etcd storage starts");
+    assert_eq!(
+        authority.submit(expected, Change::AddRecovering(binding)).await,
+        Err(AuthorityError::StaleExpected),
+        "the old controller lease cannot write into replacement storage"
+    );
+    assert!(authority.read(&scope).await.unwrap().copies.is_empty());
+}
+
 #[tokio::test]
 async fn public_cluster_facade_rejects_invalid_configuration_before_connecting() {
     let invalid_configs = [
@@ -1640,6 +1938,13 @@ async fn observer_rejects_malformed_published_metadata() {
     ));
     backend
         .put_metadata("controller/output/processed-revision", "1")
+        .await
+        .unwrap();
+    backend
+        .put_metadata(
+            "controller/instance-configs",
+            r#"[{"name":"node-a","zone":"zone-a"},{"name":"node-b","zone":"zone-b"}]"#,
+        )
         .await
         .unwrap();
     backend
@@ -4302,7 +4607,10 @@ async fn controller_runtime_recovers_a_compacted_namespace_watch() {
     backend.compact(barrier).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     backend
-        .put_metadata("controller/watch-compaction-follow-up", "ready")
+        .put_metadata(
+            "controller/watch-compaction-follow-up",
+            "ready",
+        )
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
