@@ -12,7 +12,7 @@ The fixtures are versioned under `tests/fixtures/coordination-v1/`.
 
 | Requirement | Implementation and test evidence | Backend or fault events reached | Status |
 |---|---|---|---|
-| C01 shared session validation, authority separation, feature isolation | Shared session and coordination ports; compile-fail authority tests; `src/coordination/allocation.rs`; workspace builds below | Default, no-default, all-feature suites and isolated ZooKeeper/controller-assigned feature checks passed; live ZooKeeper-only target passed | Partial: complete C04/C06 schedules remain |
+| C01 shared session validation, authority separation, feature isolation | The etcd participant adapter and ZooKeeper registration validation both call the shared `session_is_current` predicate; compile-fail authority tests and workspace builds | Default, no-default, all-feature suites and isolated ZooKeeper/controller-assigned checks passed; live ZooKeeper stale-registration fixture passed after this shared-check change | Partial: complete C04/C06 schedules remain |
 | C02 descriptor and persistent resource incarnation guard | ZooKeeper descriptor, persistent guard, registration witness and guarded records in `src/coordination/zookeeper/mod.rs`; live registration fixture test | Three-member ZooKeeper 3.9.3: accepted/stale registration fixture cases executed against provider | Partial: deletion/recreation and all descriptor lifecycle schedules remain unqualified |
 | C02 registration replacement and ownership chain | Replacement invalidates old slot/witness/candidacy/claim/readiness. Observation and acquisition validate candidate, registration witness, slot and session chain. | Live replacement, claim, readiness, withdrawal and readmission test passed on three-member ZooKeeper 3.9.3 | Partial: every ambiguous completion and expiration race is not covered |
 | C02 participant election, predecessor watches and uncertainty | `changed` watches candidate children, local-session predecessor nodes, epoch, guard and readiness, polls at one second, rebuilds watches and re-observes | Live two-partition election and predecessor invalidation passed on three-member ZooKeeper 3.9.3 | Partial: watch loss, stale callbacks and reconnect schedules are not all driven by tests |
@@ -75,7 +75,8 @@ CLUSTODIAN_ZK_ENDPOINTS=127.0.0.1:21881,127.0.0.1:21882,127.0.0.1:21883 \
 Result: 2 passed. The run executed coordination-v1 registration and claim
 fixtures against the real provider and exercised replacement fencing,
 readiness, withdrawal, readmission, predecessor invalidation and independent
-shard epochs.
+shard epochs. Its stale-registration case exercises the shared session
+incarnation predicate in the ZooKeeper runtime.
 
 The live ZooKeeper client contract test restarted member 1 and observed a
 session disconnect and reconnect:

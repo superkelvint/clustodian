@@ -8,6 +8,7 @@ use super::partition::{
     JoinId, Observation, PartitionCoordination, ProcessId, ReadyBinding, ReadyOwner, Registration,
     RoundId, Scope, Slot,
 };
+use crate::model::SessionId;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -148,6 +149,18 @@ impl ZookeeperCoordination {
                 Err(Error::Disconnected)
             }
         }
+    }
+
+    fn session_is_current(&self, expected: &str) -> bool {
+        let Ok(expected) = expected.parse::<i64>() else {
+            return false;
+        };
+        crate::coordination::session::session_is_current(
+            SessionId::from_wire_value(expected as u64),
+            Some(SessionId::from_wire_value(
+                self.client.session_id().0 as u64,
+            )),
+        )
     }
 
     fn scope_paths(&self, scope: &Scope) -> ScopePaths {
@@ -426,8 +439,9 @@ impl ZookeeperCoordination {
         member: &Registration,
     ) -> Result<(ScopePaths, String, Stat), Error> {
         let generation = self.check_connected()?;
-        let session = self.client.session_id().0.to_string();
-        if member.session_identity != session || member.connection_generation != generation {
+        if !self.session_is_current(&member.session_identity)
+            || member.connection_generation != generation
+        {
             return Err(Error::StaleObservation);
         }
         let paths = self.ensure_scope(member.slot.scope()).await?;
