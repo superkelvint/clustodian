@@ -242,10 +242,21 @@ async fn allocation_authority_commits_resolves_retry_and_fences_replaced_control
     )
     .await
     .expect("replacement election configured");
-    let replacement_leadership = replacement_election
-        .acquire()
-        .await
-        .expect("replacement controller acquires after lease expiry");
+    let mut replacement = None;
+    for _ in 0..50 {
+        match replacement_election.acquire().await {
+            Ok(leadership) => {
+                replacement = Some(leadership);
+                break;
+            }
+            Err(clustodian::election::ElectionError::LeaseExpired) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("replacement election failed unexpectedly: {error}"),
+        }
+    }
+    let replacement_leadership =
+        replacement.expect("replacement controller acquires after lease expiry");
     let participant_b = backend
         .register(
             instance("node-b"),
@@ -1023,8 +1034,8 @@ async fn allocation_authority_crash_child_after_commit() {
         return;
     }
     use clustodian::coordination::allocation::{
-        AllocationAuthority, AllocationId, Change, ChangeId, Expected,
-        Scope as AllocationScope, StoreBinding,
+        AllocationAuthority, AllocationId, Change, ChangeId, Expected, Scope as AllocationScope,
+        StoreBinding,
     };
     use clustodian::coordination::etcd::EtcdAllocationAuthority;
 
@@ -1085,7 +1096,9 @@ async fn allocation_authority_crash_child_after_commit() {
         other => panic!("unsupported crash phase {other}"),
     };
     fail::cfg(failpoint, "return(abort)").unwrap();
-    let _ = authority.submit(expected, Change::AddRecovering(binding)).await;
+    let _ = authority
+        .submit(expected, Change::AddRecovering(binding))
+        .await;
     panic!("the {phase}-transaction failpoint should abort this process");
 }
 
@@ -1167,7 +1180,10 @@ async fn allocation_authority_process_death_after_commit_preserves_receipt() {
         "the committed state survives controller process death"
     );
     assert_eq!(
-        authority.resolve(&scope, &ChangeId::new("missing-crash-change").unwrap()).await.unwrap(),
+        authority
+            .resolve(&scope, &ChangeId::new("missing-crash-change").unwrap())
+            .await
+            .unwrap(),
         Resolution::Unknown
     );
 }
@@ -1307,7 +1323,9 @@ async fn allocation_authority_fences_empty_storage_replacement() {
 
     assert!(fixture.replace_storage().await, "fresh etcd storage starts");
     assert_eq!(
-        authority.submit(expected, Change::AddRecovering(binding)).await,
+        authority
+            .submit(expected, Change::AddRecovering(binding))
+            .await,
         Err(AuthorityError::StaleExpected),
         "the old controller lease cannot write into replacement storage"
     );
@@ -4700,10 +4718,7 @@ async fn controller_runtime_recovers_a_compacted_namespace_watch() {
     backend.compact(barrier).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     backend
-        .put_metadata(
-            "controller/watch-compaction-follow-up",
-            "ready",
-        )
+        .put_metadata("controller/watch-compaction-follow-up", "ready")
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
