@@ -349,7 +349,10 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
         session: binding.session,
         round: String::from("genesis-round-1"),
         decision: EvidenceDecision::FreshEmptyStore,
-        protected: BTreeSet::new(),
+        previous_protected: BTreeSet::new(),
+        resulting_protected: BTreeSet::from([binding.allocation.clone()]),
+        approver: None,
+        approver_session: None,
     };
     let reader = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
     let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
@@ -481,6 +484,38 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
             .await,
         Err(clustodian::coordination::allocation::AuthorityError::Conflict)
     );
+    let encode_segment = |value: &str| {
+        value
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let state_path = format!(
+        "{}/metadata/{}",
+        fixture.prefix(),
+        encode_segment(&format!(
+            "allocation/{}/{}/{}/{}/{}",
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+            encode_segment(scope.partition().as_str()),
+            encode_segment(scope.placement_digest()),
+        )),
+    );
+    let raw_client = etcd_client::Client::connect([fixture.endpoint.as_str()], None)
+        .await
+        .expect("raw client can simulate metadata loss");
+    raw_client
+        .kv_client()
+        .delete(state_path, None)
+        .await
+        .expect("remove allocation metadata while leaving genesis guard");
+    assert_eq!(
+        reader.read(&scope).await,
+        Err(clustodian::coordination::allocation::AuthorityError::Conflict),
+        "a retained genesis guard must prevent missing metadata from looking uninitialized",
+    );
     drop(worker_handle);
     worker_task.await.unwrap();
 }
@@ -605,6 +640,18 @@ async fn allocation_exclusion_and_promotion_race_on_one_expected_revision() {
         }
     }
 
+    struct FixedVerifier(VerifiedEvidenceClaims);
+    impl TrustedEvidenceVerifier for FixedVerifier {
+        fn issuer(&self) -> &str {
+            "race-framework"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            let claims = self.0.clone();
+            Box::pin(async move { Ok(claims) })
+        }
+    }
+
     let Some(fixture) = EtcdFixture::new() else {
         return;
     };
@@ -660,7 +707,10 @@ async fn allocation_exclusion_and_promotion_race_on_one_expected_revision() {
         session: binding_a.session,
         round: String::from("genesis"),
         decision: EvidenceDecision::FreshEmptyStore,
-        protected: BTreeSet::new(),
+        previous_protected: BTreeSet::new(),
+        resulting_protected: BTreeSet::from([binding_a.allocation.clone()]),
+        approver: None,
+        approver_session: None,
     }));
     let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
         .unwrap()
@@ -689,7 +739,8 @@ async fn allocation_exclusion_and_promotion_race_on_one_expected_revision() {
     let set_claims = |state: &AllocationState,
                       binding: &StoreBinding,
                       decision: EvidenceDecision,
-                      round: &str| {
+                      round: &str,
+                      resulting_protected: BTreeSet<AllocationId>| {
         *claims.lock().unwrap() = VerifiedEvidenceClaims {
             scope: state.scope.clone(),
             revision: state.revision,
@@ -700,7 +751,22 @@ async fn allocation_exclusion_and_promotion_race_on_one_expected_revision() {
             session: binding.session,
             round: round.to_owned(),
             decision,
-            protected: state.protected.clone(),
+            previous_protected: state.protected.clone(),
+            resulting_protected,
+            approver: if decision == EvidenceDecision::CatchUpComplete {
+                state.primary.clone()
+            } else {
+                None
+            },
+            approver_session: if decision == EvidenceDecision::CatchUpComplete {
+                state
+                    .primary
+                    .as_ref()
+                    .and_then(|primary| state.copies.get(primary))
+                    .map(|binding| binding.session)
+            } else {
+                None
+            },
         };
     };
 
@@ -719,6 +785,7 @@ async fn allocation_exclusion_and_promotion_race_on_one_expected_revision() {
         &binding_a,
         EvidenceDecision::TermInstalled,
         "activate-a",
+        preparing_a.protected.clone(),
     );
     authority
         .submit_verified(
@@ -746,6 +813,12 @@ async fn allocation_exclusion_and_promotion_race_on_one_expected_revision() {
             &bindings[index],
             EvidenceDecision::CatchUpComplete,
             &format!("catch-up-{name}"),
+            current
+                .protected
+                .iter()
+                .cloned()
+                .chain([bindings[index].allocation.clone()])
+                .collect(),
         );
         authority
             .submit_verified(
@@ -759,23 +832,43 @@ async fn allocation_exclusion_and_promotion_race_on_one_expected_revision() {
     let race_state = authority.read(&scope).await.unwrap();
     assert_eq!(race_state.primary, Some(binding_a.allocation.clone()));
     assert_eq!(race_state.protected.len(), 3);
+    let remove_c = BTreeSet::from([bindings[2].allocation.clone()]);
+    let retain_b_only = BTreeSet::from([bindings[1].allocation.clone()]);
+    let exclusion_claims = VerifiedEvidenceClaims {
+        scope: scope.clone(),
+        revision: race_state.revision,
+        term: race_state.term,
+        generation: race_state.generation,
+        allocation: binding_a.allocation.clone(),
+        store_uuid: binding_a.store_uuid.clone(),
+        session: binding_a.session,
+        round: String::from("exclude-c"),
+        decision: EvidenceDecision::ExclusionApproved,
+        previous_protected: race_state.protected.clone(),
+        resulting_protected: race_state
+            .protected
+            .difference(&remove_c)
+            .cloned()
+            .collect(),
+        approver: None,
+        approver_session: None,
+    };
+    let exclusion_authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .unwrap()
+        .with_evidence_verifier(Arc::new(FixedVerifier(exclusion_claims)))
+        .unwrap();
     set_claims(
         &race_state,
         &bindings[1],
         EvidenceDecision::AssignmentSafe,
         "promotion-b",
+        retain_b_only.clone(),
     );
-
-    let remove_c = BTreeSet::from([bindings[2].allocation.clone()]);
-    let retain_b_only = BTreeSet::from([bindings[1].allocation.clone()]);
     let (exclusion, promotion) = tokio::join!(
-        authority.submit(
+        exclusion_authority.submit_verified(
             expected(&race_state, "race-exclude-c"),
-            Change::Exclude {
-                requester: binding_a.allocation.clone(),
-                session: binding_a.session,
-                remove: remove_c,
-            },
+            EvidenceChange::Exclude { remove: remove_c },
+            envelope("race-exclude-proof-c"),
         ),
         authority.submit_verified(
             expected(&race_state, "race-promote-b"),

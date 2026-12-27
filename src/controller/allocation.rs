@@ -18,9 +18,8 @@ use tokio::sync::{mpsc, oneshot};
 pub enum AllocationOperation {
     AddRecovering(StoreBinding),
     Exclude {
-        requester: AllocationId,
-        session: SessionId,
         remove: BTreeSet<AllocationId>,
+        envelope: EvidenceEnvelope,
     },
     MarkUnavailable {
         owner: AllocationId,
@@ -116,19 +115,12 @@ impl ControllerAllocationWorker {
                         .submit(request.expected, Change::AddRecovering(binding))
                         .await
                 }
-                AllocationOperation::Exclude {
-                    requester,
-                    session,
-                    remove,
-                } => {
+                AllocationOperation::Exclude { remove, envelope } => {
                     self.authority
-                        .submit(
+                        .submit_verified(
                             request.expected,
-                            Change::Exclude {
-                                requester,
-                                session,
-                                remove,
-                            },
+                            EvidenceChange::Exclude { remove },
+                            envelope,
                         )
                         .await
                 }

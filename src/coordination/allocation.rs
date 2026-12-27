@@ -226,7 +226,10 @@ pub struct EvidenceRef {
     session: SessionId,
     round: String,
     decision: EvidenceDecision,
-    protected: BTreeSet<AllocationId>,
+    previous_protected: BTreeSet<AllocationId>,
+    resulting_protected: BTreeSet<AllocationId>,
+    approver: Option<AllocationId>,
+    approver_session: Option<SessionId>,
     record: String,
     record_revision: RecordRevision,
 }
@@ -237,6 +240,7 @@ pub enum EvidenceDecision {
     CatchUpComplete,
     AssignmentSafe,
     TermInstalled,
+    ExclusionApproved,
 }
 
 /// Immutable evidence envelope supplied by an authenticated framework binding.
@@ -297,7 +301,10 @@ pub struct VerifiedEvidenceClaims {
     pub session: SessionId,
     pub round: String,
     pub decision: EvidenceDecision,
-    pub protected: BTreeSet<AllocationId>,
+    pub previous_protected: BTreeSet<AllocationId>,
+    pub resulting_protected: BTreeSet<AllocationId>,
+    pub approver: Option<AllocationId>,
+    pub approver_session: Option<SessionId>,
 }
 
 /// Framework-owned verifier for signed or otherwise authenticated evidence.
@@ -315,6 +322,9 @@ pub trait TrustedEvidenceVerifier: Send + Sync {
 pub enum EvidenceChange {
     Bootstrap(StoreBinding),
     Admit(AllocationId),
+    Exclude {
+        remove: BTreeSet<AllocationId>,
+    },
     Assign {
         allocation: AllocationId,
         retained: BTreeSet<AllocationId>,
@@ -323,6 +333,7 @@ pub enum EvidenceChange {
 }
 
 impl EvidenceRef {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn verified(
         scope: Scope,
         revision: RecordRevision,
@@ -333,7 +344,10 @@ impl EvidenceRef {
         session: SessionId,
         round: String,
         decision: EvidenceDecision,
-        protected: BTreeSet<AllocationId>,
+        previous_protected: BTreeSet<AllocationId>,
+        resulting_protected: BTreeSet<AllocationId>,
+        approver: Option<AllocationId>,
+        approver_session: Option<SessionId>,
         record: String,
         record_revision: RecordRevision,
     ) -> Result<Self, Error> {
@@ -354,7 +368,10 @@ impl EvidenceRef {
             session,
             round,
             decision,
-            protected,
+            previous_protected,
+            resulting_protected,
+            approver,
+            approver_session,
             record,
             record_revision,
         })
@@ -420,6 +437,7 @@ pub struct CommittedChange {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[allow(clippy::large_enum_variant)] // Keep the public Applied(receipt) contract direct.
 pub enum Resolution {
     Applied(CommittedChange),
     Rejected(String),
@@ -486,6 +504,7 @@ pub enum Change {
         requester: AllocationId,
         session: SessionId,
         remove: BTreeSet<AllocationId>,
+        evidence: EvidenceRef,
     },
     MarkUnavailable {
         owner: AllocationId,
@@ -589,6 +608,10 @@ pub fn validate_transition(
             if state.copies.contains_key(id)
                 || state.recovering.contains(id)
                 || state.retired.contains(id)
+                || state
+                    .copies
+                    .values()
+                    .any(|existing| existing.store_uuid == binding.store_uuid)
             {
                 return Err(Error::InvalidTransition("allocation already exists"));
             }
@@ -600,7 +623,14 @@ pub fn validate_transition(
             requester,
             session,
             remove,
+            evidence,
         } => {
+            validate_evidence(
+                state,
+                evidence,
+                requester,
+                EvidenceDecision::ExclusionApproved,
+            )?;
             if state.phase != Phase::Active || state.primary.as_ref() != Some(requester) {
                 return Err(Error::InvalidTransition(
                     "only the active primary may exclude copies",
@@ -616,6 +646,11 @@ pub fn validate_transition(
                 return Err(Error::InvalidTransition(
                     "exclusion must retain a nonempty protected set",
                 ));
+            }
+            let resulting_protected: BTreeSet<_> =
+                state.protected.difference(remove).cloned().collect();
+            if evidence.resulting_protected != resulting_protected {
+                return Err(Error::InvalidEvidence);
             }
             for id in remove {
                 next.protected.remove(id);
@@ -648,10 +683,27 @@ pub fn validate_transition(
                 allocation,
                 EvidenceDecision::CatchUpComplete,
             )?;
+            let mut resulting_protected = state.protected.clone();
+            resulting_protected.insert(allocation.clone());
+            if evidence.resulting_protected != resulting_protected {
+                return Err(Error::InvalidEvidence);
+            }
             if !state.recovering.contains(allocation) {
                 return Err(Error::InvalidTransition(
                     "only a recovering allocation can be admitted",
                 ));
+            }
+            let primary = state.primary.as_ref().ok_or(Error::InvalidEvidence)?;
+            let primary_session = state
+                .copies
+                .get(primary)
+                .ok_or(Error::InvalidEvidence)?
+                .session;
+            if state.phase != Phase::Active
+                || evidence.approver.as_ref() != Some(primary)
+                || evidence.approver_session != Some(primary_session)
+            {
+                return Err(Error::InvalidEvidence);
             }
             next.recovering.remove(allocation);
             next.protected.insert(allocation.clone());
@@ -664,6 +716,9 @@ pub fn validate_transition(
                 allocation,
                 EvidenceDecision::AssignmentSafe,
             )?;
+            if proof.evidence.resulting_protected != proof.retained {
+                return Err(Error::InvalidEvidence);
+            }
             if !state.protected.contains(allocation)
                 || !proof.retained.contains(allocation)
                 || !proof.retained.is_subset(&state.protected)
@@ -692,6 +747,9 @@ pub fn validate_transition(
             evidence,
         } => {
             validate_evidence(state, evidence, allocation, EvidenceDecision::TermInstalled)?;
+            if evidence.resulting_protected != state.protected {
+                return Err(Error::InvalidEvidence);
+            }
             if state.phase != Phase::Preparing || state.primary.as_ref() != Some(allocation) {
                 return Err(Error::InvalidTransition(
                     "only the preparing owner can activate",
@@ -746,7 +804,7 @@ fn validate_evidence(
         || &evidence.allocation != allocation
         || evidence.decision != decision
         || evidence.record.is_empty()
-        || evidence.protected != state.protected
+        || evidence.previous_protected != state.protected
         || evidence.store_uuid != binding.store_uuid
         || evidence.session != binding.session
     {
@@ -768,7 +826,8 @@ fn validate_bootstrap_evidence(
         || evidence.store_uuid != binding.store_uuid
         || evidence.session != binding.session
         || evidence.decision != EvidenceDecision::FreshEmptyStore
-        || !evidence.protected.is_empty()
+        || !evidence.previous_protected.is_empty()
+        || evidence.resulting_protected != BTreeSet::from([binding.allocation.clone()])
         || evidence.record.is_empty()
     {
         return Err(Error::InvalidEvidence);
@@ -872,6 +931,27 @@ mod tests {
             format!("round-{}", allocation.as_str()),
             decision,
             state.protected.clone(),
+            if decision == EvidenceDecision::CatchUpComplete {
+                let mut resulting = state.protected.clone();
+                resulting.insert(allocation.clone());
+                resulting
+            } else {
+                state.protected.clone()
+            },
+            if decision == EvidenceDecision::CatchUpComplete {
+                state.primary.clone()
+            } else {
+                None
+            },
+            if decision == EvidenceDecision::CatchUpComplete {
+                state
+                    .primary
+                    .as_ref()
+                    .and_then(|primary| state.copies.get(primary))
+                    .map(|binding| binding.session)
+            } else {
+                None
+            },
             format!("evidence-{}", allocation.as_str()),
             RecordRevision::new(1),
         )
@@ -898,6 +978,12 @@ mod tests {
                 requester: id("a"),
                 session: SessionId::from_wire_value(1),
                 remove: BTreeSet::from([id("c")]),
+                evidence: {
+                    let mut evidence =
+                        evidence(&state, &id("a"), EvidenceDecision::ExclusionApproved);
+                    evidence.resulting_protected = BTreeSet::from([id("a"), id("b")]);
+                    evidence
+                },
             },
         )
         .unwrap();
@@ -911,6 +997,7 @@ mod tests {
                 requester: id("a"),
                 session: SessionId::from_wire_value(1),
                 remove: BTreeSet::from([id("a"), id("b"), id("c")]),
+                evidence: evidence(&state, &id("a"), EvidenceDecision::ExclusionApproved),
             },
         );
         assert!(matches!(rejected, Err(Error::InvalidTransition(_))));
@@ -1015,6 +1102,22 @@ mod tests {
         state.term = AssignmentTerm::new(3);
         state.generation = MembershipGeneration::new(5);
 
+        let mut self_approved = evidence(&state, &id("copy"), EvidenceDecision::CatchUpComplete);
+        self_approved.approver = None;
+        self_approved.approver_session = None;
+        assert_eq!(
+            validate_transition(
+                &state,
+                &expected(&state, "self-approved-admission"),
+                &Change::Admit {
+                    allocation: id("copy"),
+                    evidence: self_approved,
+                },
+            ),
+            Err(Error::InvalidEvidence),
+            "a recovering allocation cannot approve its own admission",
+        );
+
         let admitted = validate_transition(
             &state,
             &expected(&state, "admit-copy"),
@@ -1028,8 +1131,9 @@ mod tests {
         assert_eq!(admitted.phase, Phase::Active);
         assert_eq!(admitted.generation.value(), 6);
 
-        let assignment_evidence =
+        let mut assignment_evidence =
             evidence(&admitted, &id("copy"), EvidenceDecision::AssignmentSafe);
+        assignment_evidence.resulting_protected = BTreeSet::from([id("copy")]);
         let assigned = validate_transition(
             &admitted,
             &expected(&admitted, "assign-copy"),
@@ -1058,6 +1162,70 @@ mod tests {
     }
 
     #[test]
+    fn assignment_evidence_must_bind_the_exact_resulting_protected_set() {
+        let mut state = AllocationState::unassigned(scope());
+        let primary = binding("primary", 1);
+        let candidate = binding("candidate", 2);
+        state.primary = Some(primary.allocation.clone());
+        state.phase = Phase::Active;
+        state.protected =
+            BTreeSet::from([primary.allocation.clone(), candidate.allocation.clone()]);
+        state.copies.insert(primary.allocation.clone(), primary);
+        state.copies.insert(candidate.allocation.clone(), candidate);
+        state.revision = RecordRevision::new(8);
+        state.term = AssignmentTerm::new(3);
+        state.generation = MembershipGeneration::new(5);
+
+        // This evidence names the current protected set, while the proposed
+        // assignment silently removes the old primary from that set.
+        let old_set_only = evidence(&state, &id("candidate"), EvidenceDecision::AssignmentSafe);
+        assert_eq!(
+            validate_transition(
+                &state,
+                &expected(&state, "subset-without-result-proof"),
+                &Change::Assign {
+                    allocation: id("candidate"),
+                    proof: AssignmentProof::verified(
+                        BTreeSet::from([id("candidate")]),
+                        old_set_only
+                    ),
+                },
+            ),
+            Err(Error::InvalidEvidence),
+            "assignment must reject evidence that does not bind the exact resulting protected set",
+        );
+    }
+
+    #[test]
+    fn one_physical_store_cannot_be_bound_to_two_allocation_ids() {
+        let mut state = AllocationState::unassigned(scope());
+        let primary = binding("primary", 1);
+        state.primary = Some(primary.allocation.clone());
+        state.phase = Phase::Active;
+        state.protected.insert(primary.allocation.clone());
+        state
+            .copies
+            .insert(primary.allocation.clone(), primary.clone());
+        let replacement_identity = StoreBinding::new(
+            id("replacement-allocation"),
+            primary.store_uuid,
+            InstanceId::new("node-replacement").unwrap(),
+            SessionId::from_wire_value(2),
+        )
+        .unwrap();
+
+        assert!(
+            validate_transition(
+                &state,
+                &expected(&state, "duplicate-physical-store"),
+                &Change::AddRecovering(replacement_identity),
+            )
+            .is_err(),
+            "a store UUID cannot be rebound under a second allocation identity",
+        );
+    }
+
+    #[test]
     fn bootstrap_requires_one_use_fresh_store_evidence_and_starts_preparing() {
         let state = AllocationState::unassigned(scope());
         let first = binding("first", 8);
@@ -1072,6 +1240,9 @@ mod tests {
             "genesis-round".into(),
             EvidenceDecision::FreshEmptyStore,
             BTreeSet::new(),
+            BTreeSet::from([first.allocation.clone()]),
+            None,
+            None,
             "fresh-proof".into(),
             RecordRevision::new(1),
         )

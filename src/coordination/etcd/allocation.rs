@@ -64,6 +64,17 @@ impl EtcdAllocationAuthority {
         ))
     }
 
+    fn genesis_guard_key(&self, scope: &Scope) -> String {
+        self.coordination.namespaced_key(&format!(
+            "controller/allocation-genesis/{}/{}/{}/{}/{}",
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+            encode_segment(scope.partition().as_str()),
+            encode_segment(scope.placement_digest()),
+        ))
+    }
+
     fn outcome_key(&self, scope: &Scope, change: &ChangeId) -> String {
         self.coordination.namespaced_key(&format!(
             "controller/allocation-outcomes/{}/{}/{}/{}/{}/{}",
@@ -135,13 +146,11 @@ impl EtcdAllocationAuthority {
     fn evidence(change: &Change) -> Option<&EvidenceRef> {
         match change {
             Change::Bootstrap { evidence, .. }
+            | Change::Exclude { evidence, .. }
             | Change::Admit { evidence, .. }
             | Change::Activate { evidence, .. } => Some(evidence),
             Change::Assign { proof, .. } => Some(proof.evidence()),
-            Change::AddRecovering(_)
-            | Change::Exclude { .. }
-            | Change::MarkUnavailable { .. }
-            | Change::Retire(_) => None,
+            Change::AddRecovering(_) | Change::MarkUnavailable { .. } | Change::Retire(_) => None,
         }
     }
 
@@ -153,6 +162,7 @@ impl EtcdAllocationAuthority {
 
     async fn read_raw(&self, scope: &Scope) -> Result<(AllocationState, i64), AuthorityError> {
         let key = self.state_key(scope);
+        let guard_key = self.genesis_guard_key(scope);
         let response = self
             .coordination
             .kv_client()
@@ -160,8 +170,28 @@ impl EtcdAllocationAuthority {
             .await
             .map_err(|_| AuthorityError::Unavailable)?;
         let Some(kv) = response.kvs().first() else {
+            let guard = self
+                .coordination
+                .kv_client()
+                .get(guard_key, None)
+                .await
+                .map_err(|_| AuthorityError::Unavailable)?;
+            if !guard.kvs().is_empty() {
+                return Err(AuthorityError::Conflict);
+            }
             return Ok((AllocationState::unassigned(scope.clone()), 0));
         };
+        let guard = self
+            .coordination
+            .kv_client()
+            .get(guard_key, None)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?;
+        let expected_guard = serde_json::to_vec(scope)
+            .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+        if guard.kvs().first().map(|guard| guard.value()) != Some(expected_guard.as_slice()) {
+            return Err(AuthorityError::Conflict);
+        }
         let mut state: AllocationState = serde_json::from_slice(kv.value())
             .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
         if state.scope != *scope {
@@ -206,6 +236,7 @@ impl EtcdAllocationAuthority {
         if envelope.issuer() != verifier.issuer() || evidence_expired(&envelope) {
             return Err(AuthorityError::InvalidEvidence);
         }
+        let claims = verifier.verify(&envelope).await?;
         let (allocation, decision) = match &change {
             EvidenceChange::Bootstrap(binding) => (
                 binding.allocation.clone(),
@@ -214,6 +245,10 @@ impl EtcdAllocationAuthority {
             EvidenceChange::Admit(allocation) => {
                 (allocation.clone(), EvidenceDecision::CatchUpComplete)
             }
+            EvidenceChange::Exclude { .. } => (
+                claims.allocation.clone(),
+                EvidenceDecision::ExclusionApproved,
+            ),
             EvidenceChange::Assign { allocation, .. } => {
                 (allocation.clone(), EvidenceDecision::AssignmentSafe)
             }
@@ -221,7 +256,31 @@ impl EtcdAllocationAuthority {
                 (allocation.clone(), EvidenceDecision::TermInstalled)
             }
         };
-        let claims = verifier.verify(&envelope).await?;
+        let previous_protected = claims.previous_protected.clone();
+        let resulting_protected = match &change {
+            EvidenceChange::Bootstrap(binding) => {
+                std::collections::BTreeSet::from([binding.allocation.clone()])
+            }
+            EvidenceChange::Admit(allocation) => {
+                let mut protected = previous_protected.clone();
+                protected.insert(allocation.clone());
+                protected
+            }
+            EvidenceChange::Exclude { remove } => {
+                if remove.is_empty()
+                    || remove.contains(&claims.allocation)
+                    || !remove.is_subset(&previous_protected)
+                    || remove.len() >= previous_protected.len()
+                {
+                    return Err(AuthorityError::InvalidTransition(String::from(
+                        "exclusion must retain a nonempty protected set and preserve its owner",
+                    )));
+                }
+                previous_protected.difference(remove).cloned().collect()
+            }
+            EvidenceChange::Assign { retained, .. } => retained.clone(),
+            EvidenceChange::Activate(_) => previous_protected.clone(),
+        };
         if evidence_expired(&envelope)
             || claims.scope != expected.scope
             || claims.revision != expected.revision
@@ -230,8 +289,16 @@ impl EtcdAllocationAuthority {
             || claims.allocation != allocation
             || claims.round.is_empty()
             || claims.decision != decision
-            || matches!(&change, EvidenceChange::Bootstrap(_)) && !claims.protected.is_empty()
+            || claims.previous_protected != previous_protected
+            || claims.resulting_protected != resulting_protected
         {
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        if decision == EvidenceDecision::CatchUpComplete {
+            if claims.approver.is_none() || claims.approver_session.is_none() {
+                return Err(AuthorityError::InvalidEvidence);
+            }
+        } else if claims.approver.is_some() || claims.approver_session.is_some() {
             return Err(AuthorityError::InvalidEvidence);
         }
         if let EvidenceChange::Bootstrap(binding) = &change {
@@ -248,18 +315,27 @@ impl EtcdAllocationAuthority {
             claims.revision,
             claims.term,
             claims.generation,
-            claims.allocation,
+            claims.allocation.clone(),
             claims.store_uuid,
             claims.session,
             claims.round,
             claims.decision,
-            claims.protected,
+            claims.previous_protected,
+            claims.resulting_protected,
+            claims.approver.clone(),
+            claims.approver_session,
             envelope.record().to_owned(),
             record_revision,
         )
         .map_err(|_| AuthorityError::InvalidEvidence)?;
         let change = match change {
             EvidenceChange::Bootstrap(binding) => Change::Bootstrap { binding, evidence },
+            EvidenceChange::Exclude { remove } => Change::Exclude {
+                requester: claims.allocation.clone(),
+                session: claims.session,
+                remove,
+                evidence,
+            },
             EvidenceChange::Admit(allocation) => Change::Admit {
                 allocation,
                 evidence,
@@ -315,14 +391,15 @@ impl AllocationAuthority for EtcdAllocationAuthority {
             }
 
             let (state, current_mod_revision) = self.read_raw(&expected.scope).await?;
-            let validated = validate_transition(&state, &expected, &change)
-                .map_err(|error| match error {
+            let validated =
+                validate_transition(&state, &expected, &change).map_err(|error| match error {
                     crate::coordination::allocation::Error::StaleExpected => {
                         AuthorityError::StaleExpected
                     }
                     error => AuthorityError::InvalidTransition(error.to_string()),
                 })?;
             let key = self.state_key(&expected.scope);
+            let genesis_guard_key = self.genesis_guard_key(&expected.scope);
             let outcome_key = self.outcome_key(&expected.scope, &expected.change);
             let mut next = validated.next;
             // The committed etcd revision is returned by the transaction. Never
@@ -358,11 +435,23 @@ impl AllocationAuthority for EtcdAllocationAuthority {
             ];
             if current_mod_revision == 0 {
                 comparisons.push(Compare::create_revision(key.clone(), CompareOp::Equal, 0));
+                comparisons.push(Compare::create_revision(
+                    genesis_guard_key.clone(),
+                    CompareOp::Equal,
+                    0,
+                ));
             } else {
                 comparisons.push(Compare::mod_revision(
                     key.clone(),
                     CompareOp::Equal,
                     current_mod_revision,
+                ));
+                let guard_value = serde_json::to_vec(&expected.scope)
+                    .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+                comparisons.push(Compare::value(
+                    genesis_guard_key.clone(),
+                    CompareOp::Equal,
+                    guard_value,
                 ));
             }
             let session_binding = match &change {
@@ -380,6 +469,21 @@ impl AllocationAuthority for EtcdAllocationAuthority {
                     live_key,
                     CompareOp::Equal,
                     binding.session.sequence().to_string(),
+                ));
+            }
+            if let Change::Admit { .. } = &change {
+                let primary = state
+                    .primary
+                    .as_ref()
+                    .ok_or(AuthorityError::InvalidEvidence)?;
+                let primary_binding = state
+                    .copies
+                    .get(primary)
+                    .ok_or(AuthorityError::InvalidEvidence)?;
+                comparisons.push(Compare::value(
+                    self.coordination.live_key(&primary_binding.node),
+                    CompareOp::Equal,
+                    primary_binding.session.sequence().to_string(),
                 ));
             }
             if let Change::MarkUnavailable { owner, session } = &change {
@@ -415,6 +519,11 @@ impl AllocationAuthority for EtcdAllocationAuthority {
                 TxnOp::put(outcome_key, receipt_bytes, None),
                 self.coordination.authoritative_input_marker_operation(),
             ];
+            if current_mod_revision == 0 {
+                let guard_value = serde_json::to_vec(&expected.scope)
+                    .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+                operations.push(TxnOp::put(genesis_guard_key, guard_value, None));
+            }
             if let Some(evidence) = Self::evidence(&change) {
                 let evidence_key = self.evidence_key(&expected.scope, evidence);
                 let evidence_revision = i64::try_from(evidence.record_revision().value())

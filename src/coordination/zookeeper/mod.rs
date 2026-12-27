@@ -462,6 +462,14 @@ impl ZookeeperCoordination {
         Ok((paths, slot_path, witness_stat))
     }
 
+    async fn get_data_if_present(&self, path: &str) -> Result<Option<(Vec<u8>, Stat)>, Error> {
+        match self.client.get_data(path).await {
+            Ok((data, stat)) => Ok(Some((data, stat))),
+            Err(zookeeper_client::Error::NoNode) => Ok(None),
+            Err(error) => Err(map_read_error(error)),
+        }
+    }
+
     async fn resolve_registration(
         &self,
         slot: &Slot,
@@ -516,6 +524,9 @@ impl ZookeeperCoordination {
         if marker_stat.ephemeral_owner != self.client.session_id().0
             || marker_record.process != member.process.as_str()
             || marker_record.session_identity != member.session_identity
+            || marker_record.connection_generation != member.connection_generation
+            || marker_record.slot_rank != member.slot.rank()
+            || marker_record.witness != member.witness
             || marker_record.nonce != nonce.as_str()
         {
             return Err(Error::Conflict);
@@ -540,6 +551,7 @@ impl ZookeeperCoordination {
             || candidate.process != member.process.as_str()
             || candidate.session_identity != member.session_identity
             || candidate.connection_generation != member.connection_generation
+            || candidate.slot_rank != member.slot.rank()
             || candidate.witness != member.witness
             || candidate.join_id != nonce.as_str()
         {
@@ -767,6 +779,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                 process: member.process.as_str().to_owned(),
                 session_identity: member.session_identity.clone(),
                 connection_generation: member.connection_generation,
+                slot_rank: member.slot.rank(),
                 witness: member.witness.clone(),
                 nonce: nonce.as_str().to_owned(),
             })?;
@@ -774,6 +787,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                 process: member.process.as_str().to_owned(),
                 session_identity: member.session_identity.clone(),
                 connection_generation: member.connection_generation,
+                slot_rank: member.slot.rank(),
                 witness: member.witness.clone(),
                 join_id: nonce.as_str().to_owned(),
             })?;
@@ -839,6 +853,23 @@ impl PartitionCoordination for ZookeeperCoordination {
                 {
                     return Err(Error::Conflict);
                 }
+                let slot_path = Self::slot_path(&paths, record.slot_rank);
+                let (slot_data, slot_stat) = self
+                    .client
+                    .get_data(&slot_path)
+                    .await
+                    .map_err(map_read_error)?;
+                let slot_record: RegistrationRecord = decode(&slot_data)?;
+                if slot_stat.ephemeral_owner != stat.ephemeral_owner
+                    || slot_record.process != record.process
+                    || slot_record.session_identity != record.session_identity
+                    || slot_record.connection_generation != record.connection_generation
+                    || slot_record.witness != record.witness
+                {
+                    // Replacing a slot revokes older queue entries even if
+                    // their session-owned ephemeral witnesses still exist.
+                    continue;
+                }
                 ordered.push((
                     sequence,
                     Candidate {
@@ -877,42 +908,87 @@ impl PartitionCoordination for ZookeeperCoordination {
                 epoch.candidate_path.as_ref(),
                 epoch.claim_witness.as_ref(),
             ) {
-                if let Ok((claim_data, claim_stat)) = self.client.get_data(witness).await {
-                    let claim_record: ClaimWitness = decode(&claim_data)?;
-                    if claim_stat.ephemeral_owner.to_string() == *session
-                        && claim_record.epoch == epoch.epoch
-                        && claim_record.process == *process
-                        && claim_record.round == *round
-                        && claim_record.candidate_path == *candidate_path
+                let owner_chain_current = if let Some((candidate_data, candidate_stat)) =
+                    self.get_data_if_present(candidate_path).await?
+                {
+                    let candidate: CandidateRecord = decode(&candidate_data)?;
+                    if candidate_stat.ephemeral_owner.to_string() != *session
+                        || candidate.process != *process
+                        || candidate.session_identity != *session
+                        || candidate.connection_generation != epoch.connection_generation
+                        || candidate.witness.is_empty()
                     {
-                        claim = Some(EpochClaim::observed(
-                            scope.clone(),
-                            epoch.epoch,
-                            ProcessId::new(process.clone()).map_err(|_| Error::Conflict)?,
-                            epoch.connection_generation,
-                            RoundId::new(round.clone()).map_err(|_| Error::Conflict)?,
-                            witness.clone(),
-                        ));
-                        let ready_path = ready_path(&paths, round);
-                        if let Ok((ready_data, ready_stat)) =
-                            self.client.get_data(&ready_path).await
+                        false
+                    } else if let Some((witness_data, witness_stat)) =
+                        self.get_data_if_present(&candidate.witness).await?
+                    {
+                        let registration_witness: WitnessRecord = decode(&witness_data)?;
+                        if witness_stat.ephemeral_owner.to_string() != *session
+                            || registration_witness.process != candidate.process
+                            || registration_witness.session_identity != candidate.session_identity
+                            || registration_witness.connection_generation
+                                != candidate.connection_generation
                         {
-                            let ready: ReadyRecord = decode(&ready_data)?;
-                            if ready_stat.ephemeral_owner.to_string() == *session
-                                && ready.epoch == epoch.epoch
-                                && ready.process == *process
-                                && ready.round == *round
+                            false
+                        } else if let Some((slot_data, slot_stat)) = self
+                            .get_data_if_present(&Self::slot_path(&paths, candidate.slot_rank))
+                            .await?
+                        {
+                            let slot: RegistrationRecord = decode(&slot_data)?;
+                            slot_stat.ephemeral_owner.to_string() == *session
+                                && slot.process == candidate.process
+                                && slot.session_identity == candidate.session_identity
+                                && slot.connection_generation == candidate.connection_generation
+                                && slot.witness == candidate.witness
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if owner_chain_current {
+                    if let Some((claim_data, claim_stat)) =
+                        self.get_data_if_present(witness).await?
+                    {
+                        let claim_record: ClaimWitness = decode(&claim_data)?;
+                        if claim_stat.ephemeral_owner.to_string() == *session
+                            && claim_record.epoch == epoch.epoch
+                            && claim_record.process == *process
+                            && claim_record.round == *round
+                            && claim_record.candidate_path == *candidate_path
+                        {
+                            claim = Some(EpochClaim::observed(
+                                scope.clone(),
+                                epoch.epoch,
+                                ProcessId::new(process.clone()).map_err(|_| Error::Conflict)?,
+                                epoch.connection_generation,
+                                RoundId::new(round.clone()).map_err(|_| Error::Conflict)?,
+                                witness.clone(),
+                            ));
+                            let ready_path = ready_path(&paths, round);
+                            if let Some((ready_data, ready_stat)) =
+                                self.get_data_if_present(&ready_path).await?
                             {
-                                ready_owner = Some(ReadyOwner {
-                                    process: ProcessId::new(process.clone())
-                                        .map_err(|_| Error::Conflict)?,
-                                    epoch: epoch.epoch,
-                                    binding: ReadyBinding::new(
-                                        ActivationId::new(ready.activation_id)
+                                let ready: ReadyRecord = decode(&ready_data)?;
+                                if ready_stat.ephemeral_owner.to_string() == *session
+                                    && ready.epoch == epoch.epoch
+                                    && ready.process == *process
+                                    && ready.round == *round
+                                {
+                                    ready_owner = Some(ReadyOwner {
+                                        process: ProcessId::new(process.clone())
                                             .map_err(|_| Error::Conflict)?,
-                                        ready.endpoint,
-                                    )?,
-                                });
+                                        epoch: epoch.epoch,
+                                        binding: ReadyBinding::new(
+                                            ActivationId::new(ready.activation_id)
+                                                .map_err(|_| Error::Conflict)?,
+                                            ready.endpoint,
+                                        )?,
+                                    });
+                                }
                             }
                         }
                     }
@@ -984,6 +1060,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                 || candidate_record.process != candidacy.registration.process.as_str()
                 || candidate_record.session_identity != candidacy.registration.session_identity
                 || candidate_record.connection_generation != generation
+                || candidate_record.slot_rank != candidacy.registration.slot.rank()
                 || candidate_record.witness != candidacy.registration.witness
                 || candidate_record.join_id != candidacy.join_id.as_str()
             {
@@ -1006,7 +1083,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                 && current.round.as_deref() == Some(round.as_str())
             {
                 if let Some(witness) = current.claim_witness.as_ref() {
-                    if let Ok((data, stat)) = self.client.get_data(witness).await {
+                    if let Some((data, stat)) = self.get_data_if_present(witness).await? {
                         let record: ClaimWitness = decode(&data)?;
                         if stat.ephemeral_owner == self.client.session_id().0
                             && record.epoch == current.epoch
@@ -1114,19 +1191,43 @@ impl PartitionCoordination for ZookeeperCoordination {
             let witness: ClaimWitness = decode(&witness_data)?;
             if witness.epoch != claim.epoch
                 || witness.process != claim.process.as_str()
+                || witness.round != claim.round.as_str()
                 || witness.session_identity.as_str() != self.client.session_id().0.to_string()
                 || witness_stat.ephemeral_owner != self.client.session_id().0
             {
                 return Err(Error::Expired);
             }
             let candidate_path = epoch.candidate_path.clone().ok_or(Error::Conflict)?;
-            let (_, candidate_stat) = self
+            let (candidate_data, candidate_stat) = self
                 .client
                 .get_data(&candidate_path)
                 .await
                 .map_err(map_read_error)?;
-            if candidate_stat.ephemeral_owner != self.client.session_id().0 {
+            let candidate: CandidateRecord = decode(&candidate_data)?;
+            if candidate_stat.ephemeral_owner != self.client.session_id().0
+                || candidate.process != claim.process.as_str()
+                || candidate.session_identity != self.client.session_id().0.to_string()
+                || candidate.connection_generation != generation
+            {
                 return Err(Error::Expired);
+            }
+            if witness.candidate_path != candidate_path {
+                return Err(Error::StaleObservation);
+            }
+            let slot_path = Self::slot_path(&paths, candidate.slot_rank);
+            let (slot_data, slot_stat) = self
+                .client
+                .get_data(&slot_path)
+                .await
+                .map_err(map_read_error)?;
+            let slot: RegistrationRecord = decode(&slot_data)?;
+            if slot_stat.ephemeral_owner != self.client.session_id().0
+                || slot.process != candidate.process
+                || slot.session_identity != candidate.session_identity
+                || slot.connection_generation != candidate.connection_generation
+                || slot.witness != candidate.witness
+            {
+                return Err(Error::StaleObservation);
             }
             let path = ready_path(&paths, claim.round.as_str());
             let record = ReadyRecord {
@@ -1139,7 +1240,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                 endpoint: ready.endpoint().to_owned(),
             };
             let bytes = encode(&record)?;
-            if let Ok((existing, stat)) = self.client.get_data(&path).await {
+            if let Some((existing, stat)) = self.get_data_if_present(&path).await? {
                 if existing == bytes && stat.ephemeral_owner == self.client.session_id().0 {
                     return Ok(());
                 }
@@ -1154,6 +1255,9 @@ impl PartitionCoordination for ZookeeperCoordination {
                 .map_err(map_write_error)?;
             multi
                 .add_check_version(&candidate_path, candidate_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_check_version(&slot_path, slot_stat.version)
                 .map_err(map_write_error)?;
             multi
                 .add_check_version(&claim.claim_witness, witness_stat.version)
@@ -1184,78 +1288,92 @@ impl PartitionCoordination for ZookeeperCoordination {
         Box::pin(async move {
             self.check_connected()?;
             let paths = self.ensure_scope(&after.scope).await?;
-            let (children, child_watch) = self
-                .client
-                .list_and_watch_children(&paths.candidates)
-                .await
-                .map_err(map_read_error)?;
-            let (epoch_data, _, epoch_watch) = self
-                .client
-                .get_and_watch_data(&paths.epoch)
-                .await
-                .map_err(map_read_error)?;
-            let (_, _, guard_watch) = self
-                .client
-                .get_and_watch_data(&paths.guard)
-                .await
-                .map_err(map_read_error)?;
-            let (ready_children, ready_watch) = self
-                .client
-                .list_and_watch_children(&paths.ready)
-                .await
-                .map_err(map_read_error)?;
-            let mut candidate_watches = tokio::task::JoinSet::new();
-            for candidate in &after.election_order {
-                match self
+            loop {
+                let invalidation_token = self.invalidation_generation.load(Ordering::Acquire);
+                let (children, child_watch) = self
                     .client
-                    .get_and_watch_data(&candidate.candidate_path)
+                    .list_and_watch_children(&paths.candidates)
                     .await
-                {
-                    Ok((_, _, watch)) => {
-                        candidate_watches.spawn(async move { watch.changed().await });
+                    .map_err(map_read_error)?;
+                let (epoch_data, _, epoch_watch) = self
+                    .client
+                    .get_and_watch_data(&paths.epoch)
+                    .await
+                    .map_err(map_read_error)?;
+                let (_, _, guard_watch) = self
+                    .client
+                    .get_and_watch_data(&paths.guard)
+                    .await
+                    .map_err(map_read_error)?;
+                let (ready_children, ready_watch) = self
+                    .client
+                    .list_and_watch_children(&paths.ready)
+                    .await
+                    .map_err(map_read_error)?;
+                let mut candidate_watches = tokio::task::JoinSet::new();
+                for candidate in &after.election_order {
+                    match self
+                        .client
+                        .get_and_watch_data(&candidate.candidate_path)
+                        .await
+                    {
+                        Ok((_, _, watch)) => {
+                            candidate_watches.spawn(async move { watch.changed().await });
+                        }
+                        Err(zookeeper_client::Error::NoNode) => {
+                            return Ok(Invalidation {
+                                generation: self.bump_invalidation()?,
+                            });
+                        }
+                        Err(error) => return Err(map_read_error(error)),
                     }
-                    Err(zookeeper_client::Error::NoNode) => {
-                        return Ok(Invalidation {
-                            generation: self.bump_invalidation()?,
-                        });
-                    }
-                    Err(error) => return Err(map_read_error(error)),
                 }
-            }
-            let current = self.observe(&after.scope).await?;
-            let names_changed = children.len() != after.election_order.len()
-                || after.election_order.iter().any(|candidate| {
-                    !children.iter().any(|name| {
-                        format!("{}/{}", paths.candidates, name) == candidate.candidate_path
-                    })
+                let current = self.observe(&after.scope).await?;
+                let names_changed = children.len() != after.election_order.len()
+                    || after.election_order.iter().any(|candidate| {
+                        !children.iter().any(|name| {
+                            format!("{}/{}", paths.candidates, name) == candidate.candidate_path
+                        })
+                    });
+                let epoch_changed = decode::<EpochRecord>(&epoch_data)?.epoch
+                    != after.claim.as_ref().map_or(0, EpochClaim::epoch)
+                    && after.claim.is_some();
+                let ready_changed = after.claim.as_ref().is_some_and(|claim| {
+                    ready_children.contains(&encode_segment(claim.round.as_str()))
+                        != after.ready_owner.is_some()
                 });
-            let epoch_changed = decode::<EpochRecord>(&epoch_data)?.epoch
-                != after.claim.as_ref().map_or(0, EpochClaim::epoch)
-                && after.claim.is_some();
-            let ready_changed = after.claim.as_ref().is_some_and(|claim| {
-                ready_children.contains(&encode_segment(claim.round.as_str()))
-                    != after.ready_owner.is_some()
-            });
-            if names_changed
-                || epoch_changed
-                || ready_changed
-                || current.ready_owner != after.ready_owner
-                || current.claim != after.claim
-            {
-                return Ok(Invalidation {
-                    generation: self.bump_invalidation()?,
-                });
+                if names_changed
+                    || epoch_changed
+                    || ready_changed
+                    || current.ready_owner != after.ready_owner
+                    || current.claim != after.claim
+                {
+                    return Ok(Invalidation {
+                        generation: self.bump_invalidation()?,
+                    });
+                }
+                if self.invalidation_generation.load(Ordering::Acquire) != invalidation_token {
+                    return Ok(Invalidation {
+                        generation: self.bump_invalidation()?,
+                    });
+                }
+                let notified = tokio::select! {
+                    _ = child_watch.changed() => true,
+                    Some(_) = candidate_watches.join_next(), if !candidate_watches.is_empty() => true,
+                    _ = epoch_watch.changed() => true,
+                    _ = guard_watch.changed() => true,
+                    _ = ready_watch.changed() => true,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => false,
+                };
+                self.check_connected()?;
+                if notified {
+                    return Ok(Invalidation {
+                        generation: self.bump_invalidation()?,
+                    });
+                }
+                // Standard ZooKeeper watches are one-shot. Polling reconstructs
+                // them and resnapshots authoritative state after every interval.
             }
-            tokio::select! {
-                _ = child_watch.changed() => {},
-                Some(_) = candidate_watches.join_next(), if !candidate_watches.is_empty() => {},
-                _ = epoch_watch.changed() => {},
-                _ = guard_watch.changed() => {},
-                _ = ready_watch.changed() => {},
-            }
-            Ok(Invalidation {
-                generation: self.bump_invalidation()?,
-            })
         })
     }
 
@@ -1283,12 +1401,10 @@ impl PartitionCoordination for ZookeeperCoordination {
                 .map_err(map_read_error)?;
             for child in markers {
                 let path = format!("{}/{}", paths.joins, child);
-                let Ok((data, marker_stat)) = self.client.get_data(&path).await else {
+                let Some((data, marker_stat)) = self.get_data_if_present(&path).await? else {
                     continue;
                 };
-                let Ok(marker): Result<JoinRecord, _> = decode(&data) else {
-                    continue;
-                };
+                let marker: JoinRecord = decode(&data).map_err(|_| Error::Conflict)?;
                 if marker.process == member.process.as_str()
                     && marker.session_identity == member.session_identity
                 {
@@ -1300,7 +1416,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                     let prefix = candidate_prefix_from_raw(&marker.nonce);
                     for candidate_name in children.iter().filter(|name| name.starts_with(&prefix)) {
                         let candidate_path = format!("{}/{}", paths.candidates, candidate_name);
-                        if let Ok((_, stat)) = self.client.get_data(&candidate_path).await {
+                        if let Some((_, stat)) = self.get_data_if_present(&candidate_path).await? {
                             if stat.ephemeral_owner == self.client.session_id().0 {
                                 targets.push((candidate_path, stat));
                             }
@@ -1316,15 +1432,14 @@ impl PartitionCoordination for ZookeeperCoordination {
                 .map_err(map_read_error)?;
             for child in claim_children {
                 let path = format!("{}/{}", paths.claims, child);
-                if let Ok((data, stat)) = self.client.get_data(&path).await {
-                    if let Ok(record) = decode::<ClaimWitness>(&data) {
-                        if record.process == member.process.as_str()
-                            && record.session_identity == member.session_identity
-                            && stat.ephemeral_owner == self.client.session_id().0
-                            && !targets.iter().any(|(target, _)| target == &path)
-                        {
-                            targets.push((path, stat));
-                        }
+                if let Some((data, stat)) = self.get_data_if_present(&path).await? {
+                    let record: ClaimWitness = decode(&data).map_err(|_| Error::Conflict)?;
+                    if record.process == member.process.as_str()
+                        && record.session_identity == member.session_identity
+                        && stat.ephemeral_owner == self.client.session_id().0
+                        && !targets.iter().any(|(target, _)| target == &path)
+                    {
+                        targets.push((path, stat));
                     }
                 }
             }
@@ -1335,15 +1450,14 @@ impl PartitionCoordination for ZookeeperCoordination {
                 .map_err(map_read_error)?;
             for child in ready_children {
                 let path = format!("{}/{}", paths.ready, child);
-                if let Ok((data, stat)) = self.client.get_data(&path).await {
-                    if let Ok(record) = decode::<ReadyRecord>(&data) {
-                        if record.process == member.process.as_str()
-                            && record.session_identity == member.session_identity
-                            && stat.ephemeral_owner == self.client.session_id().0
-                            && !targets.iter().any(|(target, _)| target == &path)
-                        {
-                            targets.push((path, stat));
-                        }
+                if let Some((data, stat)) = self.get_data_if_present(&path).await? {
+                    let record: ReadyRecord = decode(&data).map_err(|_| Error::Conflict)?;
+                    if record.process == member.process.as_str()
+                        && record.session_identity == member.session_identity
+                        && stat.ephemeral_owner == self.client.session_id().0
+                        && !targets.iter().any(|(target, _)| target == &path)
+                    {
+                        targets.push((path, stat));
                     }
                 }
             }
@@ -1434,6 +1548,7 @@ struct JoinRecord {
     process: String,
     session_identity: String,
     connection_generation: u64,
+    slot_rank: u32,
     witness: String,
     nonce: String,
 }
@@ -1443,6 +1558,7 @@ struct CandidateRecord {
     process: String,
     session_identity: String,
     connection_generation: u64,
+    slot_rank: u32,
     witness: String,
     join_id: String,
 }
