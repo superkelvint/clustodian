@@ -4,8 +4,8 @@ use std::time::Duration;
 use zookeeper_client::{Acls, Client, CreateMode, Error, SessionState};
 
 /// Live client contract test. Run against a disposable ZooKeeper 3.9 ensemble
-/// with CLUSTODIAN_ZK_ENDPOINTS, CLUSTODIAN_ZK_FAULT_CONTAINER, and
-/// CLUSTODIAN_ZK_FAULT_ENDPOINT set; it is ignored in ordinary offline suites.
+/// with CLUSTODIAN_ZK_ENDPOINTS and CLUSTODIAN_ZK_FAULT_ENDPOINT plus either
+/// the container name or process restart settings; ignored in offline suites.
 #[tokio::test]
 #[ignore = "requires a disposable live ZooKeeper ensemble"]
 async fn zookeeper_client_supports_multi_session_owner_and_oneshot_watch_reregistration() {
@@ -79,8 +79,6 @@ async fn zookeeper_client_supports_multi_session_owner_and_oneshot_watch_reregis
         assert_eq!(client.get_data(&value_path).await.unwrap().0, value);
     }
 
-    let fault_container = std::env::var("CLUSTODIAN_ZK_FAULT_CONTAINER")
-        .expect("set CLUSTODIAN_ZK_FAULT_CONTAINER for the live session callback check");
     let fault_endpoint = std::env::var("CLUSTODIAN_ZK_FAULT_ENDPOINT")
         .expect("set CLUSTODIAN_ZK_FAULT_ENDPOINT to one ensemble member");
     let fault_client = Client::connector()
@@ -91,11 +89,34 @@ async fn zookeeper_client_supports_multi_session_owner_and_oneshot_watch_reregis
         .expect("connect dedicated session to one ensemble member");
     let mut fault_watcher = fault_client.state_watcher();
     assert_eq!(fault_watcher.state(), SessionState::SyncConnected);
-    let stopped = std::process::Command::new("docker")
-        .args(["stop", "--timeout", "1", &fault_container])
-        .status()
-        .expect("stop disposable ZooKeeper member");
-    assert!(stopped.success(), "docker stop failed");
+    let server_script = std::env::var("CLUSTODIAN_ZK_SERVER_SCRIPT").ok();
+    let server_config = std::env::var("CLUSTODIAN_ZK_FAULT_CONFIG").ok();
+    let java_home = std::env::var("CLUSTODIAN_ZK_JAVA_HOME").ok();
+    let pid_file = std::env::var("CLUSTODIAN_ZK_FAULT_PID_FILE").ok();
+    let mut restart_spec = None;
+    if let (Some(server_script), Some(server_config), Some(java_home), Some(pid_file)) =
+        (server_script, server_config, java_home, pid_file)
+    {
+        let pid = std::fs::read_to_string(pid_file)
+            .expect("read disposable ZooKeeper process ID")
+            .trim()
+            .parse::<u32>()
+            .expect("ZooKeeper process ID is numeric");
+        let stopped = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("stop disposable ZooKeeper member");
+        assert!(stopped.success(), "process stop failed");
+        restart_spec = Some((server_script, server_config, java_home));
+    } else {
+        let fault_container = std::env::var("CLUSTODIAN_ZK_FAULT_CONTAINER")
+            .expect("provide process-control variables or a disposable ZooKeeper container");
+        let stopped = std::process::Command::new("docker")
+            .args(["stop", "--timeout", "1", &fault_container])
+            .status()
+            .expect("stop disposable ZooKeeper member");
+        assert!(stopped.success(), "docker stop failed");
+    }
     let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if fault_watcher.changed().await == SessionState::Disconnected {
@@ -104,11 +125,30 @@ async fn zookeeper_client_supports_multi_session_owner_and_oneshot_watch_reregis
         }
     })
     .await;
-    let restarted = std::process::Command::new("docker")
-        .args(["start", &fault_container])
-        .status()
-        .expect("restart disposable ZooKeeper member");
-    assert!(restarted.success(), "docker start failed");
+    let mut restarted_server = None;
+    if let Some((server_script, server_config, java_home)) = restart_spec {
+        // Keep the foreground process handle so the test can reap it after
+        // the reconnect assertion. The ensemble's other two members remain
+        // available while this member reconnects.
+        restarted_server = Some(
+            std::process::Command::new(server_script)
+                .arg("start-foreground")
+                .arg(server_config)
+                .env("JAVA_HOME", java_home)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("restart disposable ZooKeeper member"),
+        );
+    } else {
+        let fault_container = std::env::var("CLUSTODIAN_ZK_FAULT_CONTAINER")
+            .expect("container name retained for restart");
+        let restarted = std::process::Command::new("docker")
+            .args(["start", &fault_container])
+            .status()
+            .expect("restart disposable ZooKeeper member");
+        assert!(restarted.success(), "docker start failed");
+    }
     disconnected.expect("session callback reports disconnected state");
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -119,6 +159,10 @@ async fn zookeeper_client_supports_multi_session_owner_and_oneshot_watch_reregis
     })
     .await
     .expect("session callback reports reconnect");
+    if let Some(mut restarted) = restarted_server {
+        let _ = restarted.kill();
+        restarted.wait().expect("reap restarted ZooKeeper process");
+    }
 
     client
         .delete(&ephemeral_path, None)

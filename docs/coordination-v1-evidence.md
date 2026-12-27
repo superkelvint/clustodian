@@ -1,99 +1,136 @@
-# Coordination v1 implementation evidence
+# Coordination v1 qualification evidence
 
-Status: **incomplete qualification report**. The branch has substantive C01,
-C02 and C05 implementation, but several normative acceptance criteria remain
-open. This report distinguishes current local evidence from historical backend
-evidence and does not count ignored tests or simulations as passes.
+Status: **incomplete**. This file records the current implementation and
+qualification evidence without treating simulated or unrun schedules as passes.
+The upstream specification remains the acceptance authority:
+`searchkernel3@codex/solrcloud-framework/docs/architecture/distributed-search/clustodian-coordination-design.md`.
 
-Audited upstream specification: `searchkernel3` branch
-`codex/solrcloud-framework`,
-`docs/architecture/distributed-search/clustodian-coordination-design.md`.
-Audited Clustodian source includes the PR head `f3e9c77` and this branch's
-coordination changes. The immutable source revision is recorded in the handoff
-message. The fixture manifest SHA-256 is
-`cb80a7ab2dcabe01cd06448ed574521357e004b1f64bf5a42dfafb576a6eb252`.
+Fixture manifest SHA-256: `2deba6b85fd11ab1988f5514dd02059fa7ba08eed876b333a37bb11d02b3af9f`.
+The fixtures are versioned under `tests/fixtures/coordination-v1/`.
 
 ## C01–C06 compliance matrix
 
-| Requirement | Implementation and tests | Reached events and evidence | Status |
+| Requirement | Implementation and test evidence | Backend or fault events reached | Status |
 |---|---|---|---|
-| C01 shared core, session check, and feature isolation | `Cargo.toml`, `src/coordination/session.rs`, etcd participant adapter, `src/coordination/partition.rs`, `src/coordination/zookeeper/mod.rs` | ZooKeeper only and controller-assigned feature checks passed. Current workspace no-default and all-feature suites passed. | Partial: compile-fail authority checks and the complete isolated/combined feature matrix still need final-head evidence. |
-| C02 descriptor, persistent incarnation guard, exact registration ownership | ZooKeeper descriptor and external tombstone guard; per-attempt witness; registration replacement updates the slot atomically. Observation and acquisition validate candidate, registration witness, slot, and session chain. | Current ZooKeeper-only unit suite passed 70 tests. Historical live ZooKeeper 3.9.3 tests covered ordinary registration and tombstoning, but were not run against this source. Replacement artifacts are logically rejected through the slot chain; complete atomic cleanup and bounded witness retirement are not established. | Incomplete. |
-| C02 stable join and ambiguous candidate creation | JoinId marker and sequential candidate are created in one multi; resolution checks marker, candidate and session ownership. | Historical live happy path only. No current live lost-reply injection, cross-session adoption, or delete/recreate schedule. | Incomplete. |
-| C02 predecessor watches, reconnect, polling, and uncertainty | One-shot candidate/epoch/guard/ready watches, invalidation counter, and one-second bounded resnapshot loop in `zookeeper/mod.rs`. | Current feature build and unit tests pass. No current live ensemble run. Watches are not yet proven predecessor-specific; stale callback, connectivity loss and reconstruction schedules remain open. | Incomplete. |
-| C02 claim, readiness, and withdrawal | Epoch and ready records use guarded multis. Observation validates current registration ownership before returning a claim or ready owner. Withdrawal uses one conditional multi and propagates backend read failures other than `NoNode`. | Historical live test covered claim, ready, normal withdrawal and second shard. No current live test, ambiguous withdrawal, expiry, or metadata-bound schedule. Withdrawal can refuse when obsolete artifacts exceed its fixed transaction bound. | Incomplete. |
-| C03 downstream SearchKernel binding | No SearchKernel files or dependency pins changed. | No SearchKernel verifier, application process, Solr, or Elasticsearch was used. | Separate downstream integration; incomplete. |
-| C04 default etcd, model, Helix and randomized regressions | Existing tests and conformance tools. | Current workspace suites passed. The sequential etcd suite passed 80/80 after bounded lease-expiry polling. Actual pre/post transaction controller-process-death tests and storage replacement and reopen tests passed locally; four high-value tests also passed against a disposable three-member etcd 3.7.1 cluster. No current Helix differential run. | Incomplete: full fault schedules and Helix evidence remain. |
-| C04 two-shard ZooKeeper and fault schedules | `tests/zookeeper_client_contract.rs`, `tests/zookeeper_coordination_live.rs`. | Historical ZooKeeper 3.9.3 three-member happy path covered two partitions. Current live tests are ignored because the host has no Docker daemon or running ensemble. Lost replies, expiration, watch loss, stale callbacks, storage replacement and interrupted activation have not been run end to end. | Incomplete. |
-| C05 evidence and protected allocation transitions | `src/coordination/allocation.rs`, `src/coordination/etcd/allocation.rs`, `src/controller/allocation.rs`. Assignment and exclusion evidence bind exact previous/result protected sets. Admission evidence binds active primary approval and session; commit checks primary and recovering sessions. A persistent genesis guard rejects missing state after initialization. Duplicate physical store UUIDs are rejected. | Named assignment-subset, self-approval and store-binding negative controls pass. Live evidence retry and genesis-loss regression pass. Latest sequential suite reached evidence, owner-loss, exclusion/promotion and process-death tests. | Partial: trusted application verifier is a port validated with test claims, not SearchKernel evidence. |
-| C05 store incarnation, rebind, retirement and allocation serial | Persistent store UUID, allocation ID and retired-ID checks exist. | Duplicate active store bindings and retired identity reuse are rejected in unit tests. There is no explicit intact-store session-rebind transition or authoritative monotone allocation serial allocator; replacement and reopen semantics are not fully qualified. | Incomplete. |
-| C05 outcome retry and retention | Per-change immutable receipt, evidence revision check, one-time evidence consumption, and `resolve` are implemented. | Ambiguous before/after transaction failpoints and exact retry have live etcd tests. The current latest full run reached both controller-process-death schedules; previous checkpoint had local and three-member after-commit evidence. | Partial: outcome/evidence metadata has no bounded issuer counters, retirement watermark, or expired replay window and can grow without bound. |
-| C05 controller reconciliation and exclusive modes | Controller-owned bounded request worker supports unavailable, assignment and activation operations. | Owner loss and exclusion/promotion CAS races have live etcd coverage. There is no complete deterministic candidate reconciliation loop, interrupted preparation recovery, unavailable convergence, or planner mode exclusion. | Incomplete. |
-| C06 executable coordination-v1 fixtures | Ten JSON cases and SHA-256 manifest under `tests/fixtures/coordination-v1`. | `tests/coordination_fixtures.rs` checks schema, checksums, names and sorted sets only. It does not execute fixture events against state machines/providers or compare typed outcomes and final state. | Incomplete. |
-| C06 negative controls, live fault timelines, and immutable handoff | Tests include targeted negative controls for evidence subset, self-approval, store duplication, replay and stale authority. | Required named negative controls and live fault timelines remain absent for many fixture cases. No integration-ready immutable handoff is declared while acceptance remains open. | Incomplete. |
+| C01 shared session validation, authority separation, feature isolation | Shared session and coordination ports; compile-fail authority tests; `src/coordination/allocation.rs`; workspace builds below | `--no-default-features`, `--all-features`, and live ZooKeeper-only target have been exercised. Final default and isolated feature evidence is pending. | Partial |
+| C02 descriptor and persistent resource incarnation guard | ZooKeeper descriptor, persistent guard, registration witness and guarded records in `src/coordination/zookeeper/mod.rs`; live registration fixture test | Three-member ZooKeeper 3.9.3: accepted/stale registration fixture cases executed against provider | Partial: deletion/recreation and all descriptor lifecycle schedules remain unqualified |
+| C02 registration replacement and ownership chain | Replacement invalidates old slot/witness/candidacy/claim/readiness. Observation and acquisition validate candidate, registration witness, slot and session chain. | Live replacement, claim, readiness, withdrawal and readmission test passed on three-member ZooKeeper 3.9.3 | Partial: every ambiguous completion and expiration race is not covered |
+| C02 participant election, predecessor watches and uncertainty | `changed` watches candidate children, local-session predecessor nodes, epoch, guard and readiness, polls at one second, rebuilds watches and re-observes | Live two-partition election and predecessor invalidation passed on three-member ZooKeeper 3.9.3 | Partial: watch loss, stale callbacks and reconnect schedules are not all driven by tests |
+| C02 exact withdrawal and bounded obsolete witnesses | `withdraw` enumerates exact owned witness/candidate/claim/ready chain and propagates read failures. One join marker per registration and acquisition removes obsolete prior claim/readiness. | Normal withdrawal followed by readmission passed live; client session disconnect/reconnect test passed against a restarted member | Partial: transaction-limit and ambiguous withdrawal schedules remain unqualified |
+| C03 downstream SearchKernel boundary | No SearchKernel dependency or source change. Application evidence remains supplied through the trusted verifier port; data-plane correctness remains downstream. | No SearchKernel process or application integration was run | Separate downstream integration; incomplete |
+| C04 etcd, model, Helix and randomized regressions | Existing etcd/runtime tests, allocation state machine tests and randomized regression. Workspace suites and intact-storage reopen checks are recorded below. | Local etcd process tests and selected three-member etcd 3.7.1 schedules ran; no Helix source checkout differential run recorded | Partial: full three-member fault matrix and Helix evidence remain |
+| C04 ZooKeeper fault schedules | Live provider tests in `tests/zookeeper_coordination_live.rs` and restart contract in `tests/zookeeper_client_contract.rs` | Three ZooKeeper 3.9.3 members on ports 21881–21883; fixture execution, replacement fencing, two-shard election, readiness, withdrawal, and one member restart/reconnect passed | Partial: lost replies, expiry, watch loss, stale callback and interrupted activation schedules remain |
+| C05 exact protected-set evidence, replay and exclusion authority | Evidence binds previous/resulting protected sets, one-use evidence revision, approver identity/session, and controller-authorized operations in allocation authority. | Pure transition negative controls and etcd evidence/retry regression passed. Controller-assigned APIs expose no caller exclusion identity. | Partial: framework-specific authenticated evidence is an integration port, not SearchKernel qualification |
+| C05 replica admission, incarnation and identity lifecycle | Admission checks active primary approval and both sessions in the etcd transaction. Persistent genesis guard blocks accidental bootstrap after metadata loss. Authoritative allocation serial, retire/reuse rejection, unique physical-store binding, and intact-store `Rebind` are implemented. | etcd evidence and rebind regressions passed; state-machine fixture cases execute real transitions | Partial: multi-member replacement and interrupted activation schedules remain |
+| C05 bounded outcomes and retirement | Per-issuer monotone counters, bounded outcome window, persistent retirement watermark, expired replay errors, and evidence cleanup are implemented in `src/coordination/etcd/allocation.rs`. | Local and three-member etcd outcome-window, replay, evidence and retry checks passed in targeted runs | Partial: exhaustive controller-process death and storage replacement timelines are not covered |
+| C05 controller reconciliation and exclusive resource modes | Request worker supports controller-owned allocation changes; no complete deterministic reconciliation loop or planner mode gate is present. | Owner-loss and exclusion/promotion race tests exist | Incomplete: deterministic eligible selection, reassignment, interrupted preparation, unavailable convergence and planner exclusion are missing |
+| C06 fixture semantics | `coordination_v1_allocation_fixtures_execute_real_transition_validation` applies assignment/exclusion/readmission fixture cases to the real pure allocation validator. `coordination_v1_registration_and_claim_fixtures_execute_live` drives registration/claim JSON cases through the real ZooKeeper provider. | Accepted and stale fixture outcomes, typed errors, and final state assertions reached in provider/state-machine tests | Partial: provider-backed etcd fixture execution and complete C06 schedule coverage remain |
+| C06 adversarial acceptance and immutable handoff | Negative controls include stale generation, rejected protected-set change, self-approval, duplicate store binding, replay, stale registration and stale candidate. | Named tests listed below; this report records actual commands and backend versions | Incomplete: independent adversarial review and complete schedule matrix remain |
 
-## Current host and qualification
+## Executed commands and results
 
-The host did not have `protoc`; protobuf compiler 29.3 was downloaded to
-`/tmp/protoc` and used with `PROTOC=/tmp/protoc/bin/protoc`. No toolchain file
-was changed. `etcd` 3.7.1 is installed. Docker is installed but its daemon
-socket is unavailable, so the documented disposable ZooKeeper setup cannot
-run here.
-
-Current local evidence on the audited source:
-
-- Passed `cargo fmt --all --check`.
-- Passed `PROTOC=/tmp/protoc/bin/protoc cargo clippy --workspace --all-targets --all-features -- -D warnings`.
-- Passed `PROTOC=/tmp/protoc/bin/protoc cargo test --workspace --all-targets --no-default-features`.
-- Passed `PROTOC=/tmp/protoc/bin/protoc cargo test --workspace --all-targets --all-features`; both live ZooKeeper tests remained ignored.
-- Passed `PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime --features 'controller-assigned m13-failpoints' -- --test-threads=1` with 80 tests.
-- Passed the strengthened storage replacement case after committing an allocation. Fresh storage has no receipt, and the old controller authority cannot replay the expected write.
-- Passed intact storage restart after allocation commit. The existing data directory reopens with the same durable receipt and allocation state.
-- Passed compacted namespace watch recovery after publishing a participant CurrentState update. The controller ExternalView reached the post-compaction `STANDBY` state.
-- Passed `PROTOC=/tmp/protoc/bin/protoc cargo test -p clustodian --lib --no-default-features --features zookeeper` with 70 tests; the ZooKeeper live target compiled with `--no-run`.
-
-The sequential etcd suite covers the pre-commit and post-commit process-death
-tests and local storage replacement. A separate disposable three-member etcd
-3.7.1 cluster was started on client ports 23871–23873 and shut down after these
-commands passed against its three endpoints:
+The following commands completed successfully on this worktree:
 
 ```bash
-CLUSTODIAN_ETCD_TEST_ENDPOINT=http://127.0.0.1:23871,http://127.0.0.1:23872,http://127.0.0.1:23873 \
-  PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime --features 'controller-assigned m13-failpoints' allocation_authority_process_death_before_commit_leaves_no_receipt -- --exact
-CLUSTODIAN_ETCD_TEST_ENDPOINT=http://127.0.0.1:23871,http://127.0.0.1:23872,http://127.0.0.1:23873 \
-  PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime --features 'controller-assigned m13-failpoints' allocation_authority_process_death_after_commit_preserves_receipt -- --exact
-CLUSTODIAN_ETCD_TEST_ENDPOINT=http://127.0.0.1:23871,http://127.0.0.1:23872,http://127.0.0.1:23873 \
-  PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime --features 'controller-assigned m13-failpoints' allocation_authority_resolves_ambiguous_commit_once -- --exact
-CLUSTODIAN_ETCD_TEST_ENDPOINT=http://127.0.0.1:23871,http://127.0.0.1:23872,http://127.0.0.1:23873 \
-  PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime --features 'controller-assigned m13-failpoints' allocation_exclusion_and_promotion_race_on_one_expected_revision -- --exact
+cargo fmt --all --check
+PROTOC=/tmp/protoc/bin/protoc cargo clippy --workspace --all-targets --all-features -- -D warnings
+PROTOC=/tmp/protoc/bin/protoc cargo test --workspace --all-targets --no-default-features
+PROTOC=/tmp/protoc/bin/protoc cargo test --workspace --all-targets
+PROTOC=/tmp/protoc/bin/protoc cargo test --workspace --all-targets --all-features
+cargo check -p clustodian --no-default-features --features zookeeper
+cargo check -p clustodian --no-default-features --features controller-assigned
 ```
 
-Each command passed one test. These targeted schedules validate retained
-receipt behavior around commit and one concurrent expected-revision race; they
-do not cover the complete upstream fault matrix.
+The default and all-feature workspace suites also passed, including the
+allocation state-machine fixture executor, compile-fail authority checks, and
+workspace integration regressions. The no-default workspace suite passed,
+including the default randomized smoke test. The targeted malformed change-ID
+test passed:
 
-## Fixture contract
+```bash
+cargo test --lib --features controller-assigned sequenced_change_id_rejects_ambiguous_wire_forms
+```
 
-- Schema: `coordination-v1`
-- Cases: 10 accepted and stale/rejected cases for registration, claim, assignment, exclusion and readmission.
-- SHA-256 of `tests/fixtures/coordination-v1/manifest.json`: `cb80a7ab2dcabe01cd06448ed574521357e004b1f64bf5a42dfafb576a6eb252`.
-- The manifest/checksum test passes. This does not qualify state-machine execution.
+One default workspace attempt hit a transient object-store recovery convergence
+timeout under workspace parallelism. The object-store test passed alone, and a
+subsequent full default workspace run passed. This transient is retained here
+because it is relevant to repeatability evidence.
 
-## Historical backend evidence
+Live ZooKeeper evidence was collected with Apache ZooKeeper 3.9.3, Java 11, and
+three quorum members (client endpoints `127.0.0.1:21881` through `:21883`):
 
-These results were recorded before this final branch head and are not counted as
-current-head qualification:
+```bash
+CLUSTODIAN_ZK_ENDPOINTS=127.0.0.1:21881,127.0.0.1:21882,127.0.0.1:21883 \
+  cargo test --no-default-features --features zookeeper --test zookeeper_coordination_live \
+  -- --ignored --test-threads=1 --nocapture
+```
 
-- ZooKeeper 3.9.3, three disposable members: ordinary two-partition registration, election, claim, readiness, withdrawal and reconnect tests passed. Ambiguous reply, deletion/recreation and expiry schedules were not included.
-- etcd 3.7.5, three members: earlier C05 assignment/evidence, ambiguity and exclusion/promotion tests passed.
+Result: 2 passed. The run executed coordination-v1 registration and claim
+fixtures against the real provider and exercised replacement fencing,
+readiness, withdrawal, readmission, predecessor invalidation and independent
+shard epochs.
+
+The live ZooKeeper client contract test restarted member 1 and observed a
+session disconnect and reconnect:
+
+```bash
+CLUSTODIAN_ZK_ENDPOINTS=127.0.0.1:21881,127.0.0.1:21882,127.0.0.1:21883 \
+CLUSTODIAN_ZK_FAULT_ENDPOINT=127.0.0.1:21881 \
+CLUSTODIAN_ZK_SERVER_SCRIPT=/tmp/clustodian-zk/apache-zookeeper-3.9.3-bin/bin/zkServer.sh \
+CLUSTODIAN_ZK_FAULT_CONFIG=/tmp/clustodian-zk/member-1/zoo.cfg \
+CLUSTODIAN_ZK_JAVA_HOME=/home/yolo/.cache/bazel/_bazel_yolo/c9660c1fca29e0aae4a51d4be207168a/external/remotejdk11_linux \
+CLUSTODIAN_ZK_FAULT_PID_FILE=/tmp/clustodian-zk/member-1/pid \
+  cargo test --no-default-features --features zookeeper --test zookeeper_client_contract \
+  -- --ignored --exact zookeeper_client_supports_multi_session_owner_and_oneshot_watch_reregistration \
+  --nocapture
+```
+
+Result: 1 passed. This schedule covers one member restart, client session
+invalidation and reconnect. It does not stand in for the remaining C04/C06
+fault schedules.
+
+An etcd 3.7.1 three-member ensemble was available on client ports 23871–23873.
+The following run used port 23871 as the client endpoint while the server still
+had all three members:
+
+```bash
+CLUSTODIAN_ETCD_TEST_ENDPOINT=http://127.0.0.1:23871 \
+PROTOC=/tmp/protoc/bin/protoc \
+  cargo test --test etcd_runtime --features 'controller-assigned m13-failpoints' \
+  allocation_authority_ -- --test-threads=1 --nocapture
+```
+
+Result: 9 passed. Reached exact retry/fencing, pre- and post-commit controller
+process death, empty-storage replacement, intact-store rebind, ambiguous commit
+resolution, bounded outcomes, and evidence persistence/retry. The separate
+exclusion/promotion race passed separately on the same three-member ensemble:
+
+```bash
+CLUSTODIAN_ETCD_TEST_ENDPOINT=http://127.0.0.1:23871 \
+PROTOC=/tmp/protoc/bin/protoc \
+  cargo test --test etcd_runtime --features 'controller-assigned m13-failpoints' \
+  allocation_exclusion_and_promotion_race_on_one_expected_revision -- --exact --nocapture
+```
+
+Result: 1 passed. Exhaustive external-ensemble race and fault schedules remain
+open.
 
 ## Remaining acceptance blockers
 
-- Run every current C04/C06 fault schedule against disposable multi-member ZooKeeper and etcd ensembles, including live ZooKeeper ambiguity/watch/session schedules and controller death immediately before and after commit.
-- Execute coordination-v1 fixtures against deterministic and real provider state machines, asserting typed outcomes and final states with negative controls.
-- Add intact-store session rebind, authoritative non-reused allocation serials, bounded outcome/evidence retirement, and complete controller-owned reconciliation with planner mode exclusion.
-- Bound ZooKeeper obsolete metadata without blocking legitimate withdrawal; finish atomic replacement cleanup and predecessor-specific watches.
-- Run final-head feature-isolation, workspace, Helix and independent adversarial qualification. SearchKernel integration remains a separate downstream verdict.
+- Complete controller-owned reconciliation and exclusive resource-mode gating.
+- Execute every upstream C04/C06 fault schedule against disposable multi-member
+  ZooKeeper and etcd, including ambiguous replies, process death around commit,
+  expiry, watch loss, stale callbacks, storage replacement, concurrency and
+  interrupted activation.
+- Execute coordination-v1 fixtures through the etcd provider and complete
+  deterministic/provider semantic assertions for all fixture cases.
+- Preserve explicit fail-before/fix-after regression evidence for every listed
+  defect; this worktree has added negative controls, but it does not establish
+  that every regression was first observed failing before its corresponding fix.
+- Finish all isolated/default/combined feature qualification, the remaining
+  live etcd matrix, Helix differential evidence and an independent adversarial
+  review against the full specification.
+- Record the final immutable revision and fixture digest after qualification.
 
-C01–C06 and PR #1 remain **incomplete**. No backend schedule, application
-integration, or fixture execution is inferred from an ignored or simulated run.
+The implementation and PR remain **incomplete** until these items pass. No
+SearchKernel integration verdict is implied by upstream Clustodian evidence.

@@ -163,6 +163,43 @@ impl ChangeId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Construct a bounded-retention request identity. Counters are scoped to
+    /// the issuing framework/controller and monotonically increase per scope.
+    pub fn sequenced(
+        issuer: impl AsRef<str>,
+        counter: u64,
+        nonce: impl AsRef<str>,
+    ) -> Result<Self, Error> {
+        let issuer = issuer.as_ref();
+        let nonce = nonce.as_ref();
+        if issuer.is_empty()
+            || nonce.is_empty()
+            || counter == 0
+            || issuer.contains(':')
+            || nonce.contains(':')
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(Self(format!("{issuer}:{counter}:{nonce}")))
+    }
+
+    pub(crate) fn sequence(&self) -> Option<(&str, u64)> {
+        let mut fields = self.0.split(':');
+        let issuer = fields.next()?;
+        let counter = fields.next()?;
+        let nonce = fields.next()?;
+        if fields.next().is_some()
+            || issuer.is_empty()
+            || counter.is_empty()
+            || nonce.is_empty()
+            || !counter.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let counter = counter.parse().ok()?;
+        (counter > 0).then_some((issuer, counter))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -187,6 +224,8 @@ pub struct AllocationState {
     pub recovering: BTreeSet<AllocationId>,
     #[serde(default)]
     pub retired: BTreeSet<AllocationId>,
+    #[serde(default)]
+    pub allocation_serial: u64,
     pub phase: Phase,
 }
 
@@ -202,6 +241,7 @@ impl AllocationState {
             protected: BTreeSet::new(),
             recovering: BTreeSet::new(),
             retired: BTreeSet::new(),
+            allocation_serial: 0,
             phase: Phase::Unassigned,
         }
     }
@@ -434,6 +474,11 @@ pub struct CommittedChange {
     pub revision: RecordRevision,
     pub primary: Option<AllocationId>,
     pub protected: BTreeSet<AllocationId>,
+    #[serde(default)]
+    pub allocated: Option<AllocationId>,
+    pub outcome_counter: u64,
+    #[serde(default)]
+    pub evidence_record: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -441,6 +486,7 @@ pub struct CommittedChange {
 pub enum Resolution {
     Applied(CommittedChange),
     Rejected(String),
+    Expired,
     Unknown,
 }
 
@@ -456,6 +502,9 @@ pub enum AuthorityError {
     Conflict,
     UnknownCompletion,
     InvalidEvidence,
+    InvalidChangeId,
+    ExpiredReplay,
+    ChangeWindowExceeded,
     InvalidTransition(String),
 }
 
@@ -469,6 +518,15 @@ impl fmt::Display for AuthorityError {
             }
             Self::UnknownCompletion => formatter.write_str("allocation completion is unknown"),
             Self::InvalidEvidence => formatter.write_str("allocation evidence is invalid"),
+            Self::InvalidChangeId => {
+                formatter.write_str("allocation change ID needs a monotone issuer counter")
+            }
+            Self::ExpiredReplay => {
+                formatter.write_str("allocation change replay is below its watermark")
+            }
+            Self::ChangeWindowExceeded => {
+                formatter.write_str("allocation change counter exceeds the outstanding window")
+            }
             Self::InvalidTransition(reason) => formatter.write_str(reason),
         }
     }
@@ -500,6 +558,12 @@ pub enum Change {
         evidence: EvidenceRef,
     },
     AddRecovering(StoreBinding),
+    AllocateRecovering {
+        store_uuid: String,
+        node: InstanceId,
+        session: SessionId,
+    },
+    Rebind(StoreBinding),
     Exclude {
         requester: AllocationId,
         session: SessionId,
@@ -617,6 +681,72 @@ pub fn validate_transition(
             }
             next.copies.insert(id.clone(), binding.clone());
             next.recovering.insert(id.clone());
+            true
+        }
+        Change::AllocateRecovering {
+            store_uuid,
+            node,
+            session,
+        } => {
+            if store_uuid.is_empty()
+                || state
+                    .copies
+                    .values()
+                    .any(|existing| existing.store_uuid == *store_uuid)
+            {
+                return Err(Error::InvalidTransition(
+                    "physical store is already allocated or has an invalid identity",
+                ));
+            }
+            let observed_serial = state
+                .copies
+                .keys()
+                .chain(state.retired.iter())
+                .filter_map(|allocation| {
+                    allocation
+                        .as_str()
+                        .strip_prefix("allocation-")
+                        .and_then(|value| value.parse::<u64>().ok())
+                })
+                .max()
+                .unwrap_or(0);
+            next.allocation_serial = state
+                .allocation_serial
+                .max(observed_serial)
+                .checked_add(1)
+                .ok_or(Error::CounterOverflow)?;
+            let allocation = AllocationId::new(format!("allocation-{}", next.allocation_serial))?;
+            if state.copies.contains_key(&allocation) || state.retired.contains(&allocation) {
+                return Err(Error::InvalidTransition(
+                    "authoritative allocation serial collides with a live or retired identity",
+                ));
+            }
+            let binding = StoreBinding::new(
+                allocation.clone(),
+                store_uuid.clone(),
+                node.clone(),
+                *session,
+            )?;
+            next.copies.insert(allocation.clone(), binding);
+            next.recovering.insert(allocation);
+            true
+        }
+        Change::Rebind(binding) => {
+            let id = &binding.allocation;
+            let old = state
+                .copies
+                .get(id)
+                .ok_or(Error::InvalidTransition("unknown allocation"))?;
+            if state.retired.contains(id)
+                || old.store_uuid != binding.store_uuid
+                || old.node != binding.node
+                || old.session == binding.session
+            {
+                return Err(Error::InvalidTransition(
+                    "session rebind must preserve the live allocation's store and node identity",
+                ));
+            }
+            next.copies.insert(id.clone(), binding.clone());
             false
         }
         Change::Exclude {
@@ -771,7 +901,14 @@ pub fn validate_transition(
                 return Err(Error::InvalidTransition("unknown allocation"));
             }
             next.retired.insert(allocation.clone());
-            false
+            if let Some(serial) = allocation
+                .as_str()
+                .strip_prefix("allocation-")
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                next.allocation_serial = next.allocation_serial.max(serial);
+            }
+            true
         }
     };
     if membership_changed {
@@ -893,6 +1030,16 @@ mod tests {
 
     fn id(value: &str) -> AllocationId {
         AllocationId::new(value).unwrap()
+    }
+
+    #[test]
+    fn sequenced_change_id_rejects_ambiguous_wire_forms() {
+        for malformed in ["issuer:1:", "issuer:1:nonce:extra", ":1:nonce"] {
+            let change = ChangeId::new(malformed).expect("nonempty identity is constructible");
+            assert!(change.sequence().is_none(), "{malformed}");
+        }
+        let valid = ChangeId::sequenced("issuer", 1, "nonce").unwrap();
+        assert_eq!(valid.sequence(), Some(("issuer", 1)));
     }
 
     fn binding(value: &str, session: u64) -> StoreBinding {
@@ -1226,6 +1373,57 @@ mod tests {
     }
 
     #[test]
+    fn intact_store_rebind_changes_session_without_changing_allocation_or_membership() {
+        let mut state = AllocationState::unassigned(scope());
+        let primary = binding("primary", 1);
+        let copy = binding("copy", 2);
+        state.primary = Some(primary.allocation.clone());
+        state.phase = Phase::Active;
+        state.protected = BTreeSet::from([primary.allocation.clone(), copy.allocation.clone()]);
+        state.copies.insert(primary.allocation.clone(), primary);
+        state.copies.insert(copy.allocation.clone(), copy.clone());
+        state.term = AssignmentTerm::new(9);
+        state.generation = MembershipGeneration::new(12);
+
+        let rebound = StoreBinding::new(
+            copy.allocation.clone(),
+            copy.store_uuid.clone(),
+            copy.node.clone(),
+            SessionId::from_wire_value(77),
+        )
+        .unwrap();
+        let next = validate_transition(
+            &state,
+            &expected(&state, "rebind-copy-session"),
+            &Change::Rebind(rebound),
+        )
+        .expect("the same intact store may bind to a new live session");
+
+        assert_eq!(
+            next.next.copies[&id("copy")].session,
+            SessionId::from_wire_value(77)
+        );
+        assert_eq!(next.next.copies[&id("copy")].store_uuid, copy.store_uuid);
+        assert_eq!(next.next.protected, state.protected);
+        assert_eq!(next.next.generation, state.generation);
+        assert!(!next.membership_changed);
+
+        let replacement_store = StoreBinding::new(
+            copy.allocation.clone(),
+            "different-disk",
+            copy.node,
+            SessionId::from_wire_value(78),
+        )
+        .unwrap();
+        assert!(validate_transition(
+            &state,
+            &expected(&state, "replace-disk-by-rebind"),
+            &Change::Rebind(replacement_store),
+        )
+        .is_err());
+    }
+
+    #[test]
     fn bootstrap_requires_one_use_fresh_store_evidence_and_starts_preparing() {
         let state = AllocationState::unassigned(scope());
         let first = binding("first", 8);
@@ -1275,5 +1473,270 @@ mod tests {
             ),
             Err(Error::CounterOverflow)
         );
+    }
+
+    #[test]
+    fn authoritative_allocation_serial_skips_retired_ids_and_fails_on_overflow() {
+        let mut state = AllocationState::unassigned(scope());
+        state.retired.insert(id("allocation-8"));
+        let allocated = validate_transition(
+            &state,
+            &expected(&state, "allocate-next"),
+            &Change::AllocateRecovering {
+                store_uuid: String::from("new-store"),
+                node: InstanceId::new("new-node").unwrap(),
+                session: SessionId::from_wire_value(22),
+            },
+        )
+        .unwrap();
+        assert!(allocated.next.copies.contains_key(&id("allocation-9")));
+        assert_eq!(allocated.next.allocation_serial, 9);
+
+        let mut exhausted = AllocationState::unassigned(scope());
+        exhausted.allocation_serial = u64::MAX;
+        assert_eq!(
+            validate_transition(
+                &exhausted,
+                &expected(&exhausted, "allocation-serial-overflow"),
+                &Change::AllocateRecovering {
+                    store_uuid: String::from("another-store"),
+                    node: InstanceId::new("another-node").unwrap(),
+                    session: SessionId::from_wire_value(23),
+                },
+            ),
+            Err(Error::CounterOverflow)
+        );
+    }
+
+    #[test]
+    fn coordination_v1_allocation_fixtures_execute_real_transition_validation() {
+        use serde_json::Value;
+        use std::fs;
+
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/coordination-v1");
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        for entry in manifest["cases"].as_array().unwrap() {
+            let operation = entry["operation"].as_str().unwrap();
+            if !matches!(operation, "assignment" | "exclusion" | "readmission") {
+                continue;
+            }
+            let file = entry["file"].as_str().unwrap();
+            let fixture: Value =
+                serde_json::from_slice(&fs::read(root.join(file)).unwrap()).unwrap();
+            let initial = &fixture["initial_state"];
+            let event = &fixture["events"][0];
+            let mut state = AllocationState::unassigned(scope());
+            state.revision =
+                RecordRevision::new(initial["revision"].as_str().unwrap().parse().unwrap());
+            state.term =
+                AssignmentTerm::new(initial["term"].as_str().unwrap_or("0").parse().unwrap());
+            state.generation =
+                MembershipGeneration::new(initial["generation"].as_str().unwrap().parse().unwrap());
+            state.phase = Phase::Active;
+            state.primary = initial["primary"].as_str().map(id);
+            for field in ["protected", "recovering"] {
+                if let Some(items) = initial[field].as_array() {
+                    let destination = if field == "protected" {
+                        &mut state.protected
+                    } else {
+                        &mut state.recovering
+                    };
+                    for item in items {
+                        destination.insert(id(item.as_str().unwrap()));
+                    }
+                }
+            }
+            let mut binding_ids = state.protected.clone();
+            binding_ids.extend(state.recovering.iter().cloned());
+            if let Some(primary) = &state.primary {
+                binding_ids.insert(primary.clone());
+            }
+            if operation == "assignment" {
+                binding_ids.insert(id(event["candidate"].as_str().unwrap()));
+            }
+            for (index, allocation) in binding_ids.iter().enumerate() {
+                let copy = StoreBinding::new(
+                    allocation.clone(),
+                    format!("store-{}", allocation.as_str()),
+                    InstanceId::new(format!("node-{}", allocation.as_str())).unwrap(),
+                    SessionId::from_wire_value(index as u64 + 1),
+                )
+                .unwrap();
+                state.copies.insert(allocation.clone(), copy);
+            }
+            let expected = Expected {
+                scope: state.scope.clone(),
+                revision: RecordRevision::new(
+                    event["expected_revision"]
+                        .as_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
+                ),
+                term: state.term,
+                generation: state.generation,
+                change: ChangeId::new(event["change_id"].as_str().unwrap()).unwrap(),
+            };
+            let change = match operation {
+                "assignment" => {
+                    let allocation = id(event["candidate"].as_str().unwrap());
+                    let retained: BTreeSet<_> = fixture["expected"]["protected"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .map(|item| id(item.as_str().unwrap()))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| state.protected.clone());
+                    let mut proof = evidence(&state, &allocation, EvidenceDecision::AssignmentSafe);
+                    proof.resulting_protected = retained.clone();
+                    Change::Assign {
+                        allocation,
+                        proof: AssignmentProof::verified(retained, proof),
+                    }
+                }
+                "exclusion" => {
+                    let remove: BTreeSet<_> = event["remove"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|item| id(item.as_str().unwrap()))
+                        .collect();
+                    let requester = event["requester"]
+                        .as_str()
+                        .map(id)
+                        .or_else(|| state.primary.clone())
+                        .unwrap();
+                    let mut proof =
+                        evidence(&state, &requester, EvidenceDecision::ExclusionApproved);
+                    proof.resulting_protected =
+                        state.protected.difference(&remove).cloned().collect();
+                    let session = state.copies[&requester].session;
+                    Change::Exclude {
+                        requester,
+                        session,
+                        remove,
+                        evidence: proof,
+                    }
+                }
+                "readmission" => Change::Admit {
+                    allocation: id(event["allocation"].as_str().unwrap()),
+                    evidence: evidence(
+                        &state,
+                        &id(event["allocation"].as_str().unwrap()),
+                        EvidenceDecision::CatchUpComplete,
+                    ),
+                },
+                _ => unreachable!(),
+            };
+            let result = validate_transition(&state, &expected, &change);
+            if fixture["expected"]["outcome"] == "accepted" {
+                let next = result.expect(file);
+                assert_eq!(
+                    next.next.revision.value(),
+                    fixture["expected"]["revision"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap(),
+                    "{file}"
+                );
+                assert_eq!(
+                    next.next.generation.value(),
+                    fixture["expected"]["generation"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap(),
+                    "{file}"
+                );
+                let expected_protected: BTreeSet<_> = fixture["expected"]["protected"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| id(item.as_str().unwrap()))
+                    .collect();
+                assert_eq!(next.next.protected, expected_protected, "{file}");
+                if let Some(term) = fixture["expected"]["term"].as_str() {
+                    assert_eq!(
+                        next.next.term.value(),
+                        term.parse::<u64>().unwrap(),
+                        "{file}"
+                    );
+                }
+                if let Some(primary) = fixture["expected"]["primary"].as_str() {
+                    assert_eq!(next.next.primary, Some(id(primary)), "{file}");
+                }
+                let final_state = &fixture["final_state"];
+                assert_eq!(
+                    next.next.revision.value(),
+                    final_state["revision"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap(),
+                    "{file}: final revision",
+                );
+                if let Some(items) = final_state["protected"].as_array() {
+                    let final_protected: BTreeSet<_> = items
+                        .iter()
+                        .map(|item| id(item.as_str().unwrap()))
+                        .collect();
+                    assert_eq!(
+                        next.next.protected, final_protected,
+                        "{file}: final protected"
+                    );
+                }
+                if let Some(items) = final_state["recovering"].as_array() {
+                    let final_recovering: BTreeSet<_> = items
+                        .iter()
+                        .map(|item| id(item.as_str().unwrap()))
+                        .collect();
+                    assert_eq!(
+                        next.next.recovering, final_recovering,
+                        "{file}: final recovering",
+                    );
+                }
+                if let Some(phase) = final_state["phase"].as_str() {
+                    let expected_phase = match phase {
+                        "preparing" => Phase::Preparing,
+                        "active" => Phase::Active,
+                        "unavailable" => Phase::Unavailable,
+                        "unassigned" => Phase::Unassigned,
+                        other => panic!("{file}: unknown fixture phase {other}"),
+                    };
+                    assert_eq!(next.next.phase, expected_phase, "{file}: final phase");
+                }
+            } else {
+                let expected_error = match fixture["expected"]["reason"].as_str().unwrap() {
+                    "revision_conflict"
+                    | "stale_owner_or_revision"
+                    | "stale_evidence_or_revision" => Error::StaleExpected,
+                    reason => panic!("{file}: unsupported expected rejection {reason}"),
+                };
+                assert_eq!(
+                    result.unwrap_err(),
+                    expected_error,
+                    "negative control {file}"
+                );
+                assert_eq!(
+                    state.revision.value(),
+                    initial["revision"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap(),
+                    "{file}"
+                );
+                assert_eq!(
+                    state.protected.len(),
+                    initial["protected"].as_array().unwrap().len(),
+                    "{file}"
+                );
+            }
+        }
     }
 }

@@ -432,11 +432,11 @@ impl ZookeeperCoordination {
         }
         let paths = self.ensure_scope(member.slot.scope()).await?;
         let slot_path = Self::slot_path(&paths, member.slot.rank());
-        let (slot_data, slot_stat) = self
-            .client
-            .get_data(&slot_path)
-            .await
-            .map_err(map_read_error)?;
+        let (slot_data, slot_stat) = match self.client.get_data(&slot_path).await {
+            Ok(value) => value,
+            Err(zookeeper_client::Error::NoNode) => return Err(Error::StaleObservation),
+            Err(error) => return Err(map_read_error(error)),
+        };
         let record: RegistrationRecord = decode(&slot_data)?;
         if slot_stat.ephemeral_owner != self.client.session_id().0
             || record.process != member.process.as_str()
@@ -446,11 +446,11 @@ impl ZookeeperCoordination {
         {
             return Err(Error::StaleObservation);
         }
-        let (witness_data, witness_stat) = self
-            .client
-            .get_data(&member.witness)
-            .await
-            .map_err(map_read_error)?;
+        let (witness_data, witness_stat) = match self.client.get_data(&member.witness).await {
+            Ok(value) => value,
+            Err(zookeeper_client::Error::NoNode) => return Err(Error::Expired),
+            Err(error) => return Err(map_read_error(error)),
+        };
         let witness: WitnessRecord = decode(&witness_data)?;
         if witness_stat.ephemeral_owner != self.client.session_id().0
             || witness.process != record.process
@@ -715,11 +715,23 @@ impl PartitionCoordination for ZookeeperCoordination {
                     if witness_exists {
                         return self.resolve_registration(&slot, &record).await;
                     }
+                    let previous = Registration {
+                        slot: slot.clone(),
+                        process: ProcessId::new(old.process).map_err(|_| Error::Conflict)?,
+                        session_identity: old.session_identity,
+                        connection_generation: old.connection_generation,
+                        witness: old.witness,
+                    };
+                    // Revoke every artifact tied to the previous witness in
+                    // one guarded withdrawal transaction before publishing a
+                    // replacement slot. The gap has no eligible owner.
+                    self.withdraw(&previous).await?;
                     multi
-                        .add_check_version(&slot_path, stat.version)
-                        .map_err(map_write_error)?;
-                    multi
-                        .add_set_data(&slot_path, &record_data, Some(stat.version))
+                        .add_create(
+                            &slot_path,
+                            &record_data,
+                            &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                        )
                         .map_err(map_write_error)?;
                     multi
                         .add_create(
@@ -774,6 +786,21 @@ impl PartitionCoordination for ZookeeperCoordination {
             {
                 return self.resolve_candidacy(member, &nonce).await;
             }
+            for child in self
+                .client
+                .list_children(&paths.joins)
+                .await
+                .map_err(map_read_error)?
+            {
+                let path = format!("{}/{}", paths.joins, child);
+                let Some((bytes, _)) = self.get_data_if_present(&path).await? else {
+                    continue;
+                };
+                let existing: JoinRecord = decode(&bytes)?;
+                if existing.witness == member.witness {
+                    return Err(Error::Conflict);
+                }
+            }
             let (_, guard_stat) = self.guard(&paths, member.slot.scope()).await?;
             let marker_data = encode(&JoinRecord {
                 process: member.process.as_str().to_owned(),
@@ -797,6 +824,17 @@ impl PartitionCoordination for ZookeeperCoordination {
                 .map_err(map_write_error)?;
             multi
                 .add_check_version(&member.witness, witness_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_set_data(
+                    &member.witness,
+                    &encode(&WitnessRecord {
+                        process: member.process.as_str().to_owned(),
+                        session_identity: member.session_identity.clone(),
+                        connection_generation: member.connection_generation,
+                    })?,
+                    Some(witness_stat.version),
+                )
                 .map_err(map_write_error)?;
             multi
                 .add_create(
@@ -1118,6 +1156,41 @@ impl PartitionCoordination for ZookeeperCoordination {
                 round: round.as_str().to_owned(),
                 candidate_path: candidacy.candidate_path.clone(),
             };
+            let mut obsolete = Vec::new();
+            if let (Some(old_claim_path), Some(old_round)) =
+                (current.claim_witness.as_ref(), current.round.as_ref())
+            {
+                if old_claim_path != &round_path {
+                    if let Some((bytes, stat)) = self.get_data_if_present(old_claim_path).await? {
+                        let old: ClaimWitness = decode(&bytes)?;
+                        if old.epoch != current.epoch
+                            || old.process != current.owner.as_deref().unwrap_or_default()
+                            || old.session_identity
+                                != current.session_identity.as_deref().unwrap_or_default()
+                            || old.round != *old_round
+                            || old.candidate_path
+                                != current.candidate_path.as_deref().unwrap_or_default()
+                        {
+                            return Err(Error::Conflict);
+                        }
+                        obsolete.push((old_claim_path.clone(), stat));
+                    }
+                    let old_ready_path = ready_path(&paths, old_round);
+                    if let Some((bytes, stat)) = self.get_data_if_present(&old_ready_path).await? {
+                        let old_ready: ReadyRecord = decode(&bytes)?;
+                        if old_ready.epoch == current.epoch
+                            && old_ready.process == current.owner.as_deref().unwrap_or_default()
+                            && old_ready.session_identity
+                                == current.session_identity.as_deref().unwrap_or_default()
+                            && old_ready.round == *old_round
+                        {
+                            obsolete.push((old_ready_path, stat));
+                        } else {
+                            return Err(Error::Conflict);
+                        }
+                    }
+                }
+            }
             let mut multi = self.client.new_multi_writer();
             multi
                 .add_check_version(&paths.guard, guard_stat.version)
@@ -1131,6 +1204,25 @@ impl PartitionCoordination for ZookeeperCoordination {
             multi
                 .add_check_version(&paths.epoch, epoch_stat.version)
                 .map_err(map_write_error)?;
+            multi
+                .add_set_data(
+                    &candidacy.registration.witness,
+                    &encode(&WitnessRecord {
+                        process: candidacy.registration.process.as_str().to_owned(),
+                        session_identity: candidacy.registration.session_identity.clone(),
+                        connection_generation: candidacy.registration.connection_generation,
+                    })?,
+                    Some(witness_stat.version),
+                )
+                .map_err(map_write_error)?;
+            for (path, stat) in &obsolete {
+                multi
+                    .add_check_version(path, stat.version)
+                    .map_err(map_write_error)?;
+                multi
+                    .add_delete(path, Some(stat.version))
+                    .map_err(map_write_error)?;
+            }
             multi
                 .add_set_data(&paths.epoch, &encode(&next)?, Some(epoch_stat.version))
                 .map_err(map_write_error)?;
@@ -1183,11 +1275,12 @@ impl PartitionCoordination for ZookeeperCoordination {
             {
                 return Err(Error::StaleObservation);
             }
-            let (witness_data, witness_stat) = self
-                .client
-                .get_data(&claim.claim_witness)
-                .await
-                .map_err(map_read_error)?;
+            let (witness_data, witness_stat) =
+                match self.client.get_data(&claim.claim_witness).await {
+                    Ok(value) => value,
+                    Err(zookeeper_client::Error::NoNode) => return Err(Error::Expired),
+                    Err(error) => return Err(map_read_error(error)),
+                };
             let witness: ClaimWitness = decode(&witness_data)?;
             if witness.epoch != claim.epoch
                 || witness.process != claim.process.as_str()
@@ -1198,11 +1291,12 @@ impl PartitionCoordination for ZookeeperCoordination {
                 return Err(Error::Expired);
             }
             let candidate_path = epoch.candidate_path.clone().ok_or(Error::Conflict)?;
-            let (candidate_data, candidate_stat) = self
-                .client
-                .get_data(&candidate_path)
-                .await
-                .map_err(map_read_error)?;
+            let (candidate_data, candidate_stat) = match self.client.get_data(&candidate_path).await
+            {
+                Ok(value) => value,
+                Err(zookeeper_client::Error::NoNode) => return Err(Error::StaleObservation),
+                Err(error) => return Err(map_read_error(error)),
+            };
             let candidate: CandidateRecord = decode(&candidate_data)?;
             if candidate_stat.ephemeral_owner != self.client.session_id().0
                 || candidate.process != claim.process.as_str()
@@ -1214,12 +1308,26 @@ impl PartitionCoordination for ZookeeperCoordination {
             if witness.candidate_path != candidate_path {
                 return Err(Error::StaleObservation);
             }
+            let (registration_witness_data, registration_witness_stat) =
+                match self.client.get_data(&candidate.witness).await {
+                    Ok(value) => value,
+                    Err(zookeeper_client::Error::NoNode) => return Err(Error::Expired),
+                    Err(error) => return Err(map_read_error(error)),
+                };
+            let registration_witness: WitnessRecord = decode(&registration_witness_data)?;
+            if registration_witness_stat.ephemeral_owner != self.client.session_id().0
+                || registration_witness.process != candidate.process
+                || registration_witness.session_identity != candidate.session_identity
+                || registration_witness.connection_generation != candidate.connection_generation
+            {
+                return Err(Error::Expired);
+            }
             let slot_path = Self::slot_path(&paths, candidate.slot_rank);
-            let (slot_data, slot_stat) = self
-                .client
-                .get_data(&slot_path)
-                .await
-                .map_err(map_read_error)?;
+            let (slot_data, slot_stat) = match self.client.get_data(&slot_path).await {
+                Ok(value) => value,
+                Err(zookeeper_client::Error::NoNode) => return Err(Error::StaleObservation),
+                Err(error) => return Err(map_read_error(error)),
+            };
             let slot: RegistrationRecord = decode(&slot_data)?;
             if slot_stat.ephemeral_owner != self.client.session_id().0
                 || slot.process != candidate.process
@@ -1258,6 +1366,16 @@ impl PartitionCoordination for ZookeeperCoordination {
                 .map_err(map_write_error)?;
             multi
                 .add_check_version(&slot_path, slot_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_check_version(&candidate.witness, registration_witness_stat.version)
+                .map_err(map_write_error)?;
+            multi
+                .add_set_data(
+                    &candidate.witness,
+                    &registration_witness_data,
+                    Some(registration_witness_stat.version),
+                )
                 .map_err(map_write_error)?;
             multi
                 .add_check_version(&claim.claim_witness, witness_stat.version)
@@ -1310,15 +1428,28 @@ impl PartitionCoordination for ZookeeperCoordination {
                     .list_and_watch_children(&paths.ready)
                     .await
                     .map_err(map_read_error)?;
-                let mut candidate_watches = tokio::task::JoinSet::new();
-                for candidate in &after.election_order {
-                    match self
-                        .client
-                        .get_and_watch_data(&candidate.candidate_path)
-                        .await
-                    {
+                let local_session = self.client.session_id().0.to_string();
+                let mut predecessor_paths = std::collections::BTreeSet::new();
+                for (index, candidate) in after.election_order.iter().enumerate() {
+                    let record = match self.client.get_data(&candidate.candidate_path).await {
+                        Ok((bytes, _)) => decode::<CandidateRecord>(&bytes)?,
+                        Err(zookeeper_client::Error::NoNode) => {
+                            return Ok(Invalidation {
+                                generation: self.bump_invalidation()?,
+                            });
+                        }
+                        Err(error) => return Err(map_read_error(error)),
+                    };
+                    if record.session_identity == local_session && index > 0 {
+                        predecessor_paths
+                            .insert(after.election_order[index - 1].candidate_path.clone());
+                    }
+                }
+                let mut predecessor_watches = tokio::task::JoinSet::new();
+                for path in predecessor_paths {
+                    match self.client.get_and_watch_data(&path).await {
                         Ok((_, _, watch)) => {
-                            candidate_watches.spawn(async move { watch.changed().await });
+                            predecessor_watches.spawn(async move { watch.changed().await });
                         }
                         Err(zookeeper_client::Error::NoNode) => {
                             return Ok(Invalidation {
@@ -1359,7 +1490,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                 }
                 let notified = tokio::select! {
                     _ = child_watch.changed() => true,
-                    Some(_) = candidate_watches.join_next(), if !candidate_watches.is_empty() => true,
+                    Some(_) = predecessor_watches.join_next(), if !predecessor_watches.is_empty() => true,
                     _ = epoch_watch.changed() => true,
                     _ = guard_watch.changed() => true,
                     _ = ready_watch.changed() => true,
@@ -1394,6 +1525,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                 (slot_path, slot_stat),
                 (member.witness.clone(), witness_stat),
             ];
+            let mut owned_candidate_paths = std::collections::BTreeSet::new();
             let markers = self
                 .client
                 .list_children(&paths.joins)
@@ -1405,9 +1537,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                     continue;
                 };
                 let marker: JoinRecord = decode(&data).map_err(|_| Error::Conflict)?;
-                if marker.process == member.process.as_str()
-                    && marker.session_identity == member.session_identity
-                {
+                if marker.witness == member.witness {
                     let children = self
                         .client
                         .list_children(&paths.candidates)
@@ -1416,8 +1546,17 @@ impl PartitionCoordination for ZookeeperCoordination {
                     let prefix = candidate_prefix_from_raw(&marker.nonce);
                     for candidate_name in children.iter().filter(|name| name.starts_with(&prefix)) {
                         let candidate_path = format!("{}/{}", paths.candidates, candidate_name);
-                        if let Some((_, stat)) = self.get_data_if_present(&candidate_path).await? {
-                            if stat.ephemeral_owner == self.client.session_id().0 {
+                        if let Some((data, stat)) =
+                            self.get_data_if_present(&candidate_path).await?
+                        {
+                            let candidate: CandidateRecord = decode(&data)?;
+                            if stat.ephemeral_owner == self.client.session_id().0
+                                && candidate.witness == member.witness
+                                && candidate.process == member.process.as_str()
+                                && candidate.session_identity == member.session_identity
+                                && candidate.connection_generation == member.connection_generation
+                            {
+                                owned_candidate_paths.insert(candidate_path.clone());
                                 targets.push((candidate_path, stat));
                             }
                         }
@@ -1430,15 +1569,18 @@ impl PartitionCoordination for ZookeeperCoordination {
                 .list_children(&paths.claims)
                 .await
                 .map_err(map_read_error)?;
+            let mut owned_rounds = std::collections::BTreeSet::new();
             for child in claim_children {
                 let path = format!("{}/{}", paths.claims, child);
                 if let Some((data, stat)) = self.get_data_if_present(&path).await? {
                     let record: ClaimWitness = decode(&data).map_err(|_| Error::Conflict)?;
-                    if record.process == member.process.as_str()
+                    if owned_candidate_paths.contains(&record.candidate_path)
+                        && record.process == member.process.as_str()
                         && record.session_identity == member.session_identity
                         && stat.ephemeral_owner == self.client.session_id().0
                         && !targets.iter().any(|(target, _)| target == &path)
                     {
+                        owned_rounds.insert(record.round);
                         targets.push((path, stat));
                     }
                 }
@@ -1452,7 +1594,8 @@ impl PartitionCoordination for ZookeeperCoordination {
                 let path = format!("{}/{}", paths.ready, child);
                 if let Some((data, stat)) = self.get_data_if_present(&path).await? {
                     let record: ReadyRecord = decode(&data).map_err(|_| Error::Conflict)?;
-                    if record.process == member.process.as_str()
+                    if owned_rounds.contains(&record.round)
+                        && record.process == member.process.as_str()
                         && record.session_identity == member.session_identity
                         && stat.ephemeral_owner == self.client.session_id().0
                         && !targets.iter().any(|(target, _)| target == &path)

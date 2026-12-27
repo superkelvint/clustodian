@@ -8,7 +8,7 @@ use crate::coordination::allocation::{
     EvidenceEnvelope, Expected, StoreBinding,
 };
 use crate::coordination::etcd::EtcdAllocationAuthority;
-use crate::model::SessionId;
+use crate::model::{InstanceId, SessionId};
 use std::collections::BTreeSet;
 use std::future::Future;
 use tokio::sync::{mpsc, oneshot};
@@ -16,7 +16,12 @@ use tokio::sync::{mpsc, oneshot};
 /// A membership or evidence operation requested through the controller worker.
 #[derive(Clone, Debug)]
 pub enum AllocationOperation {
-    AddRecovering(StoreBinding),
+    AddRecovering {
+        store_uuid: String,
+        node: InstanceId,
+        session: SessionId,
+    },
+    Rebind(StoreBinding),
     Exclude {
         remove: BTreeSet<AllocationId>,
         envelope: EvidenceEnvelope,
@@ -110,9 +115,25 @@ impl ControllerAllocationWorker {
                 break;
             };
             let result = match request.operation {
-                AllocationOperation::AddRecovering(binding) => {
+                AllocationOperation::AddRecovering {
+                    store_uuid,
+                    node,
+                    session,
+                } => {
                     self.authority
-                        .submit(request.expected, Change::AddRecovering(binding))
+                        .submit(
+                            request.expected,
+                            Change::AllocateRecovering {
+                                store_uuid,
+                                node,
+                                session,
+                            },
+                        )
+                        .await
+                }
+                AllocationOperation::Rebind(binding) => {
+                    self.authority
+                        .submit(request.expected, Change::Rebind(binding))
                         .await
                 }
                 AllocationOperation::Exclude { remove, envelope } => {
