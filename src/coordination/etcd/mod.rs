@@ -1158,6 +1158,14 @@ impl EtcdCoordination {
         crate::election::put_controller_owned(self, authority, key, value.into()).await
     }
 
+    pub(crate) async fn put_planner_resource_metadata(
+        &self,
+        resource: &ResourceId,
+        value: &str,
+    ) -> Result<Revision, CoordinationError> {
+        metadata::put_planner_resource(self, resource, value).await
+    }
+
     /// Compact the etcd event history through a known revision.
     pub async fn compact(&self, revision: Revision) -> Result<(), CoordinationError> {
         let client = self.client.clone();

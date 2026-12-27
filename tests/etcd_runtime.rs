@@ -2171,6 +2171,50 @@ async fn admin_validates_and_publishes_all_configuration_variants() {
         })
         .await
         .unwrap();
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("resource-mode-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let controller_authority = leadership.authority();
+    admin
+        .assign_resource_to_controller(&controller_authority, "documents")
+        .await
+        .unwrap();
+    admin
+        .assign_resource_to_controller(&controller_authority, "documents")
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin
+            .assign_resource_to_controller(&controller_authority, "missing")
+            .await,
+        Err(clustodian::coordination::etcd::CoordinationError::InvalidValue)
+    ));
+    let authority = backend
+        .get_metadata("controller/resource-authority/documents")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(authority.value(), Some("\"controller_assigned\""));
+    assert!(matches!(
+        admin
+            .put_resource(AdminResourceSpec {
+                name: String::from("documents"),
+                partitions: 3,
+                replicas: 1,
+                state_model: String::from("LeaderStandby"),
+                placement: AdminPlacementSpec::Crush,
+            })
+            .await,
+        Err(clustodian::coordination::etcd::CoordinationError::InvalidValue)
+    ));
     admin
         .put_resource(AdminResourceSpec {
             name: String::from("profiles"),
