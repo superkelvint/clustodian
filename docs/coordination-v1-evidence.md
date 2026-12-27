@@ -12,13 +12,13 @@ The fixtures are versioned under `tests/fixtures/coordination-v1/`.
 
 | Requirement | Implementation and test evidence | Backend or fault events reached | Status |
 |---|---|---|---|
-| C01 shared session validation, authority separation, feature isolation | Shared session and coordination ports; compile-fail authority tests; `src/coordination/allocation.rs`; workspace builds below | `--no-default-features`, `--all-features`, and live ZooKeeper-only target have been exercised. Final default and isolated feature evidence is pending. | Partial |
+| C01 shared session validation, authority separation, feature isolation | Shared session and coordination ports; compile-fail authority tests; `src/coordination/allocation.rs`; workspace builds below | Default, no-default, all-feature suites and isolated ZooKeeper/controller-assigned feature checks passed; live ZooKeeper-only target passed | Partial: complete C04/C06 schedules remain |
 | C02 descriptor and persistent resource incarnation guard | ZooKeeper descriptor, persistent guard, registration witness and guarded records in `src/coordination/zookeeper/mod.rs`; live registration fixture test | Three-member ZooKeeper 3.9.3: accepted/stale registration fixture cases executed against provider | Partial: deletion/recreation and all descriptor lifecycle schedules remain unqualified |
 | C02 registration replacement and ownership chain | Replacement invalidates old slot/witness/candidacy/claim/readiness. Observation and acquisition validate candidate, registration witness, slot and session chain. | Live replacement, claim, readiness, withdrawal and readmission test passed on three-member ZooKeeper 3.9.3 | Partial: every ambiguous completion and expiration race is not covered |
 | C02 participant election, predecessor watches and uncertainty | `changed` watches candidate children, local-session predecessor nodes, epoch, guard and readiness, polls at one second, rebuilds watches and re-observes | Live two-partition election and predecessor invalidation passed on three-member ZooKeeper 3.9.3 | Partial: watch loss, stale callbacks and reconnect schedules are not all driven by tests |
 | C02 exact withdrawal and bounded obsolete witnesses | `withdraw` enumerates exact owned witness/candidate/claim/ready chain and propagates read failures. One join marker per registration and acquisition removes obsolete prior claim/readiness. | Normal withdrawal followed by readmission passed live; client session disconnect/reconnect test passed against a restarted member | Partial: transaction-limit and ambiguous withdrawal schedules remain unqualified |
 | C03 downstream SearchKernel boundary | No SearchKernel dependency or source change. Application evidence remains supplied through the trusted verifier port; data-plane correctness remains downstream. | No SearchKernel process or application integration was run | Separate downstream integration; incomplete |
-| C04 etcd, model, Helix and randomized regressions | Existing etcd/runtime tests, allocation state machine tests and randomized regression. Workspace suites and intact-storage reopen checks are recorded below. | Local etcd process tests and selected three-member etcd 3.7.1 schedules ran; no Helix source checkout differential run recorded | Partial: full three-member fault matrix and Helix evidence remain |
+| C04 etcd, model, Helix and randomized regressions | Existing etcd/runtime tests, allocation state machine tests and randomized regression. Workspace suites and intact-storage reopen checks are recorded below. | Full 82-test etcd runtime suite and workspace suites passed; selected three-member etcd 3.7.1 schedules passed; no Helix source checkout differential run recorded | Partial: full multi-member fault matrix and Helix evidence remain |
 | C04 ZooKeeper fault schedules | Live provider tests in `tests/zookeeper_coordination_live.rs` and restart contract in `tests/zookeeper_client_contract.rs` | Three ZooKeeper 3.9.3 members on ports 21881–21883; fixture execution, replacement fencing, two-shard election, readiness, withdrawal, and one member restart/reconnect passed | Partial: lost replies, expiry, watch loss, stale callback and interrupted activation schedules remain |
 | C05 exact protected-set evidence, replay and exclusion authority | Evidence binds previous/resulting protected sets, one-use evidence revision, approver identity/session, and controller-authorized operations in allocation authority. | Pure transition negative controls and etcd evidence/retry regression passed. Controller-assigned APIs expose no caller exclusion identity. | Partial: framework-specific authenticated evidence is an integration port, not SearchKernel qualification |
 | C05 replica admission, incarnation and identity lifecycle | Admission checks active primary approval and both sessions in the etcd transaction. Persistent genesis guard blocks accidental bootstrap after metadata loss. Authoritative allocation serial, retire/reuse rejection, unique physical-store binding, and intact-store `Rebind` are implemented. | etcd evidence and rebind regressions passed; state-machine fixture cases execute real transitions | Partial: multi-member replacement and interrupted activation schedules remain |
@@ -49,6 +49,13 @@ test passed:
 
 ```bash
 cargo test --lib --features controller-assigned sequenced_change_id_rejects_ambiguous_wire_forms
+```
+
+The rebased branch's complete etcd/runtime target passed all 82 tests:
+
+```bash
+PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime \
+  --features 'controller-assigned m13-failpoints' -- --test-threads=1
 ```
 
 One default workspace attempt hit a transient object-store recovery convergence
@@ -115,6 +122,25 @@ PROTOC=/tmp/protoc/bin/protoc \
 Result: 1 passed. Exhaustive external-ensemble race and fault schedules remain
 open.
 
+Additional local etcd 3.7.1 process tests passed after the remote branch
+advanced:
+
+```bash
+PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime \
+  --features 'controller-assigned m13-failpoints' \
+  allocation_authority_reopens_intact_storage_with_receipt -- --exact --nocapture
+PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime \
+  --features 'controller-assigned m13-failpoints' \
+  allocation_authority_fences_empty_storage_replacement -- --exact --nocapture
+```
+
+Both passed. The first reopened the same data directory and resolved the same
+receipt; the second replaced storage and proved the old authority could not
+replay its acknowledged write. The post-compaction watch regression now
+publishes participant CurrentState and asserts the controller ExternalView
+reaches the resulting `STANDBY` value; it passed in the 82-test runtime suite
+and no-default workspace suite on the rebased branch.
+
 ## Remaining acceptance blockers
 
 - Complete controller-owned reconciliation and exclusive resource-mode gating.
@@ -127,9 +153,8 @@ open.
 - Preserve explicit fail-before/fix-after regression evidence for every listed
   defect; this worktree has added negative controls, but it does not establish
   that every regression was first observed failing before its corresponding fix.
-- Finish all isolated/default/combined feature qualification, the remaining
-  live etcd matrix, Helix differential evidence and an independent adversarial
-  review against the full specification.
+- Finish the remaining live etcd matrix, Helix differential evidence and an
+  independent adversarial review against the full specification.
 - Record the final immutable revision and fixture digest after qualification.
 
 The implementation and PR remain **incomplete** until these items pass. No
