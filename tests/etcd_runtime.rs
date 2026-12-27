@@ -1322,19 +1322,13 @@ async fn allocation_authority_fences_empty_storage_replacement() {
     .unwrap();
 
     let committed = authority
-        .submit(
-            expected.clone(),
-            Change::AddRecovering(binding.clone()),
-        )
+        .submit(expected.clone(), Change::AddRecovering(binding.clone()))
         .await
         .expect("allocation commit is durable before replacement");
     assert_ne!(committed.revision.value(), 0);
     assert!(fixture.replace_storage().await, "fresh etcd storage starts");
     assert_eq!(
-        authority
-            .resolve(&scope, &expected.change)
-            .await
-            .unwrap(),
+        authority.resolve(&scope, &expected.change).await.unwrap(),
         clustodian::coordination::allocation::Resolution::Unknown,
         "replacement storage has no prior durable receipt"
     );
@@ -1346,6 +1340,84 @@ async fn allocation_authority_fences_empty_storage_replacement() {
         "the old controller lease cannot write into replacement storage"
     );
     assert!(authority.read(&scope).await.unwrap().copies.is_empty());
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_reopens_intact_storage_with_receipt() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, Change, ChangeId, Expected, Resolution,
+        Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(mut fixture) = EtcdFixture::new_isolated() else {
+        return;
+    };
+    if !fixture.can_control_process() {
+        return;
+    }
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("storage-reopen-controller"),
+            lease_ttl_ms: 3_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "storage-reopen-cluster-i1",
+        resource("storage-reopen-resource"),
+        "resource-i1",
+        partition("shard-storage-reopen"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let participant = backend
+        .register(
+            instance("storage-reopen-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant registered");
+    let initial = authority.read(&scope).await.unwrap();
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: ChangeId::new("storage-reopen-change").unwrap(),
+    };
+    let binding = StoreBinding::new(
+        AllocationId::new("storage-reopen-copy").unwrap(),
+        "storage-reopen-store",
+        instance("storage-reopen-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+    let committed = authority
+        .submit(expected.clone(), Change::AddRecovering(binding))
+        .await
+        .expect("allocation commit is durable");
+
+    assert!(
+        fixture.restart_process().await,
+        "etcd reopens its existing data"
+    );
+    assert_eq!(
+        authority.resolve(&scope, &expected.change).await.unwrap(),
+        Resolution::Applied(committed.clone())
+    );
+    assert_eq!(
+        authority.read(&scope).await.unwrap().revision,
+        committed.revision
+    );
+    assert_eq!(authority.read(&scope).await.unwrap().copies.len(), 1);
 }
 
 #[tokio::test]
@@ -4734,15 +4806,11 @@ async fn controller_runtime_recovers_a_compacted_namespace_watch() {
     backend.compact(barrier).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     participant
-        .publish_current_state(
-            resource("documents"),
-            states(&[("documents_0", "STANDBY")]),
-        )
+        .publish_current_state(resource("documents"), states(&[("documents_0", "STANDBY")]))
         .await
         .unwrap();
     let external =
-        wait_for_external_state(&backend, "documents", "documents_0", "node-a", "STANDBY")
-            .await;
+        wait_for_external_state(&backend, "documents", "documents_0", "node-a", "STANDBY").await;
     assert_eq!(external["documents"]["documents_0"]["node-a"], "STANDBY");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
