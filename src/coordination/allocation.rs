@@ -1452,7 +1452,9 @@ mod tests {
                 allocation: id("a"),
                 evidence: evidence(s, &id("a"), EvidenceDecision::TermInstalled),
             };
-            assert!(validate_transition(&lost, &expected(&lost, "early"), &activate(&lost)).is_err());
+            assert!(
+                validate_transition(&lost, &expected(&lost, "early"), &activate(&lost)).is_err()
+            );
             let preparing = validate_transition(
                 &lost,
                 &expected(&lost, "assign"),

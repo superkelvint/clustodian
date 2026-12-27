@@ -1749,6 +1749,215 @@ async fn allocation_authority_reopens_intact_storage_with_receipt() {
     assert_eq!(authority.read(&scope).await.unwrap().copies.len(), 1);
 }
 
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_executes_stale_coordination_fixtures() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AssignmentTerm, AuthorityError, EvidenceChange,
+        EvidenceDecision, EvidenceEnvelope, EvidenceFuture, Expected, MembershipGeneration,
+        RecordRevision, Scope as AllocationScope, TrustedEvidenceVerifier, VerifiedEvidenceClaims,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+    use serde_json::Value;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FixtureVerifier(VerifiedEvidenceClaims);
+    impl TrustedEvidenceVerifier for FixtureVerifier {
+        fn issuer(&self) -> &str {
+            "coordination-v1-fixture"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            let claims = self.0.clone();
+            Box::pin(async move { Ok(claims) })
+        }
+    }
+
+    let fixture = EtcdFixture::new().expect("etcd is required for fixture execution");
+    let backend = fixture.connect().await.expect("etcd becomes ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("coordination-fixture-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let scope = AllocationScope::new(
+        "coordination-v1-fixture-cluster",
+        resource("coordination-v1-fixture-resource"),
+        "fixture-resource-i1",
+        partition("fixture-shard"),
+        "fixture-configuration",
+    )
+    .unwrap();
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/coordination-v1");
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(root.join("manifest.json")).expect("fixture manifest exists"),
+    )
+    .expect("fixture manifest is JSON");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is after the epoch")
+        .as_millis() as u64;
+
+    let stale_cases: Vec<_> = manifest["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry["operation"].as_str(),
+                Some("assignment" | "exclusion" | "readmission")
+            ) && entry["outcome"] == "rejected"
+        })
+        .collect();
+    assert_eq!(stale_cases.len(), 3);
+
+    for (index, entry) in stale_cases.iter().enumerate() {
+        let file = entry["file"].as_str().unwrap();
+        let fixture: Value =
+            serde_json::from_slice(&fs::read(root.join(file)).expect("fixture exists"))
+                .expect("fixture JSON");
+        let event = &fixture["events"][0];
+        let operation = fixture["operation"].as_str().unwrap();
+        let initial = &fixture["initial_state"];
+        let expected_state = &fixture["final_state"];
+        let allocation_text = match operation {
+            "assignment" => event["candidate"].as_str().unwrap(),
+            "exclusion" => event["requester"].as_str().unwrap(),
+            "readmission" => event["allocation"].as_str().unwrap(),
+            _ => unreachable!(),
+        };
+        let allocation = AllocationId::new(allocation_text).unwrap();
+        let previous_protected: BTreeSet<_> = initial["protected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+            .collect();
+        let resulting_protected: BTreeSet<_> = match operation {
+            "assignment" => expected_state["protected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+                .collect(),
+            "exclusion" => previous_protected
+                .difference(
+                    &event["remove"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+                        .collect(),
+                )
+                .cloned()
+                .collect(),
+            "readmission" => {
+                let mut resulting = previous_protected.clone();
+                resulting.insert(allocation.clone());
+                resulting
+            }
+            _ => unreachable!(),
+        };
+        let revision = RecordRevision::new(
+            event["expected_revision"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        let term = AssignmentTerm::new(initial["term"].as_str().unwrap_or("0").parse().unwrap());
+        let generation =
+            MembershipGeneration::new(initial["generation"].as_str().unwrap().parse().unwrap());
+        let session = SessionId::from_wire_value(index as u64 + 10);
+        let decision = match operation {
+            "assignment" => EvidenceDecision::AssignmentSafe,
+            "exclusion" => EvidenceDecision::ExclusionApproved,
+            "readmission" => EvidenceDecision::CatchUpComplete,
+            _ => unreachable!(),
+        };
+        let claims = VerifiedEvidenceClaims {
+            scope: scope.clone(),
+            revision,
+            term,
+            generation,
+            allocation: allocation.clone(),
+            store_uuid: format!("fixture-store-{index}"),
+            session,
+            round: format!("fixture-round-{index}"),
+            decision,
+            previous_protected,
+            resulting_protected,
+            approver: (operation == "readmission")
+                .then(|| AllocationId::new("allocation-a").unwrap()),
+            approver_session: (operation == "readmission").then_some(SessionId::from_wire_value(1)),
+        };
+        let change_id = clustodian::coordination::allocation::ChangeId::sequenced(
+            "fixture",
+            index as u64 + 1,
+            event["change_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        let expected = Expected {
+            scope: scope.clone(),
+            revision,
+            term,
+            generation,
+            change: change_id,
+        };
+        let change = match operation {
+            "assignment" => EvidenceChange::Assign {
+                allocation,
+                retained: expected_state["protected"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+                    .collect(),
+            },
+            "exclusion" => EvidenceChange::Exclude {
+                remove: event["remove"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+                    .collect(),
+            },
+            "readmission" => EvidenceChange::Admit(allocation),
+            _ => unreachable!(),
+        };
+        let envelope = EvidenceEnvelope::new(
+            "coordination-v1-fixture",
+            event["evidence"]
+                .as_str()
+                .unwrap_or(fixture["case_id"].as_str().unwrap()),
+            now + 60_000,
+            b"fixture-claims",
+        )
+        .unwrap();
+        let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+            .unwrap()
+            .with_evidence_verifier(Arc::new(FixtureVerifier(claims)))
+            .unwrap();
+        assert_eq!(
+            authority.submit_verified(expected, change, envelope).await,
+            Err(AuthorityError::StaleExpected),
+            "provider result for {file}"
+        );
+        assert!(
+            authority.read(&scope).await.unwrap().copies.is_empty(),
+            "{file}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn public_cluster_facade_rejects_invalid_configuration_before_connecting() {
     let invalid_configs = [

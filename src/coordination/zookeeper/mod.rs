@@ -1537,8 +1537,7 @@ impl PartitionCoordination for ZookeeperCoordination {
 
     fn withdraw<'a>(&'a self, member: &'a Registration) -> CoordinationFuture<'a, ()> {
         Box::pin(async move {
-            let (paths, slot_path, witness_stat) =
-                self.validate_owned_registration(member).await?;
+            let (paths, slot_path, witness_stat) = self.validate_owned_registration(member).await?;
             let (slot_data, slot_stat) = self
                 .client
                 .get_data(&slot_path)
@@ -1940,7 +1939,10 @@ mod reconnect_tests {
         increment_atomic(&first.connection_generation).unwrap();
         increment_atomic(&first.invalidation_generation).unwrap();
         assert!(first.advertise(&claim, ready()).await.is_err());
-        assert!(first.join(&old, JoinId::new("stale").unwrap()).await.is_err());
+        assert!(first
+            .join(&old, JoinId::new("stale").unwrap())
+            .await
+            .is_err());
         let new = first.register(slot, process).await.unwrap();
         assert!(first.withdraw(&old).await.is_err());
         let empty = first.observe(&scope).await.unwrap();
