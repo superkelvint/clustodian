@@ -1321,7 +1321,23 @@ async fn allocation_authority_fences_empty_storage_replacement() {
     )
     .unwrap();
 
+    let committed = authority
+        .submit(
+            expected.clone(),
+            Change::AddRecovering(binding.clone()),
+        )
+        .await
+        .expect("allocation commit is durable before replacement");
+    assert_ne!(committed.revision.value(), 0);
     assert!(fixture.replace_storage().await, "fresh etcd storage starts");
+    assert_eq!(
+        authority
+            .resolve(&scope, &expected.change)
+            .await
+            .unwrap(),
+        clustodian::coordination::allocation::Resolution::Unknown,
+        "replacement storage has no prior durable receipt"
+    );
     assert_eq!(
         authority
             .submit(expected, Change::AddRecovering(binding))
@@ -4717,10 +4733,17 @@ async fn controller_runtime_recovers_a_compacted_namespace_watch() {
         .unwrap();
     backend.compact(barrier).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    backend
-        .put_metadata("controller/watch-compaction-follow-up", "ready")
+    participant
+        .publish_current_state(
+            resource("documents"),
+            states(&[("documents_0", "STANDBY")]),
+        )
         .await
         .unwrap();
+    let external =
+        wait_for_external_state(&backend, "documents", "documents_0", "node-a", "STANDBY")
+            .await;
+    assert_eq!(external["documents"]["documents_0"]["node-a"], "STANDBY");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
         !task.is_finished(),

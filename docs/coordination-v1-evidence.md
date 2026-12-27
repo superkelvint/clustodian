@@ -47,6 +47,8 @@ Current local evidence on the audited source:
 - Passed `PROTOC=/tmp/protoc/bin/protoc cargo test --workspace --all-targets --no-default-features`.
 - Passed `PROTOC=/tmp/protoc/bin/protoc cargo test --workspace --all-targets --all-features`; both live ZooKeeper tests remained ignored.
 - Passed `PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime --features 'controller-assigned m13-failpoints' -- --test-threads=1` with 79 tests.
+- Passed the strengthened storage replacement case after committing an allocation. Fresh storage has no receipt, and the old controller authority cannot replay the expected write.
+- Passed compacted namespace watch recovery after publishing a participant CurrentState update. The controller ExternalView reached the post-compaction `STANDBY` state.
 - Passed `PROTOC=/tmp/protoc/bin/protoc cargo test -p clustodian --lib --no-default-features --features zookeeper` with 70 tests; the ZooKeeper live target compiled with `--no-run`.
 
 The sequential etcd suite covers the pre-commit and post-commit process-death
