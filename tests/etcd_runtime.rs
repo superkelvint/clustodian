@@ -548,9 +548,9 @@ async fn allocation_authority_retains_a_bounded_monotone_outcome_window() {
 async fn allocation_authority_verifies_persists_and_retries_framework_evidence() {
     use clustodian::controller::{AllocationOperation, ControllerAllocationWorker};
     use clustodian::coordination::allocation::{
-        AllocationAuthority, AllocationId, AssignmentTerm, EvidenceChange, EvidenceDecision,
-        EvidenceEnvelope, EvidenceFuture, Expected, MembershipGeneration, RecordRevision,
-        Scope as AllocationScope, StoreBinding, TrustedEvidenceVerifier, VerifiedEvidenceClaims,
+        AllocationAuthority, AllocationId, EvidenceChange, EvidenceDecision, EvidenceEnvelope,
+        EvidenceFuture, Expected, Scope as AllocationScope, StoreBinding, TrustedEvidenceVerifier,
+        VerifiedEvidenceClaims,
     };
     use clustodian::coordination::etcd::EtcdAllocationAuthority;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -604,11 +604,27 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
         participant.session_id(),
     )
     .unwrap();
+    let initial = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let unassigned = initial.read(&scope).await.unwrap();
+    initial
+        .submit(
+            Expected {
+                scope: scope.clone(),
+                revision: unassigned.revision,
+                term: unassigned.term,
+                generation: unassigned.generation,
+                change: allocation_change_id(1, "register-genesis-store"),
+            },
+            clustodian::coordination::allocation::Change::AddRecovering(binding.clone()),
+        )
+        .await
+        .expect("a genesis store may be registered as recovering");
+    let unassigned = initial.read(&scope).await.unwrap();
     let claims = VerifiedEvidenceClaims {
         scope: scope.clone(),
-        revision: RecordRevision::new(0),
-        term: AssignmentTerm::new(0),
-        generation: MembershipGeneration::new(0),
+        revision: unassigned.revision,
+        term: unassigned.term,
+        generation: unassigned.generation,
         allocation: binding.allocation.clone(),
         store_uuid: binding.store_uuid.clone(),
         session: binding.session,
@@ -619,20 +635,19 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
         approver: None,
         approver_session: None,
     };
-    let reader = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let reader = initial;
     let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
         .unwrap()
         .with_evidence_verifier(Arc::new(TestVerifier(claims)))
         .unwrap();
     let (worker_handle, worker) = ControllerAllocationWorker::channel(authority, 8);
     let worker_task = tokio::spawn(worker.run());
-    let initial = reader.read(&scope).await.unwrap();
     let expected = Expected {
         scope: scope.clone(),
-        revision: initial.revision,
-        term: initial.term,
-        generation: initial.generation,
-        change: allocation_change_id(1, "genesis-evidence-1"),
+        revision: unassigned.revision,
+        term: unassigned.term,
+        generation: unassigned.generation,
+        change: allocation_change_id(2, "genesis-evidence-1"),
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -693,7 +708,7 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
                     revision: before_loss.revision,
                     term: before_loss.term,
                     generation: before_loss.generation,
-                    change: allocation_change_id(2, "live-owner-still-present"),
+                    change: allocation_change_id(3, "live-owner-still-present"),
                 },
                 AllocationOperation::MarkUnavailable {
                     owner: binding.allocation.clone(),
@@ -712,7 +727,7 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
                 revision: before_loss.revision,
                 term: before_loss.term,
                 generation: before_loss.generation,
-                change: allocation_change_id(2, "owner-lost-1"),
+                change: allocation_change_id(3, "owner-lost-1"),
             },
             AllocationOperation::MarkUnavailable {
                 owner: binding.allocation.clone(),
@@ -771,7 +786,7 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
         .unwrap()
         .with_evidence_verifier(Arc::new(TestVerifier(rejected_claims)))
         .unwrap();
-    let rejected_change = allocation_change_id(3, "rejected-activation");
+    let rejected_change = allocation_change_id(4, "rejected-activation");
     assert!(matches!(
         cleanup_authority
             .submit_verified(

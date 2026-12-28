@@ -557,6 +557,8 @@ pub trait AllocationAuthority: Send + Sync {
 /// Requested authoritative membership transition.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum Change {
+    /// Bootstrap a new scope, or consume the exact matching recovering store
+    /// binding already recorded for an unassigned scope.
     Bootstrap {
         binding: StoreBinding,
         evidence: EvidenceRef,
@@ -651,20 +653,35 @@ pub fn validate_transition(
     );
     let membership_changed = match change {
         Change::Bootstrap { binding, evidence } => {
+            let selected_store = state.copies.get(&binding.allocation);
+            let only_recovering_copies = state
+                .copies
+                .keys()
+                .all(|allocation| state.recovering.contains(allocation));
+            let selected_store_matches = match selected_store {
+                Some(existing) => {
+                    existing == binding && state.recovering.contains(&binding.allocation)
+                }
+                None => state.copies.is_empty(),
+            };
             if state.phase != Phase::Unassigned
                 || state.primary.is_some()
-                || !state.copies.is_empty()
                 || !state.protected.is_empty()
-                || !state.recovering.is_empty()
                 || !state.retired.is_empty()
+                || !only_recovering_copies
+                || !selected_store_matches
+                || state.copies.iter().any(|(allocation, existing)| {
+                    allocation != &binding.allocation && existing.store_uuid == binding.store_uuid
+                })
             {
                 return Err(Error::InvalidTransition(
-                    "bootstrap is allowed only for a new empty allocation record",
+                    "bootstrap requires an unassigned scope and a fresh, matching store binding",
                 ));
             }
             validate_bootstrap_evidence(state, evidence, binding)?;
             next.copies
                 .insert(binding.allocation.clone(), binding.clone());
+            next.recovering.remove(&binding.allocation);
             next.protected.insert(binding.allocation.clone());
             next.primary = Some(binding.allocation.clone());
             next.term = AssignmentTerm(state.term.0.checked_add(1).ok_or(Error::CounterOverflow)?);
@@ -1568,6 +1585,60 @@ mod tests {
         assert_eq!(next.term.value(), 1);
         assert_eq!(next.generation.value(), 1);
         assert_eq!(next.protected, BTreeSet::from([id("first")]));
+    }
+
+    #[test]
+    fn bootstrap_promotes_an_exact_recovering_store_without_protecting_other_copies() {
+        let initial = AllocationState::unassigned(scope());
+        let first = binding("first", 8);
+        let other = binding("other", 9);
+        let mut state = validate_transition(
+            &initial,
+            &expected(&initial, "register-first-recovery"),
+            &Change::AddRecovering(first.clone()),
+        )
+        .unwrap()
+        .next;
+        state = validate_transition(
+            &state,
+            &expected(&state, "register-other-recovery"),
+            &Change::AddRecovering(other.clone()),
+        )
+        .unwrap()
+        .next;
+        let evidence = EvidenceRef::verified(
+            state.scope.clone(),
+            state.revision,
+            state.term,
+            state.generation,
+            first.allocation.clone(),
+            first.store_uuid.clone(),
+            first.session,
+            "genesis-round".into(),
+            EvidenceDecision::FreshEmptyStore,
+            BTreeSet::new(),
+            BTreeSet::from([first.allocation.clone()]),
+            None,
+            None,
+            "fresh-first-store-proof".into(),
+            RecordRevision::new(10),
+        )
+        .unwrap();
+
+        let next = validate_transition(
+            &state,
+            &expected(&state, "bootstrap-first-recovery"),
+            &Change::Bootstrap {
+                binding: first.clone(),
+                evidence,
+            },
+        )
+        .unwrap()
+        .next;
+        assert_eq!(next.phase, Phase::Preparing);
+        assert_eq!(next.primary, Some(first.allocation.clone()));
+        assert_eq!(next.protected, BTreeSet::from([first.allocation.clone()]));
+        assert_eq!(next.recovering, BTreeSet::from([other.allocation]));
     }
 
     #[test]
