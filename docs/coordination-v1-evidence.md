@@ -18,13 +18,13 @@ The fixtures are versioned under `tests/fixtures/coordination-v1/`.
 | C02 participant election, predecessor watches and uncertainty | `changed` watches candidate children, local-session predecessor nodes, epoch, guard and readiness, polls at one second, rebuilds watches and re-observes | Live two-partition election and predecessor invalidation passed on three-member ZooKeeper 3.9.3 | Partial: watch loss, stale callbacks and reconnect schedules are not all driven by tests |
 | C02 exact withdrawal and bounded obsolete witnesses | `withdraw` enumerates exact owned witness/candidate/claim/ready chain and propagates read failures. One join marker per registration and acquisition removes obsolete prior claim/readiness. | Normal withdrawal followed by readmission passed live; client session disconnect/reconnect test passed against a restarted member | Partial: transaction-limit and ambiguous withdrawal schedules remain unqualified |
 | C03 downstream SearchKernel boundary | No SearchKernel dependency or source change. Application evidence remains supplied through the trusted verifier port; data-plane correctness remains downstream. | No SearchKernel process or application integration was run | Separate downstream integration; incomplete |
-| C04 etcd, model, Helix and randomized regressions | Existing etcd/runtime tests, allocation state machine tests and randomized regression. Workspace suites and intact-storage reopen checks are recorded below. | Full 84-test etcd runtime suite passed; workspace suites and selected three-member etcd 3.7.1 schedules passed; no Helix source checkout differential run recorded | Partial: full multi-member fault matrix and Helix evidence remain |
+| C04 etcd, model, Helix and randomized regressions | Existing etcd/runtime tests, allocation state machine tests and randomized regression. Workspace suites and intact-storage reopen checks are recorded below. | Full 82-test etcd runtime suite and workspace suites passed; selected three-member etcd 3.7.1 schedules passed; no Helix source checkout differential run recorded | Partial: full multi-member fault matrix and Helix evidence remain |
 | C04 ZooKeeper fault schedules | Live provider tests in `tests/zookeeper_coordination_live.rs` and restart contract in `tests/zookeeper_client_contract.rs` | Three ZooKeeper 3.9.3 members on ports 21881–21883; fixture execution, replacement fencing, two-shard election, readiness, withdrawal, and one member restart/reconnect passed | Partial: lost replies, expiry, watch loss, stale callback and interrupted activation schedules remain |
 | C05 exact protected-set evidence, replay and exclusion authority | Evidence binds previous/resulting protected sets, one-use evidence revision, approver identity/session, and controller-authorized operations in allocation authority. | Pure transition negative controls and etcd evidence/retry regression passed. Controller-assigned APIs expose no caller exclusion identity. | Partial: framework-specific authenticated evidence is an integration port, not SearchKernel qualification |
 | C05 replica admission, incarnation and identity lifecycle | Admission checks active primary approval and both sessions in the etcd transaction. Persistent genesis guard blocks accidental bootstrap after metadata loss. Bootstrap can consume only the exact registered recovering store with fresh-empty evidence; all other recovering copies remain unprotected. Authoritative allocation serial, retire/reuse rejection, unique physical-store binding, and intact-store `Rebind` are implemented. | etcd evidence and rebind regressions passed; provider-backed genesis recovery and state-machine fixture cases execute real transitions | Partial: multi-member replacement and interrupted activation schedules remain |
 | C05 bounded outcomes and retirement | Per-issuer monotone counters, bounded outcome window, persistent retirement watermark, expired replay errors, and evidence cleanup are implemented in `src/coordination/etcd/allocation.rs`. | Local and three-member etcd outcome-window, replay, evidence and retry checks passed in targeted runs | Partial: exhaustive controller-process death and storage replacement timelines are not covered |
-| C05 controller reconciliation and exclusive resource modes | `ClusterAdmin::assign_resource_to_controller` stores an immutable one-way authority mode behind the active controller lease. `resource_plans` preserves legacy planner ownership when absent and excludes controller-assigned resources; malformed or orphaned authority records fail closed. Planner config writes atomically compare the authority key and are rejected after transfer. | Planner-mode and controller-mode negative controls, malformed/orphaned controls, and `admin_validates_and_publishes_all_configuration_variants` against disposable etcd passed. | Incomplete: deterministic owner-loss reconciliation, candidate ranking, reassignment, interrupted preparation and unavailable convergence are not implemented |
-| C06 fixture semantics | `coordination_v1_allocation_fixtures_execute_real_transition_validation` applies assignment/exclusion/readmission fixture cases to the real pure allocation validator. `coordination_v1_registration_and_claim_fixtures_execute_live` drives registration/claim JSON cases through the real ZooKeeper provider. `allocation_authority_executes_accepted_coordination_fixtures` and `allocation_authority_executes_stale_coordination_fixtures` execute accepted and rejected assignment/exclusion/readmission cases through `EtcdAllocationAuthority`. | Provider-backed accepted cases assert committed protected sets, term changes and final owner; stale cases require `StaleExpected` and unchanged provider state | Partial: complete C06 fault-schedule coverage remains |
+| C05 controller reconciliation and exclusive resource modes | `ClusterAdmin::assign_resource_to_controller` stores an immutable one-way authority mode. Planner config writes compare both the authority record and the standalone reservation. The controller allocation worker now supervises configured fixed placements: it checks session liveness, fences a lost owner to `Unavailable`, selects the first live protected allocation in configured rank order, requires fresh assignment evidence, and retries activation of a live `Preparing` owner with fresh evidence. `BeginRecovery` explicitly moves a live excluded copy into recovery. | New `allocation_worker_recovers_owner_loss_without_routing_preparing` schedule exercises deterministic promotion, exclusion of a dead owner, continued `Preparing` after a second worker restart, and activation only after the verifier permits fresh evidence. | Implementation added; not re-run in this work session. Full controller process-death and all-candidate-unavailable schedules remain unqualified. |
+| C06 fixture semantics | `coordination_v1_allocation_fixtures_execute_real_transition_validation` applies allocation fixture cases to the real pure validator. ZooKeeper registration/claim fixtures execute against the real provider. The etcd fixture executor now seeds each fixture's declared state and sends accepted and rejected allocation operations through `EtcdAllocationAuthority`, checking receipt/state or stale rejection. | The test executes all six allocation fixture cases and checks exact committed fields or unchanged state on rejection. | Implementation added; not re-run in this work session. Other provider and fault schedules remain partial. |
 | C06 adversarial acceptance and immutable handoff | Negative controls include stale generation, rejected protected-set change, self-approval, duplicate store binding, replay, stale registration and stale candidate. | Named tests listed below; this report records actual commands and backend versions | Incomplete: independent adversarial review and complete schedule matrix remain |
 
 ## Executed commands and results
@@ -51,11 +51,10 @@ test passed:
 cargo test --lib --features controller-assigned sequenced_change_id_rejects_ambiguous_wire_forms
 ```
 
-The latest complete etcd/runtime target passed all 84 tests, including the
-accepted and stale allocation fixture provider executors:
+The rebased branch's complete etcd/runtime target passed all 82 tests:
 
 ```bash
-CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --test etcd_runtime \
+PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime \
   --features 'controller-assigned m13-failpoints' -- --test-threads=1
 ```
 
@@ -141,16 +140,17 @@ receipt; the second replaced storage and proved the old authority could not
 replay its acknowledged write. The post-compaction watch regression now
 publishes participant CurrentState and asserts the controller ExternalView
 reaches the resulting `STANDBY` value; it passed in the 82-test runtime suite
-and no-default workspace suite on the rebased branch. The latest 84-test
-runtime suite also passed after adding accepted provider-backed fixture cases.
+and no-default workspace suite on the rebased branch.
 
 ## Remaining acceptance blockers
 
-- Complete controller-owned reconciliation and exclusive resource-mode gating.
+- Re-run formatting, isolated feature checks, workspace tests, the complete etcd runtime suite, and the live ZooKeeper schedules on the final commit. This execution environment currently has no Rust toolchain or local coordination processes, so this work session cannot claim fresh test results.
 - Execute every upstream C04/C06 fault schedule against disposable multi-member
   ZooKeeper and etcd, including ambiguous replies, process death around commit,
   expiry, watch loss, stale callbacks, storage replacement, concurrency and
   interrupted activation.
+- Complete deterministic/provider semantic assertions for all remaining fixture
+  cases and backend-specific schedules.
 - Preserve explicit fail-before/fix-after regression evidence for every listed
   defect; this worktree has added negative controls, but it does not establish
   that every regression was first observed failing before its corresponding fix.
@@ -160,3 +160,16 @@ runtime suite also passed after adding accepted provider-backed fixture cases.
 
 The implementation and PR remain **incomplete** until these items pass. No
 SearchKernel integration verdict is implied by upstream Clustodian evidence.
+
+## Current remediation review
+
+This worktree adds owner-loss supervision, candidate ordering and evidence-gated
+activation, explicit recovery admission, accepted etcd fixture execution, and
+standalone-mode reservation fencing. These changes close the previously listed
+implementation gaps, but code presence is not qualification. The runtime
+callback now receives only the restricted `PrimaryRequests` capability. Its
+supported calls are store registration, exclusion and readmission;
+administrative state mutation stays on the worker/controller side. Direct
+controller authority and worker construction remain public for controller
+integrations and qualification, so callers must treat those as controller-only
+capabilities rather than pass them to data-plane code.
