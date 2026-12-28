@@ -868,9 +868,8 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
 #[cfg(feature = "controller-assigned")]
 #[tokio::test]
 async fn controller_runtime_scopes_allocation_worker_to_leadership() {
-    use clustodian::controller::AllocationOperation;
     use clustodian::coordination::allocation::{
-        AllocationId, AuthorityError, EvidenceEnvelope, EvidenceFuture, Expected, RecordRevision,
+        AuthorityError, EvidenceEnvelope, EvidenceFuture, Expected, RecordRevision,
         Scope as AllocationScope, TrustedEvidenceVerifier,
     };
 
@@ -951,9 +950,11 @@ async fn controller_runtime_scopes_allocation_worker_to_leadership() {
     runtime_task.await.unwrap().unwrap();
     assert_eq!(
         worker
-            .submit(
+            .add_recovering(
                 expected,
-                AllocationOperation::Retire(AllocationId::new("allocation-1").unwrap()),
+                String::from("runtime-store-after-shutdown"),
+                instance("runtime-allocation-node-after-shutdown"),
+                participant.session_id(),
             )
             .await,
         Err(AuthorityError::Unavailable)
