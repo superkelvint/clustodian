@@ -1,11 +1,152 @@
 #![cfg(feature = "zookeeper")]
 
 use clustodian::coordination::partition::{
-    ActivationId, JoinId, PartitionCoordination, ProcessId, ReadyBinding, RoundId, Scope, Slot,
+    ActivationId, DescriptorScope, Error as CoordinationError, JoinId, PartitionCoordination,
+    ProcessId, ReadyBinding, RoundId, Scope, Slot,
 };
 use clustodian::coordination::zookeeper::{ZookeeperCoordination, ZookeeperCoordinationConfig};
 use clustodian::model::{PartitionId, ResourceId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[tokio::test]
+#[ignore = "requires a disposable live ZooKeeper ensemble"]
+async fn round_replay_is_fenced_and_public_replica_descriptor_apis_work() {
+    let endpoints = std::env::var("CLUSTODIAN_ZK_ENDPOINTS")
+        .expect("set CLUSTODIAN_ZK_ENDPOINTS to the disposable ZooKeeper ensemble");
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let client = ZookeeperCoordination::connect(
+        ZookeeperCoordinationConfig::new(
+            endpoints,
+            "/clustodian-live-contract-v1",
+            "digest",
+            b"clustodian:secret".to_vec(),
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let scope = Scope::new(
+        format!("round-replay-{suffix}"),
+        ResourceId::new("collection").unwrap(),
+        "incarnation-a",
+        PartitionId::new("shard-1").unwrap(),
+        "configuration-a",
+    )
+    .unwrap();
+    let registration = client
+        .register(
+            Slot::new(scope.clone(), 3),
+            ProcessId::new("replica-a").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!registration.session_identity().is_empty());
+    assert_eq!(client.registered(&scope).await.unwrap().len(), 1);
+    let candidate = client
+        .join(&registration, JoinId::new("join-a").unwrap())
+        .await
+        .unwrap();
+    let first = client.observe(&scope).await.unwrap();
+    let claim_a = client
+        .acquire(&candidate, &first, RoundId::new("round-a").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(claim_a.epoch(), 1);
+    assert_eq!(claim_a.session_identity(), registration.session_identity());
+    client
+        .advertise(
+            &claim_a,
+            ReadyBinding::new(
+                ActivationId::new("activation-a").unwrap(),
+                "http://replica-a",
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .observe(&scope)
+            .await
+            .unwrap()
+            .ready_owner()
+            .unwrap()
+            .session_identity,
+        registration.session_identity()
+    );
+    client
+        .acquire(
+            &candidate,
+            &client.observe(&scope).await.unwrap(),
+            RoundId::new("round-b").unwrap(),
+        )
+        .await
+        .unwrap();
+    let replay = client
+        .acquire(
+            &candidate,
+            &client.observe(&scope).await.unwrap(),
+            RoundId::new("round-a").unwrap(),
+        )
+        .await;
+    assert_eq!(replay, Err(CoordinationError::StaleObservation));
+    assert_eq!(
+        client
+            .observe(&scope)
+            .await
+            .unwrap()
+            .claim()
+            .unwrap()
+            .epoch(),
+        2
+    );
+
+    let descriptor_scope = DescriptorScope::new(
+        scope.cluster_incarnation(),
+        scope.resource().clone(),
+        scope.resource_incarnation(),
+    )
+    .unwrap();
+    assert_eq!(
+        client.get_descriptor(&descriptor_scope).await.unwrap(),
+        None
+    );
+    let descriptor = client
+        .create_descriptor(&descriptor_scope, b"v1")
+        .await
+        .unwrap();
+    assert_eq!(descriptor.version, 0);
+    let descriptor = client
+        .set_descriptor(&descriptor_scope, descriptor.version, b"v2")
+        .await
+        .unwrap();
+    assert_eq!(descriptor.version, 1);
+    assert_eq!(
+        client
+            .get_descriptor(&descriptor_scope)
+            .await
+            .unwrap()
+            .unwrap(),
+        descriptor
+    );
+    assert_eq!(
+        client.set_descriptor(&descriptor_scope, 0, b"stale").await,
+        Err(CoordinationError::Conflict)
+    );
+    client
+        .delete_descriptor(&descriptor_scope, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get_descriptor(&descriptor_scope).await.unwrap(),
+        None
+    );
+}
 
 /// End-to-end C02 conformance against a disposable authenticated ZooKeeper ensemble.
 #[tokio::test]

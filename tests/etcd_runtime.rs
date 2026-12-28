@@ -641,7 +641,10 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
         .with_evidence_verifier(Arc::new(TestVerifier(claims)))
         .unwrap();
     let (worker_handle, worker) = ControllerAllocationWorker::channel(authority, 8);
-    let worker_task = tokio::spawn(worker.run());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let mut worker_task = tokio::spawn(worker.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
     let expected = Expected {
         scope: scope.clone(),
         revision: unassigned.revision,
@@ -862,7 +865,82 @@ async fn allocation_authority_verifies_persists_and_retries_framework_evidence()
         "a retained genesis guard must prevent missing metadata from looking uninitialized",
     );
     drop(worker_handle);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut worker_task)
+            .await
+            .is_err()
+    );
+    let _ = shutdown_tx.send(());
     worker_task.await.unwrap();
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_scope_allows_resource_recreation_with_new_incarnation() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, Change, Expected, Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("recreated-resource-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .unwrap();
+    let leadership = election.acquire().await.unwrap();
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let resource_id = resource("recreated-resource");
+    for (incarnation, node_name, serial) in [
+        ("incarnation-a", "recreate-a", 1),
+        ("incarnation-b", "recreate-b", 2),
+    ] {
+        let scope = AllocationScope::new(
+            "recreated-cluster",
+            resource_id.clone(),
+            incarnation,
+            partition("shard-1"),
+            format!("placement-{incarnation}"),
+        )
+        .unwrap();
+        let participant = backend
+            .register(
+                instance(node_name),
+                RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+            )
+            .await
+            .unwrap();
+        let state = authority.read(&scope).await.unwrap();
+        authority
+            .submit(
+                Expected {
+                    scope: scope.clone(),
+                    revision: state.revision,
+                    term: state.term,
+                    generation: state.generation,
+                    change: allocation_change_id(serial, "new-incarnation-register"),
+                },
+                Change::AddRecovering(
+                    StoreBinding::new(
+                        AllocationId::new(format!("allocation-{incarnation}")).unwrap(),
+                        format!("store-{incarnation}"),
+                        instance(node_name),
+                        participant.session_id(),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("new resource incarnation establishes its own scope authority");
+    }
 }
 
 #[cfg(feature = "controller-assigned")]
@@ -1228,6 +1306,11 @@ async fn exercise_allocation_group(automatic: bool) {
                             EvidenceDecision::AssignmentSafe,
                             retained.clone(),
                         ),
+                        EvidenceChange::RevisePreparing { retained } => (
+                            s.primary.as_ref().expect("preparing owner"),
+                            EvidenceDecision::AssignmentSafe,
+                            retained.clone(),
+                        ),
                         EvidenceChange::Activate(allocation) if self.1.load(Ordering::Acquire) => (
                             allocation,
                             EvidenceDecision::TermInstalled,
@@ -1271,7 +1354,14 @@ async fn exercise_allocation_group(automatic: bool) {
                 .unwrap();
             let (handle, worker) =
                 clustodian::controller::ControllerAllocationWorker::channel(a, 8);
-            (handle, tokio::spawn(worker.run()))
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            (
+                handle,
+                tokio::spawn(worker.run_until(async {
+                    let _ = shutdown_rx.await;
+                })),
+                shutdown_tx,
+            )
         };
         let wait_for = |phase| {
             let authority = &authority;
@@ -1290,32 +1380,46 @@ async fn exercise_allocation_group(automatic: bool) {
                 .unwrap()
             }
         };
-        let (handle, worker) = start();
+        let (handle, worker, shutdown) = start();
         participants.remove(0).revoke().await.unwrap();
         let pending = wait_for(Phase::Preparing).await;
         assert_eq!(pending.primary, Some(bindings[2].allocation.clone()));
         assert!(!pending.protected.contains(&binding_a.allocation));
+        assert_eq!(
+            pending.protected,
+            BTreeSet::from([
+                bindings[1].allocation.clone(),
+                bindings[2].allocation.clone(),
+            ])
+        );
         drop(handle);
+        let _ = shutdown.send(());
         worker.await.unwrap();
         assert_eq!(
             authority.read(&scope).await.unwrap().phase,
             Phase::Preparing
         );
+        participants.remove(0).revoke().await.unwrap();
         permit.store(true, Ordering::Release);
-        let (handle, worker) = start();
+        let (handle, worker, shutdown) = start();
         let active = wait_for(Phase::Active).await;
         assert_eq!(active.primary, pending.primary);
         assert_eq!(active.term, pending.term);
+        assert_eq!(
+            active.protected,
+            BTreeSet::from([bindings[2].allocation.clone()])
+        );
         drop(handle);
+        let _ = shutdown.send(());
         worker.await.unwrap();
 
-        let (handle, worker) = start();
-        participants.remove(0).revoke().await.unwrap();
+        let (handle, worker, shutdown) = start();
         participants.remove(0).revoke().await.unwrap();
         let unavailable = wait_for(Phase::Unavailable).await;
         assert!(unavailable.primary.is_none());
         assert_eq!(unavailable.protected, active.protected);
         drop(handle);
+        let _ = shutdown.send(());
         worker.await.unwrap();
         return;
     }

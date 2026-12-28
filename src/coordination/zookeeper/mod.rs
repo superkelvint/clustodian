@@ -4,9 +4,9 @@
 //! whether the candidate's application data is safe to serve.
 
 use super::partition::{
-    ActivationId, Candidacy, Candidate, CoordinationFuture, EpochClaim, Error, Invalidation,
-    JoinId, Observation, PartitionCoordination, ProcessId, ReadyBinding, ReadyOwner, Registration,
-    RoundId, Scope, Slot,
+    ActivationId, Candidacy, Candidate, CoordinationFuture, DescriptorScope, EpochClaim, Error,
+    Invalidation, JoinId, Observation, PartitionCoordination, ProcessId, ReadyBinding, ReadyOwner,
+    RegisteredReplica, Registration, RoundId, Scope, Slot,
 };
 use crate::model::SessionId;
 use serde::{Deserialize, Serialize};
@@ -85,6 +85,13 @@ pub struct ZookeeperCoordination {
     invalidation_generation: Arc<AtomicU64>,
 }
 
+/// Descriptor bytes and their ZooKeeper version for compare-and-swap updates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VersionedDescriptor {
+    pub value: Vec<u8>,
+    pub version: i32,
+}
+
 impl fmt::Debug for ZookeeperCoordination {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -142,6 +149,90 @@ impl ZookeeperCoordination {
         })
     }
 
+    /// Read collection metadata stored under this resource incarnation.
+    pub async fn get_descriptor(
+        &self,
+        scope: &DescriptorScope,
+    ) -> Result<Option<VersionedDescriptor>, Error> {
+        self.ensure_descriptor_scope(scope).await?;
+        match self
+            .client
+            .get_data(&self.resource_descriptor_path(scope))
+            .await
+        {
+            Ok((value, stat)) => Ok(Some(VersionedDescriptor {
+                value,
+                version: stat.version,
+            })),
+            Err(zookeeper_client::Error::NoNode) => Ok(None),
+            Err(error) => Err(map_read_error(error)),
+        }
+    }
+
+    /// Create collection metadata if absent. The returned version is the CAS token.
+    pub async fn create_descriptor(
+        &self,
+        scope: &DescriptorScope,
+        value: &[u8],
+    ) -> Result<VersionedDescriptor, Error> {
+        self.ensure_descriptor_scope(scope).await?;
+        let path = self.resource_descriptor_path(scope);
+        self.client
+            .create(
+                &path,
+                value,
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            )
+            .await
+            .map_err(map_write_error)?;
+        Ok(VersionedDescriptor {
+            value: value.to_vec(),
+            version: 0,
+        })
+    }
+
+    /// Replace metadata only when `expected_version` still matches.
+    pub async fn set_descriptor(
+        &self,
+        scope: &DescriptorScope,
+        expected_version: i32,
+        value: &[u8],
+    ) -> Result<VersionedDescriptor, Error> {
+        self.ensure_descriptor_scope(scope).await?;
+        let path = self.resource_descriptor_path(scope);
+        let mut multi = self.client.new_multi_writer();
+        multi
+            .add_set_data(&path, value, Some(expected_version))
+            .map_err(map_write_error)?;
+        multi
+            .commit()
+            .await
+            .map_err(|error| map_write_error(error.into()))?;
+        Ok(VersionedDescriptor {
+            value: value.to_vec(),
+            version: expected_version.checked_add(1).ok_or(Error::Unavailable)?,
+        })
+    }
+
+    /// Delete metadata only when `expected_version` still matches.
+    pub async fn delete_descriptor(
+        &self,
+        scope: &DescriptorScope,
+        expected_version: i32,
+    ) -> Result<(), Error> {
+        self.ensure_descriptor_scope(scope).await?;
+        let path = self.resource_descriptor_path(scope);
+        let mut multi = self.client.new_multi_writer();
+        multi
+            .add_delete(&path, Some(expected_version))
+            .map_err(map_write_error)?;
+        multi
+            .commit()
+            .await
+            .map_err(|error| map_write_error(error.into()))?;
+        Ok(())
+    }
+
     // Drop one actual committed reply per operation, on this client only.
     #[cfg(test)]
     fn test_reply<T, E: From<zookeeper_client::Error>>(&self, bit: u64, reply: T) -> Result<T, E> {
@@ -161,6 +252,28 @@ impl ZookeeperCoordination {
                 Err(Error::Disconnected)
             }
         }
+    }
+
+    async fn ensure_descriptor_scope(&self, scope: &DescriptorScope) -> Result<(), Error> {
+        self.check_connected()?;
+        let resource_path = format!(
+            "{}/clusters/{}/resources/{}/{}",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+        );
+        self.ensure_directory(&resource_path).await
+    }
+
+    fn resource_descriptor_path(&self, scope: &DescriptorScope) -> String {
+        format!(
+            "{}/clusters/{}/resources/{}/{}/descriptor",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+        )
     }
 
     fn session_is_current(&self, expected: &str) -> bool {
@@ -201,6 +314,7 @@ impl ZookeeperCoordination {
             joins: format!("{base}/joins"),
             candidates: format!("{base}/candidates"),
             claims: format!("{base}/claims"),
+            rounds: format!("{base}/rounds"),
             ready: format!("{base}/ready"),
         }
     }
@@ -260,6 +374,7 @@ impl ZookeeperCoordination {
             &paths.joins,
             &paths.candidates,
             &paths.claims,
+            &paths.rounds,
             &paths.ready,
         ] {
             self.ensure_directory(path).await?;
@@ -641,6 +756,7 @@ impl ZookeeperCoordination {
             seen.scope.clone(),
             record.epoch,
             candidacy.registration.process.clone(),
+            candidacy.registration.session_identity.clone(),
             candidacy.registration.connection_generation,
             round.clone(),
             witness_path,
@@ -1050,6 +1166,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                                 scope.clone(),
                                 epoch.epoch,
                                 ProcessId::new(process.clone()).map_err(|_| Error::Conflict)?,
+                                session.clone(),
                                 epoch.connection_generation,
                                 RoundId::new(round.clone()).map_err(|_| Error::Conflict)?,
                                 witness.clone(),
@@ -1067,6 +1184,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                                     ready_owner = Some(ReadyOwner {
                                         process: ProcessId::new(process.clone())
                                             .map_err(|_| Error::Conflict)?,
+                                        session_identity: session.clone(),
                                         epoch: epoch.epoch,
                                         binding: ReadyBinding::new(
                                             ActivationId::new(ready.activation_id)
@@ -1094,6 +1212,40 @@ impl PartitionCoordination for ZookeeperCoordination {
                 token,
                 epoch.epoch,
             ))
+        })
+    }
+
+    fn registered<'a>(
+        &'a self,
+        scope: &'a Scope,
+    ) -> CoordinationFuture<'a, Vec<RegisteredReplica>> {
+        Box::pin(async move {
+            self.check_connected()?;
+            let paths = self.ensure_scope(scope).await?;
+            let children = self
+                .client
+                .list_children(&paths.slots)
+                .await
+                .map_err(map_read_error)?;
+            let mut registered = Vec::new();
+            for child in children {
+                let rank = child.parse::<u32>().map_err(|_| Error::Conflict)?;
+                if let Some((data, stat)) = self
+                    .get_data_if_present(&Self::slot_path(&paths, rank))
+                    .await?
+                {
+                    let record: RegistrationRecord = decode(&data)?;
+                    if stat.ephemeral_owner.to_string() == record.session_identity {
+                        registered.push(RegisteredReplica {
+                            slot: Slot::new(scope.clone(), rank),
+                            process: ProcessId::new(record.process).map_err(|_| Error::Conflict)?,
+                            session_identity: record.session_identity,
+                        });
+                    }
+                }
+            }
+            registered.sort_by_key(|replica| replica.slot.rank());
+            Ok(registered)
         })
     }
 
@@ -1170,6 +1322,13 @@ impl PartitionCoordination for ZookeeperCoordination {
                 && current.round.as_deref() == Some(round.as_str())
             {
                 return self.resolve_claim(seen, candidacy, &round).await;
+            }
+            // Round ids are idempotency keys for the lifetime of the scope.
+            // Keep a persistent tombstone even after the ephemeral owner
+            // witness is removed, so a delayed replay cannot mint a new epoch.
+            let history_path = round_history_path(&paths, &round);
+            if self.get_data_if_present(&history_path).await?.is_some() {
+                return Err(Error::StaleObservation);
             }
             // A delayed retry from a superseded round must not mint another
             // epoch. The persistent counter survives loss of its ephemeral owner.
@@ -1276,6 +1435,13 @@ impl PartitionCoordination for ZookeeperCoordination {
                     &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
                 )
                 .map_err(map_write_error)?;
+            multi
+                .add_create(
+                    &history_path,
+                    &encode(&witness)?,
+                    &CreateMode::Persistent.with_acls(Acls::creator_all()),
+                )
+                .map_err(map_write_error)?;
             let result = multi.commit().await;
             #[cfg(test)]
             let result = result.and_then(|reply| self.test_reply(4, reply));
@@ -1284,6 +1450,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                     seen.scope.clone(),
                     next_epoch,
                     candidacy.registration.process.clone(),
+                    candidacy.registration.session_identity.clone(),
                     generation,
                     round,
                     round_path,
@@ -1723,6 +1890,7 @@ struct ScopePaths {
     joins: String,
     candidates: String,
     claims: String,
+    rounds: String,
     ready: String,
 }
 
@@ -1851,6 +2019,10 @@ fn candidate_prefix_from_raw(nonce: &str) -> String {
 
 fn claim_path(paths: &ScopePaths, round: &RoundId) -> String {
     format!("{}/{}", paths.claims, encode_segment(round.as_str()))
+}
+
+fn round_history_path(paths: &ScopePaths, round: &RoundId) -> String {
+    format!("{}/{}", paths.rounds, encode_segment(round.as_str()))
 }
 
 fn ready_path(paths: &ScopePaths, round: &str) -> String {

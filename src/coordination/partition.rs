@@ -21,6 +21,42 @@ pub struct Scope {
     configuration_digest: String,
 }
 
+/// Collection identity for metadata coordination, independent of a partition.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DescriptorScope {
+    cluster_incarnation: String,
+    resource: ResourceId,
+    resource_incarnation: String,
+}
+
+impl DescriptorScope {
+    pub fn new(
+        cluster_incarnation: impl Into<String>,
+        resource: ResourceId,
+        resource_incarnation: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let value = Self {
+            cluster_incarnation: cluster_incarnation.into(),
+            resource,
+            resource_incarnation: resource_incarnation.into(),
+        };
+        if value.cluster_incarnation.is_empty() || value.resource_incarnation.is_empty() {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(value)
+    }
+
+    pub fn cluster_incarnation(&self) -> &str {
+        &self.cluster_incarnation
+    }
+    pub fn resource(&self) -> &ResourceId {
+        &self.resource
+    }
+    pub fn resource_incarnation(&self) -> &str {
+        &self.resource_incarnation
+    }
+}
+
 impl Scope {
     /// Create a scope from immutable application and configuration identities.
     pub fn new(
@@ -128,6 +164,11 @@ impl Registration {
     pub fn process(&self) -> &ProcessId {
         &self.process
     }
+    /// Stable provider-issued identity for the session that owns this
+    /// registration. Treat it as opaque and bind authority to its exact value.
+    pub fn session_identity(&self) -> &str {
+        &self.session_identity
+    }
     pub fn connection_generation(&self) -> u64 {
         self.connection_generation
     }
@@ -214,8 +255,18 @@ impl Observation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadyOwner {
     pub process: ProcessId,
+    /// Provider-issued owner identity bound to the published ready endpoint.
+    pub session_identity: String,
     pub epoch: u64,
     pub binding: ReadyBinding,
+}
+
+/// A currently registered replica, whether or not it joined the election.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredReplica {
+    pub slot: Slot,
+    pub process: ProcessId,
+    pub session_identity: String,
 }
 
 /// Persistent, checked epoch acquired by one current election candidate.
@@ -224,6 +275,7 @@ pub struct EpochClaim {
     pub(crate) scope: Scope,
     pub(crate) epoch: u64,
     pub(crate) process: ProcessId,
+    pub(crate) session_identity: String,
     pub(crate) session_generation: u64,
     pub(crate) round: RoundId,
     pub(crate) claim_witness: String,
@@ -238,6 +290,10 @@ impl EpochClaim {
     }
     pub fn process(&self) -> &ProcessId {
         &self.process
+    }
+    /// Provider-issued identity of the exact session holding this claim.
+    pub fn session_identity(&self) -> &str {
+        &self.session_identity
     }
     pub fn round(&self) -> &RoundId {
         &self.round
@@ -276,6 +332,9 @@ pub trait PartitionCoordination: Send + Sync {
         nonce: JoinId,
     ) -> CoordinationFuture<'a, Candidacy>;
     fn observe<'a>(&'a self, scope: &'a Scope) -> CoordinationFuture<'a, Observation>;
+    /// Discover live registered replicas independently from candidacy.
+    fn registered<'a>(&'a self, scope: &'a Scope)
+        -> CoordinationFuture<'a, Vec<RegisteredReplica>>;
     fn acquire<'a>(
         &'a self,
         candidate: &'a Candidacy,
@@ -351,6 +410,7 @@ impl EpochClaim {
         scope: Scope,
         epoch: u64,
         process: ProcessId,
+        session_identity: String,
         session_generation: u64,
         round: RoundId,
         claim_witness: String,
@@ -359,6 +419,7 @@ impl EpochClaim {
             scope,
             epoch,
             process,
+            session_identity,
             session_generation,
             round,
             claim_witness,

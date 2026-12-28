@@ -156,13 +156,12 @@ impl ControllerAllocationWorker {
         )
     }
 
-    /// Process requests until every request handle has been dropped.
+    /// Process requests and supervise allocations for the lifetime of leadership.
     pub async fn run(self) {
         self.run_until(std::future::pending()).await;
     }
 
-    /// Process requests until cancellation or until every request handle has
-    /// been dropped.
+    /// Process requests and supervise allocations until cancellation or lease loss.
     pub async fn run_until<F>(mut self, shutdown: F)
     where
         F: Future<Output = ()> + Send,
@@ -183,7 +182,10 @@ impl ControllerAllocationWorker {
         loop {
             let request = requests.recv().await;
             let Some(request) = request else {
-                break;
+                // The request capability is independent from leadership
+                // supervision. Keep the worker alive until its shutdown or
+                // lease supervisor completes even after all handles are gone.
+                return std::future::pending().await;
             };
             let result = match request.operation {
                 AllocationOperation::AddRecovering {
@@ -292,6 +294,29 @@ async fn reconcile(
             return Ok(());
         }
         if state.phase == Phase::Preparing {
+            let mut retained = BTreeSet::new();
+            for protected in &state.protected {
+                let protected_binding = state
+                    .copies
+                    .get(protected)
+                    .ok_or(AuthorityError::InvalidEvidence)?;
+                if authority.is_live(protected_binding).await? {
+                    retained.insert(protected.clone());
+                }
+            }
+            if retained != state.protected {
+                let change = EvidenceChange::RevisePreparing { retained };
+                if let Some(envelope) = verifier.attest(&state, &change).await? {
+                    authority
+                        .submit_verified(
+                            authority.next_reconciliation(&state).await?,
+                            change,
+                            envelope,
+                        )
+                        .await?;
+                }
+                return Ok(());
+            }
             let change = EvidenceChange::Activate(owner.clone());
             if let Some(envelope) = verifier.attest(&state, &change).await? {
                 authority

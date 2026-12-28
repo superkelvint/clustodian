@@ -389,6 +389,10 @@ pub enum EvidenceChange {
         allocation: AllocationId,
         retained: BTreeSet<AllocationId>,
     },
+    /// Remove copies proven lost while the selected primary is still preparing.
+    RevisePreparing {
+        retained: BTreeSet<AllocationId>,
+    },
     Activate(AllocationId),
 }
 
@@ -604,6 +608,10 @@ pub enum Change {
     Assign {
         allocation: AllocationId,
         proof: AssignmentProof,
+    },
+    RevisePreparing {
+        retained: BTreeSet<AllocationId>,
+        evidence: EvidenceRef,
     },
     Activate {
         allocation: AllocationId,
@@ -956,6 +964,26 @@ pub fn validate_transition(
             }
             next.phase = Phase::Active;
             false
+        }
+        Change::RevisePreparing { retained, evidence } => {
+            let owner = state.primary.as_ref().ok_or(Error::InvalidEvidence)?;
+            validate_evidence(state, evidence, owner, EvidenceDecision::AssignmentSafe)?;
+            if state.phase != Phase::Preparing
+                || retained.is_empty()
+                || !retained.contains(owner)
+                || !retained.is_subset(&state.protected)
+                || evidence.resulting_protected != *retained
+                || evidence.session
+                    != state
+                        .copies
+                        .get(owner)
+                        .ok_or(Error::InvalidEvidence)?
+                        .session
+            {
+                return Err(Error::InvalidEvidence);
+            }
+            next.protected = retained.clone();
+            true
         }
         Change::Retire(allocation) => {
             if state.primary.as_ref() == Some(allocation)
@@ -1322,6 +1350,51 @@ mod tests {
                 &Change::Assign {
                     allocation: id("b"),
                     proof: AssignmentProof::verified(BTreeSet::from([id("b")]), stale_b_evidence,),
+                },
+            ),
+            Err(Error::InvalidEvidence)
+        );
+    }
+
+    #[test]
+    fn preparing_primary_can_revise_membership_after_another_copy_is_lost() {
+        let mut state = AllocationState::unassigned(scope());
+        for (name, session) in [("a", 1), ("b", 2)] {
+            let copy = binding(name, session);
+            state.protected.insert(copy.allocation.clone());
+            state.copies.insert(copy.allocation.clone(), copy);
+        }
+        state.primary = Some(id("a"));
+        state.phase = Phase::Preparing;
+        state.revision = RecordRevision::new(10);
+        state.term = AssignmentTerm::new(4);
+        state.generation = MembershipGeneration::new(9);
+        let retained = BTreeSet::from([id("a")]);
+        let mut proof = evidence(&state, &id("a"), EvidenceDecision::AssignmentSafe);
+        proof.resulting_protected = retained.clone();
+        let revised = validate_transition(
+            &state,
+            &expected(&state, "revise-preparing"),
+            &Change::RevisePreparing {
+                retained: retained.clone(),
+                evidence: proof.clone(),
+            },
+        )
+        .unwrap()
+        .next;
+        assert_eq!(revised.phase, Phase::Preparing);
+        assert_eq!(revised.primary, Some(id("a")));
+        assert_eq!(revised.protected, retained);
+        assert_eq!(revised.generation.value(), 10);
+
+        proof.resulting_protected.clear();
+        assert_eq!(
+            validate_transition(
+                &state,
+                &expected(&state, "drop-owner"),
+                &Change::RevisePreparing {
+                    retained: BTreeSet::new(),
+                    evidence: proof,
                 },
             ),
             Err(Error::InvalidEvidence)

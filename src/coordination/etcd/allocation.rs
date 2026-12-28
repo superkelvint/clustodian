@@ -327,6 +327,7 @@ impl EtcdAllocationAuthority {
             | Change::Admit { evidence, .. }
             | Change::Activate { evidence, .. } => Some(evidence),
             Change::Assign { proof, .. } => Some(proof.evidence()),
+            Change::RevisePreparing { evidence, .. } => Some(evidence),
             Change::AddRecovering(_)
             | Change::AllocateRecovering { .. }
             | Change::BeginRecovery(_)
@@ -462,6 +463,9 @@ impl EtcdAllocationAuthority {
             EvidenceChange::Assign { allocation, .. } => {
                 (allocation.clone(), EvidenceDecision::AssignmentSafe)
             }
+            EvidenceChange::RevisePreparing { .. } => {
+                (claims.allocation.clone(), EvidenceDecision::AssignmentSafe)
+            }
             EvidenceChange::Activate(allocation) => {
                 (allocation.clone(), EvidenceDecision::TermInstalled)
             }
@@ -489,6 +493,7 @@ impl EtcdAllocationAuthority {
                 previous_protected.difference(remove).cloned().collect()
             }
             EvidenceChange::Assign { retained, .. } => retained.clone(),
+            EvidenceChange::RevisePreparing { retained } => retained.clone(),
             EvidenceChange::Activate(_) => previous_protected.clone(),
         };
         if evidence_expired(&envelope)
@@ -558,6 +563,9 @@ impl EtcdAllocationAuthority {
                 allocation,
                 proof: AssignmentProof::verified(retained, evidence),
             },
+            EvidenceChange::RevisePreparing { retained } => {
+                Change::RevisePreparing { retained, evidence }
+            }
             EvidenceChange::Activate(allocation) => Change::Activate {
                 allocation,
                 evidence,
@@ -812,14 +820,45 @@ impl EtcdAllocationAuthority {
                 mode.clone(),
             ));
         }
-        // A second placement digest must not silently bootstrap a second
-        // authority for the same fixed shard. Never switch a live incarnation.
+        // A placement digest is fixed within one resource incarnation, while
+        // deletion and recreation must be able to establish a new authority.
         let anchor = self.coordination.namespaced_key(&format!(
+            "controller/assigned-scope/{}/{}/{}",
+            encode_segment(resource),
+            encode_segment(expected.scope.resource_incarnation()),
+            encode_segment(expected.scope.partition().as_str())
+        ));
+        let identity = serde_json::to_vec(&expected.scope).map_err(|_| AuthorityError::Conflict)?;
+        // Honor anchors written before incarnation-scoped reservation. They
+        // constrain their original incarnation, but do not block recreation.
+        let legacy_anchor = self.coordination.namespaced_key(&format!(
             "controller/assigned-scope/{}/{}",
             encode_segment(resource),
             encode_segment(expected.scope.partition().as_str())
         ));
-        let identity = serde_json::to_vec(&expected.scope).map_err(|_| AuthorityError::Conflict)?;
+        if let Some(value) = self
+            .coordination
+            .kv_client()
+            .get(legacy_anchor.clone(), None)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?
+            .kvs()
+            .first()
+            .map(|kv| kv.value())
+        {
+            let legacy_scope: Scope =
+                serde_json::from_slice(value).map_err(|_| AuthorityError::Conflict)?;
+            if legacy_scope.resource_incarnation() == expected.scope.resource_incarnation() {
+                comparisons.push(Compare::value(
+                    legacy_anchor,
+                    CompareOp::Equal,
+                    value.to_vec(),
+                ));
+                if legacy_scope != expected.scope {
+                    return Err(AuthorityError::Conflict);
+                }
+            }
+        }
         let install_anchor = self
             .coordination
             .kv_client()
@@ -885,6 +924,10 @@ impl EtcdAllocationAuthority {
             Change::Admit { allocation, .. }
             | Change::Assign { allocation, .. }
             | Change::Activate { allocation, .. } => state.copies.get(allocation),
+            Change::RevisePreparing { .. } => state
+                .primary
+                .as_ref()
+                .and_then(|owner| state.copies.get(owner)),
             Change::Retire(_) => None,
         };
         if let Some(binding) = session_binding {
