@@ -1,5 +1,7 @@
 //! Concrete etcd coordination backend.
 
+#[cfg(feature = "controller-assigned")]
+mod allocation;
 mod metadata;
 mod session;
 mod watch;
@@ -13,6 +15,9 @@ use etcd_client::Client;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
+
+#[cfg(feature = "controller-assigned")]
+pub use allocation::EtcdAllocationAuthority;
 
 /// Connection settings for one isolated etcd coordination namespace.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -329,7 +334,8 @@ impl ParticipantCompletionFence {
 
     #[cfg(all(test, feature = "shuttle"))]
     pub(crate) fn matches(&self, active_session: SessionId, pending_message: bool) -> bool {
-        self.session_id == active_session && pending_message
+        crate::coordination::session::session_is_current(self.session_id, Some(active_session))
+            && pending_message
     }
 }
 
@@ -881,7 +887,10 @@ impl EtcdCoordination {
             if response.succeeded() {
                 return Ok(TransitionClaim::Claimed(entry.revision()));
             }
-            if self.live_session(instance).await? != Some(session_id) {
+            if !crate::coordination::session::session_is_current(
+                session_id,
+                self.live_session(instance).await?,
+            ) {
                 return Ok(TransitionClaim::SessionLost);
             }
             // A failed compare may only mean that another queue entry was
@@ -989,7 +998,10 @@ impl EtcdCoordination {
             )?));
         }
 
-        if self.live_session(&fence.instance).await? == Some(fence.session_id) {
+        if crate::coordination::session::session_is_current(
+            fence.session_id,
+            self.live_session(&fence.instance).await?,
+        ) {
             return Err(CoordinationError::StaleRevision);
         }
 
@@ -1144,6 +1156,14 @@ impl EtcdCoordination {
         value: impl Into<Vec<u8>>,
     ) -> Result<Revision, CoordinationError> {
         crate::election::put_controller_owned(self, authority, key, value.into()).await
+    }
+
+    pub(crate) async fn put_planner_resource_metadata(
+        &self,
+        resource: &ResourceId,
+        value: &str,
+    ) -> Result<Revision, CoordinationError> {
+        metadata::put_planner_resource(self, resource, value).await
     }
 
     /// Compact the etcd event history through a known revision.

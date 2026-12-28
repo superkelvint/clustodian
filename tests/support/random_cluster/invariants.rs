@@ -210,6 +210,17 @@ fn check_best_possible_state(
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // SEMI_AUTO preference lists describe the configured replication
+        // factor, even when fewer participants are currently live. CRUSH
+        // assignment, by contrast, materializes only the currently available
+        // members, so its effective ideal-state count follows the live set.
+        let ideal_replica_count = match &resource.placement {
+            super::action::Placement::SemiAuto { .. } => resource.replica_count,
+            super::action::Placement::Crush
+            | super::action::Placement::CrushWithTopology { .. } => {
+                resource.replica_count.min(live.len())
+            }
+        };
         let preference_lists: BTreeMap<PartitionId, Vec<InstanceId>> = match &resource.placement {
             super::action::Placement::SemiAuto { preference_lists } => preference_lists
                 .iter()
@@ -257,10 +268,8 @@ fn check_best_possible_state(
                 .map_err(|error| format!("CRUSH assignment for {}: {error}", resource.name))?
             }
         };
-        let mut ideal_builder = clustodian::model::IdealState::builder(
-            resource_id,
-            resource.replica_count.min(live.len()),
-        );
+        let mut ideal_builder =
+            clustodian::model::IdealState::builder(resource_id, ideal_replica_count);
         for (partition, preference_list) in preference_lists {
             ideal_builder
                 .set_preference_list(partition, preference_list)

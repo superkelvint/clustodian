@@ -3,7 +3,7 @@ use super::{
     EtcdCoordination, Revision, AUTHORITATIVE_INPUT_MARKER,
 };
 use crate::election::{ControllerAuthority, ControllerCommitFence};
-use crate::model::InstanceId;
+use crate::model::{InstanceId, ResourceId};
 use etcd_client::{Compare, CompareOp, PutOptions, Txn, TxnOp};
 
 /// A persistent metadata value and its etcd modification revision.
@@ -11,6 +11,48 @@ use etcd_client::{Compare, CompareOp, PutOptions, Txn, TxnOp};
 pub struct MetadataEntry {
     pub(crate) value: Option<String>,
     pub(crate) revision: Revision,
+}
+
+pub(super) async fn put_planner_resource(
+    backend: &EtcdCoordination,
+    resource: &ResourceId,
+    value: &str,
+) -> Result<Revision, CoordinationError> {
+    let resource_logical_key = format!("controller/resources/{}", resource.as_str());
+    let resource_key = backend.metadata_key(&resource_logical_key);
+    let authority_key = backend.metadata_key(&format!(
+        "controller/resource-authority/{}",
+        resource.as_str()
+    ));
+    let response = backend
+        .client()
+        .kv_client()
+        .txn(
+            Txn::new()
+                .when([
+                    Compare::version(authority_key.clone(), CompareOp::Equal, 0),
+                    Compare::version(
+                        backend.namespaced_key(&format!(
+                            "controller/standalone/{}",
+                            encode_segment(resource.as_str())
+                        )),
+                        CompareOp::Equal,
+                        0,
+                    ),
+                ])
+                .and_then({
+                    let mut operations = vec![TxnOp::put(resource_key, value, None)];
+                    if is_authoritative_metadata_key(&resource_logical_key) {
+                        operations.push(backend.authoritative_input_marker_operation());
+                    }
+                    operations
+                }),
+        )
+        .await?;
+    if response.succeeded() {
+        return revision_from_header(response.header());
+    }
+    Err(CoordinationError::InvalidValue)
 }
 
 impl MetadataEntry {

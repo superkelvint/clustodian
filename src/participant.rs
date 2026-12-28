@@ -697,7 +697,13 @@ impl<H> ParticipantRuntime<H> {
                                 },
                             );
                             workers.cancellation.cancel();
-                            drain_workers_without_session(&mut workers).await?;
+                            // A handler may need the replacement session to
+                            // finish its external work. Keep the old worker
+                            // owned by this JoinSet while reconnecting; its
+                            // completion transaction is still fenced by the
+                            // old session ID. Draining here can deadlock
+                            // recovery when the handler is waiting on an
+                            // observer of the replacement session.
                             loop {
                                 match reconnect(&self).await {
                                     Ok(replacement) => {
@@ -832,6 +838,7 @@ async fn drain_workers(workers: &mut ParticipantWorkers) -> Result<(), Participa
     drain_workers_without_session(workers).await
 }
 
+#[cfg(test)]
 async fn drain_workers_without_session(
     workers: &mut ParticipantWorkers,
 ) -> Result<(), ParticipantRuntimeError> {

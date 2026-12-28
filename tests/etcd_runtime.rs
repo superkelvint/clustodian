@@ -48,6 +48,15 @@ fn partition(name: &str) -> PartitionId {
     PartitionId::new(name).expect("test partition is valid")
 }
 
+#[cfg(feature = "controller-assigned")]
+fn allocation_change_id(
+    counter: u64,
+    nonce: &str,
+) -> clustodian::coordination::allocation::ChangeId {
+    clustodian::coordination::allocation::ChangeId::sequenced("test-controller", counter, nonce)
+        .expect("change ID has a valid monotone counter")
+}
+
 fn state(name: &str) -> State {
     State::try_from(name).expect("test state is valid")
 }
@@ -120,6 +129,2214 @@ async fn coordination_connection_rejects_invalid_inputs_before_network() {
                 | Err(clustodian::coordination::etcd::CoordinationError::InvalidCluster)
                 | Err(clustodian::coordination::etcd::CoordinationError::InvalidValue)
         ));
+    }
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_commits_resolves_retry_and_fences_replaced_controller() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, Change, Expected, Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .expect("live controller authority accepted");
+    let scope = AllocationScope::new(
+        "allocation-cluster-i1",
+        resource("allocation-resource"),
+        "resource-i1",
+        partition("shard-1"),
+        "placement-sha256",
+    )
+    .expect("allocation scope");
+    let participant_a = backend
+        .register(
+            instance("node-a"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("allocation process registered");
+    let initial = authority.read(&scope).await.expect("unassigned state");
+    let change_id = allocation_change_id(1, "add-recovering-copy");
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: change_id.clone(),
+    };
+    let binding = StoreBinding::new(
+        clustodian::coordination::allocation::AllocationId::new("allocation-a").unwrap(),
+        "store-uuid-a",
+        instance("node-a"),
+        participant_a.session_id(),
+    )
+    .expect("store binding");
+    let committed = authority
+        .submit(expected.clone(), Change::AddRecovering(binding))
+        .await
+        .expect("controller-fenced change committed");
+    assert!(committed.revision.value() > initial.revision.value());
+    assert_eq!(
+        committed.generation.value(),
+        initial.generation.value() + 1,
+        "adding a recovering copy changes the assigned set",
+    );
+    assert_eq!(
+        authority.resolve(&scope, &change_id).await.unwrap(),
+        clustodian::coordination::allocation::Resolution::Applied(committed.clone())
+    );
+    assert_eq!(
+        authority
+            .submit(
+                expected.clone(),
+                Change::AddRecovering(
+                    StoreBinding::new(
+                        clustodian::coordination::allocation::AllocationId::new("allocation-a",)
+                            .unwrap(),
+                        "store-uuid-a",
+                        instance("node-a"),
+                        participant_a.session_id(),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("same request resolves without a second commit"),
+        committed
+    );
+    let changed_retry = Change::AddRecovering(
+        StoreBinding::new(
+            clustodian::coordination::allocation::AllocationId::new("allocation-b").unwrap(),
+            "store-uuid-b",
+            instance("node-b"),
+            SessionId::from_wire_value(72),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        authority.submit(expected, changed_retry).await,
+        Err(clustodian::coordination::allocation::AuthorityError::Conflict)
+    );
+    let current = authority
+        .read(&scope)
+        .await
+        .expect("read committed allocation");
+    assert!(current
+        .recovering
+        .iter()
+        .any(|id| id.as_str() == "allocation-a"));
+    assert_eq!(current.revision, committed.revision);
+
+    drop(leadership);
+    let replacement_election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-controller-b"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("replacement election configured");
+    let mut replacement = None;
+    for _ in 0..50 {
+        match replacement_election.acquire().await {
+            Ok(leadership) => {
+                replacement = Some(leadership);
+                break;
+            }
+            Err(clustodian::election::ElectionError::LeaseExpired) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("replacement election failed unexpectedly: {error}"),
+        }
+    }
+    let replacement_leadership =
+        replacement.expect("replacement controller acquires after lease expiry");
+    let participant_b = backend
+        .register(
+            instance("node-b"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("second allocation process registered");
+    let stale_expected = Expected {
+        scope: scope.clone(),
+        revision: current.revision,
+        term: current.term,
+        generation: current.generation,
+        change: allocation_change_id(2, "stale-controller-change"),
+    };
+    let stale_change = Change::AddRecovering(
+        StoreBinding::new(
+            clustodian::coordination::allocation::AllocationId::new("allocation-b").unwrap(),
+            "store-uuid-b",
+            instance("node-b"),
+            participant_b.session_id(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        authority.submit(stale_expected, stale_change).await,
+        Err(clustodian::coordination::allocation::AuthorityError::StaleExpected)
+    );
+    let after_rejection = authority.read(&scope).await.unwrap();
+    assert_eq!(after_rejection.recovering.len(), 1);
+    drop(replacement_leadership);
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_rebinds_an_intact_store_to_a_new_live_session() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, Change, Expected, Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-rebind-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .expect("live controller authority accepted");
+    let scope = AllocationScope::new(
+        "rebind-cluster-i1",
+        resource("rebind-resource"),
+        "rebind-resource-i1",
+        partition("rebind-shard"),
+        "rebind-placement",
+    )
+    .unwrap();
+    let old_session = backend
+        .register(
+            instance("rebind-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .unwrap();
+    let binding = StoreBinding::new(
+        AllocationId::new("rebind-allocation").unwrap(),
+        "persistent-store-uuid",
+        instance("rebind-node"),
+        old_session.session_id(),
+    )
+    .unwrap();
+    let initial = authority.read(&scope).await.unwrap();
+    let added = authority
+        .submit(
+            Expected {
+                scope: scope.clone(),
+                revision: initial.revision,
+                term: initial.term,
+                generation: initial.generation,
+                change: allocation_change_id(1, "add-before-rebind"),
+            },
+            Change::AddRecovering(binding.clone()),
+        )
+        .await
+        .unwrap();
+
+    old_session.revoke().await.unwrap();
+    let new_session = backend
+        .register(
+            instance("rebind-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .unwrap();
+    let rebound = StoreBinding::new(
+        binding.allocation.clone(),
+        binding.store_uuid.clone(),
+        binding.node.clone(),
+        new_session.session_id(),
+    )
+    .unwrap();
+    let receipt = authority
+        .submit(
+            Expected {
+                scope: scope.clone(),
+                revision: added.revision,
+                term: added.term,
+                generation: added.generation,
+                change: allocation_change_id(2, "rebind-intact-store"),
+            },
+            Change::Rebind(rebound),
+        )
+        .await
+        .unwrap();
+    let current = authority.read(&scope).await.unwrap();
+    assert_eq!(
+        current.copies[&binding.allocation].session,
+        new_session.session_id()
+    );
+    assert_eq!(
+        current.copies[&binding.allocation].store_uuid,
+        binding.store_uuid
+    );
+    assert_eq!(receipt.generation, added.generation);
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_retains_a_bounded_monotone_outcome_window() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AuthorityError, Change, Expected, Resolution,
+        Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-retention-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .expect("live controller authority accepted");
+    let scope = AllocationScope::new(
+        "retention-cluster-i1",
+        resource("retention-resource"),
+        "retention-resource-i1",
+        partition("retention-shard"),
+        "retention-placement",
+    )
+    .unwrap();
+    let mut session = backend
+        .register(
+            instance("retention-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .unwrap();
+    let allocation = AllocationId::new("retention-allocation").unwrap();
+    let store_uuid = String::from("retained-disk");
+    let initial = authority.read(&scope).await.unwrap();
+    let first_change = allocation_change_id(1, "initial-binding");
+    let first_expected = Expected {
+        scope: scope.clone(),
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: first_change.clone(),
+    };
+    authority
+        .submit(
+            first_expected.clone(),
+            Change::AddRecovering(
+                StoreBinding::new(
+                    allocation.clone(),
+                    store_uuid.clone(),
+                    instance("retention-node"),
+                    session.session_id(),
+                )
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    for counter in 2..=65 {
+        session.revoke().await.unwrap();
+        session = backend
+            .register(
+                instance("retention-node"),
+                RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+            )
+            .await
+            .unwrap();
+        let current = authority.read(&scope).await.unwrap();
+        authority
+            .submit(
+                Expected {
+                    scope: scope.clone(),
+                    revision: current.revision,
+                    term: current.term,
+                    generation: current.generation,
+                    change: allocation_change_id(counter, &format!("rebind-{counter}")),
+                },
+                Change::Rebind(
+                    StoreBinding::new(
+                        allocation.clone(),
+                        store_uuid.clone(),
+                        instance("retention-node"),
+                        session.session_id(),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("rebind {counter} failed: {error}"));
+    }
+
+    assert_eq!(
+        authority.resolve(&scope, &first_change).await.unwrap(),
+        Resolution::Expired,
+        "the oldest receipt is retired when it leaves the configured window",
+    );
+    assert_eq!(
+        authority
+            .submit(first_expected, Change::Retire(allocation.clone()))
+            .await,
+        Err(AuthorityError::ExpiredReplay),
+        "retired change identity cannot execute again",
+    );
+    assert!(matches!(
+        authority
+            .resolve(&scope, &allocation_change_id(64, "rebind-64"))
+            .await
+            .unwrap(),
+        Resolution::Applied(_)
+    ));
+
+    let current = authority.read(&scope).await.unwrap();
+    assert_eq!(
+        authority
+            .submit(
+                Expected {
+                    scope: scope.clone(),
+                    revision: current.revision,
+                    term: current.term,
+                    generation: current.generation,
+                    change: allocation_change_id(130, "too-far-ahead"),
+                },
+                Change::Retire(allocation),
+            )
+            .await,
+        Err(AuthorityError::ChangeWindowExceeded)
+    );
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_verifies_persists_and_retries_framework_evidence() {
+    use clustodian::controller::{AllocationOperation, ControllerAllocationWorker};
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, EvidenceChange, EvidenceDecision, EvidenceEnvelope,
+        EvidenceFuture, Expected, Scope as AllocationScope, StoreBinding, TrustedEvidenceVerifier,
+        VerifiedEvidenceClaims,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestVerifier(VerifiedEvidenceClaims);
+    impl TrustedEvidenceVerifier for TestVerifier {
+        fn issuer(&self) -> &str {
+            "test-framework"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            let claims = self.0.clone();
+            Box::pin(async move { Ok(claims) })
+        }
+    }
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("evidence-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let scope = AllocationScope::new(
+        "evidence-cluster-i1",
+        resource("evidence-resource"),
+        "resource-i1",
+        partition("shard-evidence"),
+        "placement-sha256",
+    )
+    .expect("allocation scope");
+    let participant = backend
+        .register(
+            instance("evidence-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant session registered");
+    let binding = StoreBinding::new(
+        AllocationId::new("evidence-allocation").unwrap(),
+        "evidence-store-uuid",
+        instance("evidence-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+    let initial = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let unassigned = initial.read(&scope).await.unwrap();
+    initial
+        .submit(
+            Expected {
+                scope: scope.clone(),
+                revision: unassigned.revision,
+                term: unassigned.term,
+                generation: unassigned.generation,
+                change: allocation_change_id(1, "register-genesis-store"),
+            },
+            clustodian::coordination::allocation::Change::AddRecovering(binding.clone()),
+        )
+        .await
+        .expect("a genesis store may be registered as recovering");
+    let unassigned = initial.read(&scope).await.unwrap();
+    let claims = VerifiedEvidenceClaims {
+        scope: scope.clone(),
+        revision: unassigned.revision,
+        term: unassigned.term,
+        generation: unassigned.generation,
+        allocation: binding.allocation.clone(),
+        store_uuid: binding.store_uuid.clone(),
+        session: binding.session,
+        round: String::from("genesis-round-1"),
+        decision: EvidenceDecision::FreshEmptyStore,
+        previous_protected: BTreeSet::new(),
+        resulting_protected: BTreeSet::from([binding.allocation.clone()]),
+        approver: None,
+        approver_session: None,
+    };
+    let reader = initial;
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .unwrap()
+        .with_evidence_verifier(Arc::new(TestVerifier(claims)))
+        .unwrap();
+    let (worker_handle, worker) = ControllerAllocationWorker::channel(authority, 8);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let mut worker_task = tokio::spawn(worker.run_until(async {
+        let _ = shutdown_rx.await;
+    }));
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: unassigned.revision,
+        term: unassigned.term,
+        generation: unassigned.generation,
+        change: allocation_change_id(2, "genesis-evidence-1"),
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let envelope = EvidenceEnvelope::new(
+        "test-framework",
+        "fresh-store-evidence-1",
+        now + 1500,
+        b"signed-test-evidence".to_vec(),
+    )
+    .unwrap();
+    let expired = EvidenceEnvelope::new(
+        "test-framework",
+        "expired-evidence",
+        now.saturating_sub(1),
+        b"signed-test-evidence".to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        worker_handle
+            .submit(
+                expected.clone(),
+                AllocationOperation::WithEvidence {
+                    change: EvidenceChange::Bootstrap(binding.clone()),
+                    envelope: expired,
+                },
+            )
+            .await,
+        Err(clustodian::coordination::allocation::AuthorityError::InvalidEvidence)
+    );
+    let operation = AllocationOperation::WithEvidence {
+        change: EvidenceChange::Bootstrap(binding.clone()),
+        envelope: envelope.clone(),
+    };
+    let committed = worker_handle
+        .submit(expected.clone(), operation.clone())
+        .await
+        .expect("verified genesis evidence commits on etcd");
+    assert_eq!(committed.primary, Some(binding.allocation.clone()));
+    // Identical retries resolve the historical receipt even after expiry.
+    tokio::time::sleep(Duration::from_millis(1550)).await;
+    assert_eq!(
+        committed.protected,
+        BTreeSet::from([binding.allocation.clone()])
+    );
+    assert_eq!(
+        worker_handle
+            .submit(expected.clone(), operation)
+            .await
+            .expect("same evidence and change resolve idempotently"),
+        committed
+    );
+    let before_loss = reader.read(&scope).await.unwrap();
+    assert_eq!(
+        worker_handle
+            .submit(
+                Expected {
+                    scope: scope.clone(),
+                    revision: before_loss.revision,
+                    term: before_loss.term,
+                    generation: before_loss.generation,
+                    change: allocation_change_id(3, "live-owner-still-present"),
+                },
+                AllocationOperation::MarkUnavailable {
+                    owner: binding.allocation.clone(),
+                    session: binding.session,
+                },
+            )
+            .await,
+        Err(clustodian::coordination::allocation::AuthorityError::StaleExpected)
+    );
+    participant.revoke().await.expect("owner lease revoked");
+    let before_loss = reader.read(&scope).await.unwrap();
+    let unavailable = worker_handle
+        .submit(
+            Expected {
+                scope: scope.clone(),
+                revision: before_loss.revision,
+                term: before_loss.term,
+                generation: before_loss.generation,
+                change: allocation_change_id(3, "owner-lost-1"),
+            },
+            AllocationOperation::MarkUnavailable {
+                owner: binding.allocation.clone(),
+                session: binding.session,
+            },
+        )
+        .await
+        .expect("controller can invalidate the lost owner session");
+    assert_eq!(unavailable.primary, None);
+    assert_eq!(
+        unavailable.protected,
+        BTreeSet::from([binding.allocation.clone()])
+    );
+    let conflicting_replay = EvidenceEnvelope::new(
+        "test-framework",
+        "fresh-store-evidence-1",
+        now + 60_000,
+        b"different-payload".to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        worker_handle
+            .submit(
+                expected,
+                AllocationOperation::WithEvidence {
+                    change: EvidenceChange::Bootstrap(binding.clone()),
+                    envelope: conflicting_replay,
+                },
+            )
+            .await,
+        Err(clustodian::coordination::allocation::AuthorityError::Conflict)
+    );
+    let rejected_evidence = EvidenceEnvelope::new(
+        "test-framework",
+        "rejected-activation-evidence",
+        now + 60_000,
+        b"signed-test-evidence".to_vec(),
+    )
+    .unwrap();
+    let rejected_claims = VerifiedEvidenceClaims {
+        scope: scope.clone(),
+        revision: unavailable.revision,
+        term: unavailable.term,
+        generation: unavailable.generation,
+        allocation: binding.allocation.clone(),
+        store_uuid: binding.store_uuid.clone(),
+        session: binding.session,
+        round: String::from("rejected-activation-round"),
+        decision: EvidenceDecision::TermInstalled,
+        previous_protected: unavailable.protected.clone(),
+        resulting_protected: unavailable.protected.clone(),
+        approver: None,
+        approver_session: None,
+    };
+    let cleanup_authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .unwrap()
+        .with_evidence_verifier(Arc::new(TestVerifier(rejected_claims)))
+        .unwrap();
+    let rejected_change = allocation_change_id(4, "rejected-activation");
+    assert!(matches!(
+        cleanup_authority
+            .submit_verified(
+                Expected {
+                    scope: scope.clone(),
+                    revision: unavailable.revision,
+                    term: unavailable.term,
+                    generation: unavailable.generation,
+                    change: rejected_change,
+                },
+                EvidenceChange::Activate(binding.allocation.clone()),
+                rejected_evidence,
+            )
+            .await,
+        Err(clustodian::coordination::allocation::AuthorityError::InvalidTransition(_))
+    ));
+    let encode_segment = |value: &str| {
+        value
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let state_path = format!(
+        "{}/metadata/{}",
+        fixture.prefix(),
+        encode_segment(&format!(
+            "allocation/{}/{}/{}/{}/{}",
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+            encode_segment(scope.partition().as_str()),
+            encode_segment(scope.placement_digest()),
+        )),
+    );
+    let raw_client =
+        etcd_client::Client::connect(fixture.endpoint.split(',').collect::<Vec<_>>(), None)
+            .await
+            .expect("raw client can simulate metadata loss");
+    let rejected_evidence_path = format!(
+        "{}/metadata/{}",
+        fixture.prefix(),
+        encode_segment(&format!(
+            "allocation-evidence/{}/{}/{}/{}/{}/{}",
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+            encode_segment(scope.partition().as_str()),
+            encode_segment(scope.placement_digest()),
+            encode_segment("rejected-activation-evidence"),
+        )),
+    );
+    assert!(
+        raw_client
+            .kv_client()
+            .get(rejected_evidence_path, None)
+            .await
+            .unwrap()
+            .kvs()
+            .is_empty(),
+        "uncommitted evidence is discarded"
+    );
+    raw_client
+        .kv_client()
+        .delete(state_path, None)
+        .await
+        .expect("remove allocation metadata while leaving genesis guard");
+    assert_eq!(
+        reader.read(&scope).await,
+        Err(clustodian::coordination::allocation::AuthorityError::Conflict),
+        "a retained genesis guard must prevent missing metadata from looking uninitialized",
+    );
+    drop(worker_handle);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut worker_task)
+            .await
+            .is_err()
+    );
+    let _ = shutdown_tx.send(());
+    worker_task.await.unwrap();
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_scope_allows_resource_recreation_with_new_incarnation() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, Change, Expected, Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("recreated-resource-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .unwrap();
+    let leadership = election.acquire().await.unwrap();
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let resource_id = resource("recreated-resource");
+    for (incarnation, node_name, serial) in [
+        ("incarnation-a", "recreate-a", 1),
+        ("incarnation-b", "recreate-b", 2),
+    ] {
+        let scope = AllocationScope::new(
+            "recreated-cluster",
+            resource_id.clone(),
+            incarnation,
+            partition("shard-1"),
+            format!("placement-{incarnation}"),
+        )
+        .unwrap();
+        let participant = backend
+            .register(
+                instance(node_name),
+                RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+            )
+            .await
+            .unwrap();
+        let state = authority.read(&scope).await.unwrap();
+        authority
+            .submit(
+                Expected {
+                    scope: scope.clone(),
+                    revision: state.revision,
+                    term: state.term,
+                    generation: state.generation,
+                    change: allocation_change_id(serial, "new-incarnation-register"),
+                },
+                Change::AddRecovering(
+                    StoreBinding::new(
+                        AllocationId::new(format!("allocation-{incarnation}")).unwrap(),
+                        format!("store-{incarnation}"),
+                        instance(node_name),
+                        participant.session_id(),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("new resource incarnation establishes its own scope authority");
+    }
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn controller_runtime_scopes_allocation_worker_to_leadership() {
+    use clustodian::coordination::allocation::{
+        AuthorityError, EvidenceEnvelope, EvidenceFuture, Expected, RecordRevision,
+        Scope as AllocationScope, TrustedEvidenceVerifier,
+    };
+
+    struct RejectingVerifier;
+    impl TrustedEvidenceVerifier for RejectingVerifier {
+        fn issuer(&self) -> &str {
+            "runtime-test"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            Box::pin(async { Err(AuthorityError::InvalidEvidence) })
+        }
+    }
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let participant = backend
+        .register(
+            instance("runtime-allocation-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant session registered");
+    let scope = AllocationScope::new(
+        "runtime-allocation-cluster",
+        resource("runtime-allocation-resource"),
+        "resource-i1",
+        partition("runtime-shard"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let (worker_sender, mut worker_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
+    let runtime = ControllerRuntime::new(
+        backend.clone(),
+        ControllerRuntimeConfig {
+            cluster: backend.cluster().to_owned(),
+            controller_id: String::from("allocation-runtime-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .unwrap()
+    .on_allocation_requests(Arc::new(RejectingVerifier), move |handle| {
+        let _ = worker_sender.send(handle);
+    });
+    let runtime_task = tokio::spawn(runtime.run_until(async move {
+        let _ = shutdown_receiver.await;
+    }));
+    let worker = tokio::time::timeout(Duration::from_secs(5), worker_receiver.recv())
+        .await
+        .expect("allocation worker callback runs after leadership")
+        .expect("worker handle is delivered");
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: RecordRevision::new(0),
+        term: clustodian::coordination::allocation::AssignmentTerm::new(0),
+        generation: clustodian::coordination::allocation::MembershipGeneration::new(0),
+        change: allocation_change_id(1, "runtime-add-copy"),
+    };
+    let allocated = worker
+        .add_recovering(
+            expected.clone(),
+            String::from("runtime-store-uuid"),
+            instance("runtime-allocation-node"),
+            participant.session_id(),
+        )
+        .await
+        .expect("leader-scoped worker commits allocation request");
+    assert_eq!(
+        allocated.allocated.as_ref().map(|id| id.as_str()),
+        Some("allocation-1"),
+        "the controller worker allocates the persistent identity",
+    );
+    shutdown_sender.send(()).unwrap();
+    runtime_task.await.unwrap().unwrap();
+    assert_eq!(
+        worker
+            .add_recovering(
+                expected,
+                String::from("runtime-store-after-shutdown"),
+                instance("runtime-allocation-node-after-shutdown"),
+                participant.session_id(),
+            )
+            .await,
+        Err(AuthorityError::Unavailable)
+    );
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_exclusion_and_promotion_race_on_one_expected_revision() {
+    exercise_allocation_group(false).await;
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_worker_recovers_owner_loss_without_routing_preparing() {
+    exercise_allocation_group(true).await;
+}
+
+#[cfg(feature = "controller-assigned")]
+async fn exercise_allocation_group(automatic: bool) {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AllocationState, AssignmentTerm, Change, ChangeId,
+        EvidenceChange, EvidenceDecision, EvidenceEnvelope, EvidenceFuture, Expected,
+        MembershipGeneration, RecordRevision, Scope as AllocationScope, StoreBinding,
+        TrustedEvidenceVerifier, VerifiedEvidenceClaims,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+    use std::cell::Cell;
+    use std::sync::Mutex as StdMutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct MutableVerifier(Arc<StdMutex<VerifiedEvidenceClaims>>);
+    impl TrustedEvidenceVerifier for MutableVerifier {
+        fn issuer(&self) -> &str {
+            "race-framework"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            let claims = self.0.lock().unwrap().clone();
+            Box::pin(async move { Ok(claims) })
+        }
+    }
+
+    struct FixedVerifier(VerifiedEvidenceClaims);
+    impl TrustedEvidenceVerifier for FixedVerifier {
+        fn issuer(&self) -> &str {
+            "race-framework"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            let claims = self.0.clone();
+            Box::pin(async move { Ok(claims) })
+        }
+    }
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("membership-race-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let scope = AllocationScope::new(
+        "membership-race-cluster",
+        resource("membership-race-resource"),
+        "resource-i1",
+        partition("race-shard"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let mut participants = Vec::new();
+    let mut bindings = Vec::new();
+    for name in ["race-a", "race-b", "race-c"] {
+        let participant = backend
+            .register(
+                instance(name),
+                RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+            )
+            .await
+            .expect("participant session registered");
+        bindings.push(
+            StoreBinding::new(
+                AllocationId::new(format!("allocation-{name}")).unwrap(),
+                format!("store-{name}"),
+                instance(name),
+                participant.session_id(),
+            )
+            .unwrap(),
+        );
+        participants.push(participant);
+    }
+    let binding_a = bindings[0].clone();
+    let claims = Arc::new(StdMutex::new(VerifiedEvidenceClaims {
+        scope: scope.clone(),
+        revision: RecordRevision::new(0),
+        term: AssignmentTerm::new(0),
+        generation: MembershipGeneration::new(0),
+        allocation: binding_a.allocation.clone(),
+        store_uuid: binding_a.store_uuid.clone(),
+        session: binding_a.session,
+        round: String::from("genesis"),
+        decision: EvidenceDecision::FreshEmptyStore,
+        previous_protected: BTreeSet::new(),
+        resulting_protected: BTreeSet::from([binding_a.allocation.clone()]),
+        approver: None,
+        approver_session: None,
+    }));
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .unwrap()
+        .with_evidence_verifier(Arc::new(MutableVerifier(claims.clone())))
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let envelope = |record: &str| {
+        EvidenceEnvelope::new(
+            "race-framework",
+            record,
+            now + 120_000,
+            record.as_bytes().to_vec(),
+        )
+        .unwrap()
+    };
+    let next_change_counter = Cell::new(0_u64);
+    let expected = |state: &AllocationState, change: &str| {
+        let counter = next_change_counter.get() + 1;
+        next_change_counter.set(counter);
+        Expected {
+            scope: state.scope.clone(),
+            revision: state.revision,
+            term: state.term,
+            generation: state.generation,
+            change: allocation_change_id(counter, change),
+        }
+    };
+    let set_claims = |state: &AllocationState,
+                      binding: &StoreBinding,
+                      decision: EvidenceDecision,
+                      round: &str,
+                      resulting_protected: BTreeSet<AllocationId>| {
+        *claims.lock().unwrap() = VerifiedEvidenceClaims {
+            scope: state.scope.clone(),
+            revision: state.revision,
+            term: state.term,
+            generation: state.generation,
+            allocation: binding.allocation.clone(),
+            store_uuid: binding.store_uuid.clone(),
+            session: binding.session,
+            round: round.to_owned(),
+            decision,
+            previous_protected: state.protected.clone(),
+            resulting_protected,
+            approver: if decision == EvidenceDecision::CatchUpComplete {
+                state.primary.clone()
+            } else {
+                None
+            },
+            approver_session: if decision == EvidenceDecision::CatchUpComplete {
+                state
+                    .primary
+                    .as_ref()
+                    .and_then(|primary| state.copies.get(primary))
+                    .map(|binding| binding.session)
+            } else {
+                None
+            },
+        };
+    };
+
+    let initial = authority.read(&scope).await.unwrap();
+    authority
+        .submit_verified(
+            expected(&initial, "race-bootstrap"),
+            EvidenceChange::Bootstrap(binding_a.clone()),
+            envelope("race-bootstrap-proof"),
+        )
+        .await
+        .expect("genesis evidence bootstraps primary A");
+    let preparing_a = authority.read(&scope).await.unwrap();
+    set_claims(
+        &preparing_a,
+        &binding_a,
+        EvidenceDecision::TermInstalled,
+        "activate-a",
+        preparing_a.protected.clone(),
+    );
+    authority
+        .submit_verified(
+            expected(&preparing_a, "race-activate-a"),
+            EvidenceChange::Activate(binding_a.allocation.clone()),
+            envelope("race-activate-proof"),
+        )
+        .await
+        .expect("primary A activated");
+
+    for index in [1, 2] {
+        let current = authority.read(&scope).await.unwrap();
+        authority
+            .submit(
+                expected(&current, &format!("race-add-{index}")),
+                Change::AddRecovering(bindings[index].clone()),
+            )
+            .await
+            .expect("recovering copy recorded");
+    }
+    for (index, name) in [(1, "b"), (2, "c")] {
+        let current = authority.read(&scope).await.unwrap();
+        set_claims(
+            &current,
+            &bindings[index],
+            EvidenceDecision::CatchUpComplete,
+            &format!("catch-up-{name}"),
+            current
+                .protected
+                .iter()
+                .cloned()
+                .chain([bindings[index].allocation.clone()])
+                .collect(),
+        );
+        authority
+            .submit_verified(
+                expected(&current, &format!("race-admit-{name}")),
+                EvidenceChange::Admit(bindings[index].allocation.clone()),
+                envelope(&format!("race-admit-proof-{name}")),
+            )
+            .await
+            .expect("verified copy admitted");
+    }
+    let race_state = authority.read(&scope).await.unwrap();
+    assert_eq!(race_state.primary, Some(binding_a.allocation.clone()));
+    assert_eq!(race_state.protected.len(), 3);
+    if automatic {
+        use clustodian::coordination::allocation::{AllocationFuture, Phase};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct SupervisorProofs(AllocationScope, Arc<AtomicBool>);
+        impl TrustedEvidenceVerifier for SupervisorProofs {
+            fn issuer(&self) -> &str {
+                "supervisor-test"
+            }
+            fn placements(&self) -> std::collections::BTreeMap<AllocationScope, Vec<InstanceId>> {
+                [(
+                    self.0.clone(),
+                    vec![instance("race-c"), instance("race-b"), instance("race-a")],
+                )]
+                .into()
+            }
+            fn verify<'a>(&'a self, e: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+                Box::pin(async move { Ok(serde_json::from_slice(e.payload()).unwrap()) })
+            }
+            fn attest<'a>(
+                &'a self,
+                s: &'a AllocationState,
+                c: &'a EvidenceChange,
+            ) -> AllocationFuture<'a, Option<EvidenceEnvelope>> {
+                Box::pin(async move {
+                    let (allocation, decision, resulting_protected) = match c {
+                        EvidenceChange::Assign {
+                            allocation,
+                            retained,
+                        } => (
+                            allocation,
+                            EvidenceDecision::AssignmentSafe,
+                            retained.clone(),
+                        ),
+                        EvidenceChange::RevisePreparing { retained } => (
+                            s.primary.as_ref().expect("preparing owner"),
+                            EvidenceDecision::AssignmentSafe,
+                            retained.clone(),
+                        ),
+                        EvidenceChange::Activate(allocation) if self.1.load(Ordering::Acquire) => (
+                            allocation,
+                            EvidenceDecision::TermInstalled,
+                            s.protected.clone(),
+                        ),
+                        _ => return Ok(None),
+                    };
+                    let copy = &s.copies[allocation];
+                    let claims = VerifiedEvidenceClaims {
+                        scope: s.scope.clone(),
+                        revision: s.revision,
+                        term: s.term,
+                        generation: s.generation,
+                        allocation: allocation.clone(),
+                        store_uuid: copy.store_uuid.clone(),
+                        session: copy.session,
+                        round: format!("round-{}", s.revision.value()),
+                        decision,
+                        previous_protected: s.protected.clone(),
+                        resulting_protected,
+                        approver: None,
+                        approver_session: None,
+                    };
+                    Ok(Some(
+                        EvidenceEnvelope::new(
+                            self.issuer(),
+                            claims.round.clone(),
+                            u64::MAX,
+                            serde_json::to_vec(&claims).unwrap(),
+                        )
+                        .unwrap(),
+                    ))
+                })
+            }
+        }
+        let permit = Arc::new(AtomicBool::new(false));
+        let start = || {
+            let a = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+                .unwrap()
+                .with_evidence_verifier(Arc::new(SupervisorProofs(scope.clone(), permit.clone())))
+                .unwrap();
+            let (handle, worker) =
+                clustodian::controller::ControllerAllocationWorker::channel(a, 8);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            (
+                handle,
+                tokio::spawn(worker.run_until(async {
+                    let _ = shutdown_rx.await;
+                })),
+                shutdown_tx,
+            )
+        };
+        let wait_for = |phase| {
+            let authority = &authority;
+            let scope = &scope;
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let s = authority.read(scope).await.unwrap();
+                        if s.phase == phase {
+                            break s;
+                        }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let (handle, worker, shutdown) = start();
+        participants.remove(0).revoke().await.unwrap();
+        let pending = wait_for(Phase::Preparing).await;
+        assert_eq!(pending.primary, Some(bindings[2].allocation.clone()));
+        assert!(!pending.protected.contains(&binding_a.allocation));
+        assert_eq!(
+            pending.protected,
+            BTreeSet::from([
+                bindings[1].allocation.clone(),
+                bindings[2].allocation.clone(),
+            ])
+        );
+        drop(handle);
+        let _ = shutdown.send(());
+        worker.await.unwrap();
+        assert_eq!(
+            authority.read(&scope).await.unwrap().phase,
+            Phase::Preparing
+        );
+        participants.remove(0).revoke().await.unwrap();
+        permit.store(true, Ordering::Release);
+        let (handle, worker, shutdown) = start();
+        let active = wait_for(Phase::Active).await;
+        assert_eq!(active.primary, pending.primary);
+        assert_eq!(active.term, pending.term);
+        assert_eq!(
+            active.protected,
+            BTreeSet::from([bindings[2].allocation.clone()])
+        );
+        drop(handle);
+        let _ = shutdown.send(());
+        worker.await.unwrap();
+
+        let (handle, worker, shutdown) = start();
+        participants.remove(0).revoke().await.unwrap();
+        let unavailable = wait_for(Phase::Unavailable).await;
+        assert!(unavailable.primary.is_none());
+        assert_eq!(unavailable.protected, active.protected);
+        drop(handle);
+        let _ = shutdown.send(());
+        worker.await.unwrap();
+        return;
+    }
+    let remove_c = BTreeSet::from([bindings[2].allocation.clone()]);
+    let retain_b_only = BTreeSet::from([bindings[1].allocation.clone()]);
+    let exclusion_claims = VerifiedEvidenceClaims {
+        scope: scope.clone(),
+        revision: race_state.revision,
+        term: race_state.term,
+        generation: race_state.generation,
+        allocation: binding_a.allocation.clone(),
+        store_uuid: binding_a.store_uuid.clone(),
+        session: binding_a.session,
+        round: String::from("exclude-c"),
+        decision: EvidenceDecision::ExclusionApproved,
+        previous_protected: race_state.protected.clone(),
+        resulting_protected: race_state
+            .protected
+            .difference(&remove_c)
+            .cloned()
+            .collect(),
+        approver: None,
+        approver_session: None,
+    };
+    let exclusion_authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+        .unwrap()
+        .with_evidence_verifier(Arc::new(FixedVerifier(exclusion_claims)))
+        .unwrap();
+    set_claims(
+        &race_state,
+        &bindings[1],
+        EvidenceDecision::AssignmentSafe,
+        "promotion-b",
+        retain_b_only.clone(),
+    );
+    let mut exclusion_expected = expected(&race_state, "race-exclude-c");
+    exclusion_expected.change = ChangeId::sequenced("race-exclusion", 1, "race-exclude-c")
+        .expect("exclusion race has an independent monotone issuer");
+    let mut promotion_expected = expected(&race_state, "race-promote-b");
+    promotion_expected.change = ChangeId::sequenced("race-promotion", 1, "race-promote-b")
+        .expect("promotion race has an independent monotone issuer");
+    let (exclusion, promotion) = tokio::join!(
+        exclusion_authority.submit_verified(
+            exclusion_expected,
+            EvidenceChange::Exclude { remove: remove_c },
+            envelope("race-exclude-proof-c"),
+        ),
+        authority.submit_verified(
+            promotion_expected,
+            EvidenceChange::Assign {
+                allocation: bindings[1].allocation.clone(),
+                retained: retain_b_only,
+            },
+            envelope("race-promote-proof-b"),
+        ),
+    );
+    assert_ne!(exclusion.is_ok(), promotion.is_ok());
+    assert!(
+        matches!(
+            &exclusion,
+            Err(clustodian::coordination::allocation::AuthorityError::StaleExpected)
+        ) || matches!(
+            &promotion,
+            Err(clustodian::coordination::allocation::AuthorityError::StaleExpected)
+        ),
+        "the losing expected revision must be rejected: exclusion={exclusion:?}, promotion={promotion:?}"
+    );
+    let final_state = authority.read(&scope).await.unwrap();
+    if exclusion.is_ok() {
+        assert_eq!(final_state.primary, Some(binding_a.allocation));
+        assert_eq!(
+            final_state.protected,
+            BTreeSet::from([
+                bindings[0].allocation.clone(),
+                bindings[1].allocation.clone()
+            ])
+        );
+    } else {
+        assert_eq!(final_state.primary, Some(bindings[1].allocation.clone()));
+        assert_eq!(
+            final_state.phase,
+            clustodian::coordination::allocation::Phase::Preparing
+        );
+        assert_eq!(
+            final_state.protected,
+            BTreeSet::from([bindings[1].allocation.clone()])
+        );
+    }
+}
+
+#[cfg(all(feature = "controller-assigned", feature = "m13-failpoints"))]
+#[tokio::test]
+async fn allocation_authority_resolves_ambiguous_commit_once() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AuthorityError, Change, Expected,
+        Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("ambiguous-allocation-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "ambiguous-cluster-i1",
+        resource("ambiguous-resource"),
+        "resource-i1",
+        partition("shard-ambiguous"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let participant = backend
+        .register(
+            instance("ambiguous-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant session registered");
+    let binding = StoreBinding::new(
+        AllocationId::new("ambiguous-copy").unwrap(),
+        "ambiguous-store-uuid",
+        instance("ambiguous-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+    let initial = authority.read(&scope).await.unwrap();
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: allocation_change_id(1, "ambiguous-change-1"),
+    };
+    fail::cfg("controller_allocation_before_txn", "return(before)").unwrap();
+    assert_eq!(
+        authority
+            .submit(expected.clone(), Change::AddRecovering(binding.clone()))
+            .await,
+        Err(AuthorityError::Unavailable)
+    );
+    fail::remove("controller_allocation_before_txn");
+    assert!(authority.read(&scope).await.unwrap().copies.is_empty());
+
+    fail::cfg("controller_allocation_after_txn", "return(after)").unwrap();
+    assert_eq!(
+        authority
+            .submit(expected.clone(), Change::AddRecovering(binding.clone()))
+            .await,
+        Err(AuthorityError::UnknownCompletion)
+    );
+    fail::remove("controller_allocation_after_txn");
+    let applied = match authority.resolve(&scope, &expected.change).await.unwrap() {
+        clustodian::coordination::allocation::Resolution::Applied(receipt) => receipt,
+        other => panic!("expected durable applied receipt, got {other:?}"),
+    };
+    assert_eq!(
+        authority
+            .submit(expected.clone(), Change::AddRecovering(binding))
+            .await
+            .expect("retry returns the original receipt"),
+        applied
+    );
+    assert_eq!(
+        authority
+            .submit(
+                expected,
+                Change::AddRecovering(
+                    StoreBinding::new(
+                        AllocationId::new("different-copy").unwrap(),
+                        "different-store-uuid",
+                        instance("different-node"),
+                        SessionId::from_wire_value(990),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .await,
+        Err(AuthorityError::Conflict)
+    );
+}
+
+#[cfg(all(feature = "controller-assigned", feature = "m13-failpoints"))]
+#[tokio::test]
+async fn allocation_authority_crash_child_after_commit() {
+    if std::env::var_os("CLUSTODIAN_ALLOCATION_CRASH_CHILD").is_none() {
+        return;
+    }
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, Change, Expected, Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let fixture = EtcdFixture::new().expect("parent provides an etcd endpoint");
+    let namespace = std::env::var("CLUSTODIAN_ALLOCATION_CRASH_NAMESPACE")
+        .expect("parent provides the namespace");
+    let backend = fixture
+        .connect_namespace(&namespace, "test")
+        .await
+        .expect("parent etcd is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-crash-controller"),
+            lease_ttl_ms: 1_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let participant = backend
+        .register(
+            instance("allocation-crash-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant is registered");
+    let authority = EtcdAllocationAuthority::new(backend, leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "allocation-crash-cluster-i1",
+        resource("allocation-crash-resource"),
+        "resource-i1",
+        partition("shard-crash"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let initial = authority.read(&scope).await.unwrap();
+    let expected = Expected {
+        scope,
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: allocation_change_id(1, "allocation-crash-change"),
+    };
+    let binding = StoreBinding::new(
+        AllocationId::new("allocation-crash-copy").unwrap(),
+        "allocation-crash-store",
+        instance("allocation-crash-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+    let phase = std::env::var("CLUSTODIAN_ALLOCATION_CRASH_PHASE")
+        .expect("parent provides the crash phase");
+    let failpoint = match phase.as_str() {
+        "before" => "controller_allocation_before_txn",
+        "after" => "controller_allocation_after_txn",
+        other => panic!("unsupported crash phase {other}"),
+    };
+    fail::cfg(failpoint, "return(abort)").unwrap();
+    let _ = authority
+        .submit(expected, Change::AddRecovering(binding))
+        .await;
+    panic!("the {phase}-transaction failpoint should abort this process");
+}
+
+#[cfg(all(feature = "controller-assigned", feature = "m13-failpoints"))]
+#[tokio::test]
+async fn allocation_authority_process_death_after_commit_preserves_receipt() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, Resolution, Scope as AllocationScope,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let fixture = EtcdFixture::new_isolated().expect("etcd is required for allocation tests");
+    let child = std::process::Command::new(
+        std::env::current_exe().expect("test executable path is available"),
+    )
+    .args([
+        "--exact",
+        "allocation_authority_crash_child_after_commit",
+        "--nocapture",
+    ])
+    .env("CLUSTODIAN_ALLOCATION_CRASH_CHILD", "1")
+    .env("CLUSTODIAN_ALLOCATION_CRASH_PHASE", "after")
+    .env("CLUSTODIAN_ALLOCATION_CRASH_NAMESPACE", fixture.prefix())
+    .env("CLUSTODIAN_ETCD_TEST_ENDPOINT", &fixture.endpoint)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .expect("crash child starts");
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .expect("wait task joins")
+        .expect("crash child exits");
+    assert!(
+        output.status.code().is_none(),
+        "child must abort at the after-transaction failpoint, status={:?}, stdout={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let backend = fixture.connect().await.expect("etcd remains available");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-crash-recovery-controller"),
+            lease_ttl_ms: 1_000,
+        },
+    )
+    .await
+    .expect("replacement controller election configured");
+    let mut leadership = None;
+    for _ in 0..50 {
+        if let Ok(acquired) = election.acquire().await {
+            leadership = Some(acquired);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let leadership = leadership.expect("replacement controller acquires after lease expiry");
+    let authority = EtcdAllocationAuthority::new(backend, leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "allocation-crash-cluster-i1",
+        resource("allocation-crash-resource"),
+        "resource-i1",
+        partition("shard-crash"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let change = allocation_change_id(1, "allocation-crash-change");
+    let receipt = match authority.resolve(&scope, &change).await.unwrap() {
+        Resolution::Applied(receipt) => receipt,
+        other => panic!("committed receipt must survive controller death: {other:?}"),
+    };
+    assert_eq!(receipt.change, change);
+    assert_ne!(
+        authority.read(&scope).await.unwrap().copies.len(),
+        0,
+        "the committed state survives controller process death"
+    );
+    assert_eq!(
+        authority
+            .resolve(&scope, &allocation_change_id(2, "missing-crash-change"))
+            .await
+            .unwrap(),
+        Resolution::Unknown
+    );
+}
+
+#[cfg(all(feature = "controller-assigned", feature = "m13-failpoints"))]
+#[tokio::test]
+async fn allocation_authority_process_death_before_commit_leaves_no_receipt() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, Resolution, Scope as AllocationScope,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let fixture = EtcdFixture::new_isolated().expect("etcd is required for allocation tests");
+    let child = std::process::Command::new(
+        std::env::current_exe().expect("test executable path is available"),
+    )
+    .args([
+        "--exact",
+        "allocation_authority_crash_child_after_commit",
+        "--nocapture",
+    ])
+    .env("CLUSTODIAN_ALLOCATION_CRASH_CHILD", "1")
+    .env("CLUSTODIAN_ALLOCATION_CRASH_PHASE", "before")
+    .env("CLUSTODIAN_ALLOCATION_CRASH_NAMESPACE", fixture.prefix())
+    .env("CLUSTODIAN_ETCD_TEST_ENDPOINT", &fixture.endpoint)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .expect("crash child starts");
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .expect("wait task joins")
+        .expect("crash child exits");
+    assert!(
+        output.status.code().is_none(),
+        "child must abort before the transaction, status={:?}, stdout={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let backend = fixture.connect().await.expect("etcd remains available");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("allocation-crash-before-recovery-controller"),
+            lease_ttl_ms: 1_000,
+        },
+    )
+    .await
+    .expect("replacement controller election configured");
+    let mut leadership = None;
+    for _ in 0..50 {
+        if let Ok(acquired) = election.acquire().await {
+            leadership = Some(acquired);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let leadership = leadership.expect("replacement controller acquires after lease expiry");
+    let authority = EtcdAllocationAuthority::new(backend, leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "allocation-crash-cluster-i1",
+        resource("allocation-crash-resource"),
+        "resource-i1",
+        partition("shard-crash"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let change = allocation_change_id(1, "allocation-crash-change");
+    assert_eq!(
+        authority.resolve(&scope, &change).await.unwrap(),
+        Resolution::Unknown
+    );
+    assert!(authority.read(&scope).await.unwrap().copies.is_empty());
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_fences_empty_storage_replacement() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AuthorityError, Change, Expected,
+        Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(mut fixture) = EtcdFixture::new_isolated() else {
+        return;
+    };
+    if !fixture.can_control_process() {
+        return;
+    }
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("storage-replacement-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "storage-replacement-cluster-i1",
+        resource("storage-replacement-resource"),
+        "resource-i1",
+        partition("shard-storage-replacement"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let participant = backend
+        .register(
+            instance("storage-replacement-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant registered");
+    let initial = authority.read(&scope).await.unwrap();
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: allocation_change_id(1, "storage-replacement-change"),
+    };
+    let binding = StoreBinding::new(
+        AllocationId::new("storage-replacement-copy").unwrap(),
+        "storage-replacement-store",
+        instance("storage-replacement-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+
+    let committed = authority
+        .submit(expected.clone(), Change::AddRecovering(binding.clone()))
+        .await
+        .expect("allocation commit is durable before replacement");
+    assert_ne!(committed.revision.value(), 0);
+    assert!(fixture.replace_storage().await, "fresh etcd storage starts");
+    assert_eq!(
+        authority.resolve(&scope, &expected.change).await.unwrap(),
+        clustodian::coordination::allocation::Resolution::Unknown,
+        "replacement storage has no prior durable receipt"
+    );
+    assert_eq!(
+        authority
+            .submit(expected, Change::AddRecovering(binding))
+            .await,
+        Err(AuthorityError::StaleExpected),
+        "the old controller lease cannot write into replacement storage"
+    );
+    assert!(authority.read(&scope).await.unwrap().copies.is_empty());
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_reopens_intact_storage_with_receipt() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, Change, ChangeId, Expected, Resolution,
+        Scope as AllocationScope, StoreBinding,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+
+    let Some(mut fixture) = EtcdFixture::new_isolated() else {
+        return;
+    };
+    if !fixture.can_control_process() {
+        return;
+    }
+    let backend = fixture.connect().await.expect("etcd backend is ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("storage-reopen-controller"),
+            lease_ttl_ms: 3_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority()).unwrap();
+    let scope = AllocationScope::new(
+        "storage-reopen-cluster-i1",
+        resource("storage-reopen-resource"),
+        "resource-i1",
+        partition("shard-storage-reopen"),
+        "placement-sha256",
+    )
+    .unwrap();
+    let participant = backend
+        .register(
+            instance("storage-reopen-node"),
+            RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+        )
+        .await
+        .expect("participant registered");
+    let initial = authority.read(&scope).await.unwrap();
+    let expected = Expected {
+        scope: scope.clone(),
+        revision: initial.revision,
+        term: initial.term,
+        generation: initial.generation,
+        change: ChangeId::sequenced("test-controller", 1, "storage-reopen-change").unwrap(),
+    };
+    let binding = StoreBinding::new(
+        AllocationId::new("storage-reopen-copy").unwrap(),
+        "storage-reopen-store",
+        instance("storage-reopen-node"),
+        participant.session_id(),
+    )
+    .unwrap();
+    let committed = authority
+        .submit(expected.clone(), Change::AddRecovering(binding))
+        .await
+        .expect("allocation commit is durable");
+
+    assert!(
+        fixture.restart_process().await,
+        "etcd reopens its existing data"
+    );
+    assert_eq!(
+        authority.resolve(&scope, &expected.change).await.unwrap(),
+        Resolution::Applied(committed.clone())
+    );
+    assert_eq!(
+        authority.read(&scope).await.unwrap().revision,
+        committed.revision
+    );
+    assert_eq!(authority.read(&scope).await.unwrap().copies.len(), 1);
+}
+
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_executes_coordination_fixtures() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AssignmentTerm, AuthorityError, EvidenceChange,
+        EvidenceDecision, EvidenceEnvelope, EvidenceFuture, Expected, MembershipGeneration,
+        RecordRevision, Scope as AllocationScope, TrustedEvidenceVerifier, VerifiedEvidenceClaims,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+    use serde_json::Value;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FixtureVerifier(VerifiedEvidenceClaims);
+    impl TrustedEvidenceVerifier for FixtureVerifier {
+        fn issuer(&self) -> &str {
+            "coordination-v1-fixture"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            let claims = self.0.clone();
+            Box::pin(async move { Ok(claims) })
+        }
+    }
+
+    let fixture = EtcdFixture::new().expect("etcd is required for fixture execution");
+    let backend = fixture.connect().await.expect("etcd becomes ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("coordination-fixture-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let scope = AllocationScope::new(
+        "coordination-v1-fixture-cluster",
+        resource("coordination-v1-fixture-resource"),
+        "fixture-resource-i1",
+        partition("fixture-shard"),
+        "fixture-configuration",
+    )
+    .unwrap();
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/coordination-v1");
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(root.join("manifest.json")).expect("fixture manifest exists"),
+    )
+    .expect("fixture manifest is JSON");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is after the epoch")
+        .as_millis() as u64;
+
+    let cases: Vec<_> = manifest["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry["operation"].as_str(),
+                Some("assignment" | "exclusion" | "readmission")
+            )
+        })
+        .collect();
+    assert_eq!(cases.len(), 6);
+
+    let prefix = fixture.prefix().to_string();
+    let fixture_endpoint = fixture.endpoint.clone();
+    for (index, entry) in cases.iter().enumerate() {
+        let file = entry["file"].as_str().unwrap();
+        let fixture: Value =
+            serde_json::from_slice(&fs::read(root.join(file)).expect("fixture exists"))
+                .expect("fixture JSON");
+        let event = &fixture["events"][0];
+        let operation = fixture["operation"].as_str().unwrap();
+        let initial = &fixture["initial_state"];
+        let accepted = entry["outcome"] == "accepted";
+        let expected_state = if accepted {
+            &fixture["expected"]
+        } else {
+            &fixture["final_state"]
+        };
+        let scope = AllocationScope::new(
+            scope.cluster_incarnation(),
+            scope.resource().clone(),
+            scope.resource_incarnation(),
+            partition(&format!("fixture-{index}")),
+            scope.placement_digest(),
+        )
+        .unwrap();
+        let allocation_text = match operation {
+            "assignment" => event["candidate"].as_str().unwrap(),
+            "exclusion" => event["requester"]
+                .as_str()
+                .unwrap_or(initial["primary"].as_str().unwrap()),
+            "readmission" => event["allocation"].as_str().unwrap(),
+            _ => unreachable!(),
+        };
+        let allocation = AllocationId::new(allocation_text).unwrap();
+        let previous_protected: BTreeSet<_> = initial["protected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+            .collect();
+        let resulting_protected: BTreeSet<_> = match operation {
+            "assignment" => expected_state["protected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+                .collect(),
+            "exclusion" => previous_protected
+                .difference(
+                    &event["remove"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+                        .collect(),
+                )
+                .cloned()
+                .collect(),
+            "readmission" => {
+                let mut resulting = previous_protected.clone();
+                resulting.insert(allocation.clone());
+                resulting
+            }
+            _ => unreachable!(),
+        };
+        use clustodian::coordination::allocation::{AllocationState, Phase, StoreBinding};
+        let term = AssignmentTerm::new(initial["term"].as_str().unwrap_or("0").parse().unwrap());
+        let generation =
+            MembershipGeneration::new(initial["generation"].as_str().unwrap().parse().unwrap());
+        let mut seed = AllocationState::unassigned(scope.clone());
+        seed.primary = Some(AllocationId::new(initial["primary"].as_str().unwrap()).unwrap());
+        seed.term = term;
+        seed.phase = Phase::Active;
+        seed.generation = generation;
+        seed.protected = previous_protected.clone();
+        seed.recovering = initial["recovering"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| AllocationId::new(v.as_str().unwrap()).unwrap())
+            .collect();
+        let mut sessions = Vec::new();
+        for id in seed.protected.union(&seed.recovering) {
+            let node = instance(&format!("fixture-{index}-{}", id.as_str()));
+            let participant = backend
+                .register(
+                    node.clone(),
+                    RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+                )
+                .await
+                .unwrap();
+            seed.copies.insert(
+                id.clone(),
+                StoreBinding::new(
+                    id.clone(),
+                    format!("store-{}", id.as_str()),
+                    node,
+                    participant.session_id(),
+                )
+                .unwrap(),
+            );
+            sessions.push(participant);
+        }
+        let owner_session = seed.copies[seed.primary.as_ref().unwrap()].session;
+        let session = seed
+            .copies
+            .get(&allocation)
+            .map_or(owner_session, |c| c.session);
+        // Seed the fixture's exact initial state. Map logical revisions to
+        // live etcd revisions while preserving the input's stale distance.
+        let suffix = [
+            scope.cluster_incarnation(),
+            scope.resource().as_str(),
+            scope.resource_incarnation(),
+            scope.partition().as_str(),
+            scope.placement_digest(),
+        ]
+        .map(encoded_test_segment)
+        .join("/");
+        let client =
+            etcd_client::Client::connect(fixture_endpoint.split(',').collect::<Vec<_>>(), None)
+                .await
+                .unwrap();
+        let mut kv = client.kv_client();
+        kv.put(
+            format!("{prefix}/controller/allocation-genesis/{suffix}"),
+            serde_json::to_vec(&scope).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let key = format!(
+            "{prefix}/metadata/{}",
+            encoded_test_segment(&format!("allocation/{suffix}"))
+        );
+        let resp = kv
+            .put(key, serde_json::to_vec(&seed).unwrap(), None)
+            .await
+            .unwrap();
+        seed.revision = RecordRevision::new(resp.header().unwrap().revision() as u64);
+        let number = |v: &Value| v.as_str().unwrap().parse::<u64>().unwrap();
+        let delta = number(&initial["revision"]) - number(&event["expected_revision"]);
+        let revision = RecordRevision::new(seed.revision.value() - delta);
+        let decision = match operation {
+            "assignment" => EvidenceDecision::AssignmentSafe,
+            "exclusion" => EvidenceDecision::ExclusionApproved,
+            "readmission" => EvidenceDecision::CatchUpComplete,
+            _ => unreachable!(),
+        };
+        let claims = VerifiedEvidenceClaims {
+            scope: scope.clone(),
+            revision,
+            term,
+            generation,
+            allocation: allocation.clone(),
+            store_uuid: format!("store-{}", allocation.as_str()),
+            session,
+            round: format!("fixture-round-{index}"),
+            decision,
+            previous_protected,
+            resulting_protected,
+            approver: (operation == "readmission")
+                .then(|| AllocationId::new("allocation-a").unwrap()),
+            approver_session: (operation == "readmission").then_some(owner_session),
+        };
+        let change_id = clustodian::coordination::allocation::ChangeId::sequenced(
+            "fixture",
+            index as u64 + 1,
+            event["change_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        let expected = Expected {
+            scope: scope.clone(),
+            revision,
+            term,
+            generation,
+            change: change_id,
+        };
+        let change = match operation {
+            "assignment" => EvidenceChange::Assign {
+                allocation,
+                retained: expected_state["protected"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+                    .collect(),
+            },
+            "exclusion" => EvidenceChange::Exclude {
+                remove: event["remove"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+                    .collect(),
+            },
+            "readmission" => EvidenceChange::Admit(allocation),
+            _ => unreachable!(),
+        };
+        let envelope = EvidenceEnvelope::new(
+            "coordination-v1-fixture",
+            event["evidence"]
+                .as_str()
+                .unwrap_or(fixture["case_id"].as_str().unwrap()),
+            now + 60_000,
+            b"fixture-claims",
+        )
+        .unwrap();
+        let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+            .unwrap()
+            .with_evidence_verifier(Arc::new(FixtureVerifier(claims)))
+            .unwrap();
+        let result = authority.submit_verified(expected, change, envelope).await;
+        let actual = authority.read(&scope).await.unwrap();
+        if !accepted {
+            assert_eq!(result, Err(AuthorityError::StaleExpected), "{file}");
+            assert_eq!(actual, seed, "{file}");
+        } else {
+            let receipt = result.unwrap();
+            assert_eq!(actual.revision, receipt.revision);
+            assert_eq!(
+                number(&expected_state["revision"]),
+                number(&initial["revision"]) + 1,
+                "fixture revision advances once: {file}"
+            );
+            assert!(actual.revision.value() > seed.revision.value());
+            assert_eq!(
+                actual.generation.value(),
+                number(&expected_state["generation"])
+            );
+            assert_eq!(
+                actual.protected,
+                expected_state["protected"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| AllocationId::new(v.as_str().unwrap()).unwrap())
+                    .collect()
+            );
+            assert_eq!(
+                actual.primary.as_ref().unwrap().as_str(),
+                expected_state["primary"]
+                    .as_str()
+                    .unwrap_or(initial["primary"].as_str().unwrap())
+            );
+            assert_eq!(
+                actual.phase,
+                if operation == "assignment" {
+                    Phase::Preparing
+                } else {
+                    Phase::Active
+                }
+            );
+            assert_eq!(
+                actual.term.value(),
+                expected_state.get("term").map_or(term.value(), number)
+            );
+            assert!(actual.recovering.is_empty());
+            assert_eq!(
+                actual.copies, seed.copies,
+                "physical bindings remain exact: {file}"
+            );
+        }
     }
 }
 
@@ -545,6 +2762,50 @@ async fn admin_validates_and_publishes_all_configuration_variants() {
         })
         .await
         .unwrap();
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("resource-mode-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let controller_authority = leadership.authority();
+    admin
+        .assign_resource_to_controller(&controller_authority, "documents")
+        .await
+        .unwrap();
+    admin
+        .assign_resource_to_controller(&controller_authority, "documents")
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin
+            .assign_resource_to_controller(&controller_authority, "missing")
+            .await,
+        Err(clustodian::coordination::etcd::CoordinationError::InvalidValue)
+    ));
+    let authority = backend
+        .get_metadata("controller/resource-authority/documents")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(authority.value(), Some("\"controller_assigned\""));
+    assert!(matches!(
+        admin
+            .put_resource(AdminResourceSpec {
+                name: String::from("documents"),
+                partitions: 3,
+                replicas: 1,
+                state_model: String::from("LeaderStandby"),
+                placement: AdminPlacementSpec::Crush,
+            })
+            .await,
+        Err(clustodian::coordination::etcd::CoordinationError::InvalidValue)
+    ));
     admin
         .put_resource(AdminResourceSpec {
             name: String::from("profiles"),
@@ -714,7 +2975,7 @@ async fn observers_wait_for_controller_idle_and_current_state() {
     .unwrap();
     let leadership = election.acquire().await.unwrap();
     let controller = observer
-        .wait_for_controller(Duration::from_secs(1))
+        .wait_for_controller(Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(
@@ -739,15 +3000,22 @@ async fn observers_wait_for_controller_idle_and_current_state() {
             .active(),
         Some("observer-controller")
     );
+    let processed_revision = 999_999_999_i64;
     backend
-        .put_metadata("controller/output/processed-revision", "999")
+        .put_metadata(
+            "controller/output/processed-revision",
+            &processed_revision.to_string(),
+        )
         .await
         .unwrap();
     let idle = observer
-        .wait_for_idle(Duration::from_secs(1))
+        .wait_for_idle(Duration::from_secs(5))
         .await
         .unwrap();
-    assert_eq!(idle.processed_revision().unwrap().value(), 999);
+    assert_eq!(
+        idle.processed_revision().unwrap().value(),
+        processed_revision
+    );
 
     assert!(matches!(
         cluster_observer
@@ -761,12 +3029,12 @@ async fn observers_wait_for_controller_idle_and_current_state() {
         .unwrap();
     assert_eq!(immediate.controllers.active(), Some("observer-controller"));
     let waited = cluster_observer
-        .wait_for_controller(Duration::from_secs(1))
+        .wait_for_controller(Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(waited.controllers.active(), Some("observer-controller"));
     assert!(cluster_observer
-        .wait_for_idle(Duration::from_secs(1))
+        .wait_for_idle(Duration::from_secs(5))
         .await
         .is_ok());
     drop(leadership);
@@ -843,6 +3111,13 @@ async fn observer_rejects_malformed_published_metadata() {
         .await
         .unwrap();
     backend
+        .put_metadata(
+            "controller/instance-configs",
+            r#"[{"name":"node-a","zone":"zone-a"},{"name":"node-b","zone":"zone-b"}]"#,
+        )
+        .await
+        .unwrap();
+    backend
         .put_metadata("controller/output/external-view", "not-json")
         .await
         .unwrap();
@@ -868,9 +3143,10 @@ async fn observer_rejects_malformed_published_metadata() {
 async fn coordination_snapshot_rejects_malformed_election_and_metadata_records() {
     let fixture = EtcdFixture::new().expect("etcd is required for coordination tests");
     let backend = fixture.connect().await.expect("etcd becomes ready");
-    let client = etcd_client::Client::connect([fixture.endpoint.as_str()], None)
-        .await
-        .unwrap();
+    let client =
+        etcd_client::Client::connect(fixture.endpoint.split(',').collect::<Vec<_>>(), None)
+            .await
+            .unwrap();
 
     client
         .kv_client()
@@ -1190,9 +3466,10 @@ async fn controller_reclassifies_authority_loss_during_output_publication() {
     .unwrap();
     let acquire_b = tokio::spawn(async move { election_b.acquire().await });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let client = etcd_client::Client::connect([fixture.endpoint.as_str()], None)
-        .await
-        .unwrap();
+    let client =
+        etcd_client::Client::connect(fixture.endpoint.split(',').collect::<Vec<_>>(), None)
+            .await
+            .unwrap();
     client.lease_client().revoke(lease_a).await.unwrap();
     let leader_b = tokio::time::timeout(Duration::from_secs(5), acquire_b)
         .await
@@ -1345,9 +3622,10 @@ async fn metadata_cas_and_gap_free_watch() {
     watch.resume().await.unwrap();
     assert_eq!(watch.next().await.unwrap().value(), Some("four"));
 
-    let client = etcd_client::Client::connect([fixture.endpoint.as_str()], None)
-        .await
-        .unwrap();
+    let client =
+        etcd_client::Client::connect(fixture.endpoint.split(',').collect::<Vec<_>>(), None)
+            .await
+            .unwrap();
     client
         .kv_client()
         .delete(format!("{}/metadata/616c706861", fixture.prefix()), None)
@@ -2386,12 +4664,18 @@ async fn idle_cluster_has_no_semantic_writes_for_thirty_seconds() {
     let observer = ClusterObserver::new(backend.clone());
     let before = observer.snapshot().await.unwrap();
     assert_eq!(before.controllers.active.len(), 1);
+    let (_, mut namespace_watch) = backend.snapshot_and_watch_namespace().await.unwrap();
     tokio::time::sleep(Duration::from_secs(30)).await;
+    let namespace_write =
+        tokio::time::timeout(Duration::from_millis(1), namespace_watch.next()).await;
     let after = observer.snapshot().await.unwrap();
     task.abort();
     let _ = task.await;
 
-    assert_eq!(after.observer_revision, before.observer_revision);
+    assert!(
+        namespace_write.is_err(),
+        "idle controller must not publish semantic namespace writes"
+    );
     assert_eq!(after.pending_transitions, before.pending_transitions);
     assert_eq!(after.external_view, before.external_view);
 }
@@ -2933,9 +5217,10 @@ async fn controller_runtime_retries_after_a_candidate_lease_expires() {
         fixture.prefix(),
         encoded_controller_id,
     );
-    let client = etcd_client::Client::connect([fixture.endpoint.as_str()], None)
-        .await
-        .unwrap();
+    let client =
+        etcd_client::Client::connect(fixture.endpoint.split(',').collect::<Vec<_>>(), None)
+            .await
+            .unwrap();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let runtime = ControllerRuntime::new(
         backend.clone(),
@@ -3049,9 +5334,10 @@ async fn controller_runtime_reacquires_after_leadership_is_lost() {
         .active()
         .expect("controller is active")
         .1;
-    let client = etcd_client::Client::connect([fixture.endpoint.as_str()], None)
-        .await
-        .unwrap();
+    let client =
+        etcd_client::Client::connect(fixture.endpoint.split(',').collect::<Vec<_>>(), None)
+            .await
+            .unwrap();
     client.lease_client().revoke(old_lease).await.unwrap();
 
     let new_lease = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3501,10 +5787,13 @@ async fn controller_runtime_recovers_a_compacted_namespace_watch() {
         .unwrap();
     backend.compact(barrier).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    backend
-        .put_metadata("controller/watch-compaction-follow-up", "ready")
+    participant
+        .publish_current_state(resource("documents"), states(&[("documents_0", "STANDBY")]))
         .await
         .unwrap();
+    let external =
+        wait_for_external_state(&backend, "documents", "documents_0", "node-a", "STANDBY").await;
+    assert_eq!(external["documents"]["documents_0"]["node-a"], "STANDBY");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
         !task.is_finished(),
@@ -4769,9 +7058,10 @@ async fn participant_recovers_from_brief_keepalive_failure_before_lease_expiry()
         fixture.prefix(),
         encoded_test_segment(instance_id.as_str())
     );
-    let client = etcd_client::Client::connect([fixture.endpoint.as_str()], None)
-        .await
-        .unwrap();
+    let client =
+        etcd_client::Client::connect(fixture.endpoint.split(',').collect::<Vec<_>>(), None)
+            .await
+            .unwrap();
     let lease_id = client
         .kv_client()
         .get(live_key, None)

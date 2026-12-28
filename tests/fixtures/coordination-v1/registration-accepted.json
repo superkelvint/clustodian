@@ -1,0 +1,1 @@
+{"version":"coordination-v1","case_id":"registration-accepted","operation":"registration","initial_state":{"scope":"scope-a","generation":"4","registered":false},"events":[{"type":"register","process":"node-a","session":"session-a","nonce":"attempt-a"}],"expected":{"outcome":"accepted","session":"session-a","generation":"5"},"final_state":{"registered":true,"generation":"5"}}

@@ -1,6 +1,7 @@
 //! Administrative writes for controller-consumed cluster metadata.
 
 use crate::coordination::etcd::{CoordinationError, EtcdCoordination};
+use crate::election::ControllerAuthority;
 use crate::model::{InstanceId, PartitionId, ResourceId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +10,7 @@ const ADMIN_CAS_RETRIES: usize = 32;
 
 const INSTANCE_CONFIGS_KEY: &str = "controller/instance-configs";
 const THROTTLES_KEY: &str = "controller/throttles";
+const RESOURCE_AUTHORITY_PREFIX: &str = "controller/resource-authority/";
 
 /// An instance configuration supplied to the controller.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +96,16 @@ pub struct ResourceSpec {
     pub replicas: usize,
     pub state_model: String,
     pub placement: PlacementSpec,
+}
+
+/// The control plane that owns placement and transition publication for a resource.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceAuthority {
+    /// The existing M10 planner owns placement and transition publication.
+    Planner,
+    /// The allocation coordinator owns placement and transition publication.
+    ControllerAssigned,
 }
 
 /// Writes normal controller metadata into a coordination namespace.
@@ -286,8 +298,49 @@ impl ClusterAdmin {
         {
             return Ok(());
         }
-        self.coordination.put_metadata(&key, &value).await?;
+        self.coordination
+            .put_planner_resource_metadata(&resource, &value)
+            .await?;
         Ok(())
+    }
+
+    /// Permanently transfer one configured resource to the allocation coordinator.
+    ///
+    /// An absent authority record means `Planner` for backwards compatibility. The
+    /// transfer is one-way so stale planner processes cannot regain publication
+    /// authority after a restart or metadata replay.
+    pub async fn assign_resource_to_controller(
+        &self,
+        authority: &ControllerAuthority,
+        resource: &str,
+    ) -> Result<(), CoordinationError> {
+        let resource =
+            ResourceId::new(resource.to_owned()).map_err(|_| CoordinationError::InvalidKey)?;
+        let config_key = format!("controller/resources/{}", resource.as_str());
+        if self.coordination.get_metadata(&config_key).await?.is_none() {
+            return Err(CoordinationError::InvalidValue);
+        }
+        let key = format!("{RESOURCE_AUTHORITY_PREFIX}{}", resource.as_str());
+        let value = serde_json::to_string(&ResourceAuthority::ControllerAssigned)
+            .map_err(|_| CoordinationError::InvalidValue)?;
+        let current = self.coordination.get_metadata(&key).await?;
+        match current {
+            Some(entry)
+                if entry
+                    .value()
+                    .and_then(|value| serde_json::from_str::<ResourceAuthority>(value).ok())
+                    == Some(ResourceAuthority::ControllerAssigned) =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(CoordinationError::InvalidValue),
+            None => {
+                self.coordination
+                    .put_controller_owned(authority, &key, value.into_bytes())
+                    .await?;
+                Ok(())
+            }
+        }
     }
 
     /// Resource deletion is intentionally disabled until tombstone lifecycle

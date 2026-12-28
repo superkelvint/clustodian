@@ -42,15 +42,22 @@ members = [
 resolver = "2"
 
 [features]
+default = ["etcd-runtime"]
+etcd-runtime = ["dep:etcd-client"]
+partition-election = []
+zookeeper = ["partition-election", "dep:zookeeper-client"]
+controller-assigned = ["etcd-runtime", "dep:sha2"]
 shuttle = ["dep:shuttle", "dep:shuttle-tokio", "shuttle-tokio/shuttle"]
 m13-failpoints = ["dep:fail", "fail/failpoints"]
 
 [dependencies]
-etcd-client = { version = "0.15.0", features = ["tls", "tls-roots"] }
+etcd-client = { version = "0.15.0", features = ["tls", "tls-roots"], optional = true }
+zookeeper-client = { version = "0.11.3", features = ["tokio"], optional = true }
+sha2 = { version = "0.10.9", optional = true }
 fail = { version = "0.5.1", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.53.1", features = ["rt", "signal", "sync", "time"] }
+tokio = { version = "1.53.1", features = ["macros", "rt", "signal", "sync", "time"] }
 shuttle-tokio = { version = "=0.1.0", optional = true, features = ["rt", "signal", "sync", "time"] }
 shuttle = { version = "0.9.3", optional = true }
 
@@ -59,3 +66,4 @@ clustodian-test-support = { path = "tools/clustodian-test-support" }
 rand_chacha = "0.9.0"
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
+sha2 = "0.10.9"

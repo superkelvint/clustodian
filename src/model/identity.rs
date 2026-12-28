@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// The kind of cluster-control identifier that failed validation.
@@ -43,7 +44,7 @@ fn validate(kind: IdentifierKind, value: String) -> Result<String, IdentifierErr
 }
 
 /// Stable identity of a participant in the cluster.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct InstanceId(String);
 
 impl InstanceId {
@@ -81,7 +82,7 @@ impl fmt::Display for InstanceId {
 }
 
 /// Stable identity of a partition in a resource.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct PartitionId(String);
 
 impl PartitionId {
@@ -119,7 +120,7 @@ impl fmt::Display for PartitionId {
 }
 
 /// Stable identity of a resource in the cluster.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ResourceId(String);
 
 impl ResourceId {
@@ -161,7 +162,7 @@ impl fmt::Display for ResourceId {
 /// Session IDs are allocated by the participant/session model. The underlying
 /// representation is intentionally not exposed as a ZooKeeper session ID or
 /// any other backend coordinate.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct SessionId(u64);
 
 impl SessionId {

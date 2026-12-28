@@ -28,6 +28,7 @@ use std::time::Duration;
 const INSTANCE_CONFIGS_KEY: &str = "controller/instance-configs";
 const THROTTLES_KEY: &str = "controller/throttles";
 const RESOURCE_PREFIX: &str = "controller/resources/";
+const RESOURCE_AUTHORITY_PREFIX: &str = "controller/resource-authority/";
 const EXTERNAL_OUTPUT_KEY: &str = "controller/output/external-view";
 const PENDING_OUTPUT_KEY: &str = "controller/output/pending-transitions";
 const PROCESSED_OUTPUT_KEY: &str = "controller/output/processed-revision";
@@ -571,6 +572,13 @@ struct ResourceRecord {
     placement: PlacementRecord,
 }
 
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum ResourceAuthorityRecord {
+    Planner,
+    ControllerAssigned,
+}
+
 #[derive(Debug, Deserialize)]
 struct PlacementRecord {
     kind: String,
@@ -880,6 +888,18 @@ fn resource_plans(
     live: &BTreeSet<InstanceId>,
 ) -> Result<Vec<ResourcePlan>, ControllerRuntimeError> {
     let mut plans = Vec::new();
+    let mut authorities = BTreeMap::new();
+    for (key, entry) in snapshot.metadata() {
+        let Some(name) = key.strip_prefix(RESOURCE_AUTHORITY_PREFIX) else {
+            continue;
+        };
+        ResourceId::new(name.to_owned())
+            .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
+        let authority: ResourceAuthorityRecord =
+            serde_json::from_str(entry.value().unwrap_or_default())
+                .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
+        authorities.insert(name.to_owned(), authority);
+    }
     for (key, entry) in snapshot.metadata() {
         let Some(name) = key.strip_prefix(RESOURCE_PREFIX) else {
             continue;
@@ -897,6 +917,9 @@ fn resource_plans(
                 "unsupported M10 state model {}",
                 record.state_model
             )));
+        }
+        if authorities.get(name) == Some(&ResourceAuthorityRecord::ControllerAssigned) {
+            continue;
         }
         let resource = ResourceId::new(record.name)
             .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
@@ -986,6 +1009,16 @@ fn resource_plans(
                 .build()
                 .map_err(|error| ControllerRuntimeError::message(error.to_string()))?,
         });
+    }
+    for name in authorities.keys() {
+        if !snapshot
+            .metadata()
+            .contains_key(&format!("{RESOURCE_PREFIX}{name}"))
+        {
+            return Err(ControllerRuntimeError::message(format!(
+                "resource authority record has no resource configuration: {name}"
+            )));
+        }
     }
     Ok(plans)
 }
@@ -1436,6 +1469,75 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(valid_throttles.len(), 3);
+    }
+
+    #[test]
+    fn controller_assigned_resource_is_excluded_from_m10_plans() {
+        let resource = r#"{"name":"objects","state_model":"LeaderStandby","placement":{"kind":"CRUSH","replicas":1,"partitions":["objects_0"]}}"#;
+        let planner_snapshot = snapshot(
+            &[
+                (
+                    "controller/instance-configs",
+                    r#"[{"name":"node-a","zone":"zone-a"}]"#,
+                ),
+                ("controller/resources/objects", resource),
+            ],
+            &["node-a"],
+            BTreeMap::new(),
+        );
+        let assigned_snapshot = snapshot(
+            &[
+                (
+                    "controller/instance-configs",
+                    r#"[{"name":"node-a","zone":"zone-a"}]"#,
+                ),
+                ("controller/resources/objects", resource),
+                (
+                    "controller/resource-authority/objects",
+                    r#""controller_assigned""#,
+                ),
+            ],
+            &["node-a"],
+            BTreeMap::new(),
+        );
+        let live = planner_snapshot
+            .participants()
+            .live_instances()
+            .keys()
+            .cloned()
+            .collect();
+        let configs = instance_configs(&planner_snapshot).unwrap();
+
+        assert_eq!(
+            resource_plans(&planner_snapshot, &configs, &live)
+                .unwrap()
+                .len(),
+            1,
+            "missing authority must preserve legacy planner ownership"
+        );
+        assert!(resource_plans(&assigned_snapshot, &configs, &live)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn malformed_or_orphaned_resource_authority_fails_closed() {
+        let malformed = snapshot(
+            &[("controller/resource-authority/objects", "not-json")],
+            &[],
+            BTreeMap::new(),
+        );
+        assert!(resource_plans(&malformed, &BTreeMap::new(), &BTreeSet::new()).is_err());
+
+        let orphaned = snapshot(
+            &[(
+                "controller/resource-authority/objects",
+                r#""controller_assigned""#,
+            )],
+            &[],
+            BTreeMap::new(),
+        );
+        assert!(resource_plans(&orphaned, &BTreeMap::new(), &BTreeSet::new()).is_err());
     }
 
     #[test]

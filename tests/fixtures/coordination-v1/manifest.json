@@ -1,0 +1,16 @@
+{
+  "version": "coordination-v1",
+  "domain_tag": "clustodian-coordination-fixture",
+  "cases": [
+    {"file":"registration-accepted.json","sha256":"3a6055c6063024d78ccd12900dc42cdb431d06da6099238b41d01a13c61af6bf","operation":"registration","outcome":"accepted"},
+    {"file":"registration-stale.json","sha256":"9a0d65535674a9a9c330e56044b1c35b5b9191e4e11656b80d10bed327b37c16","operation":"registration","outcome":"rejected"},
+    {"file":"claim-accepted.json","sha256":"7ea9a9803959ec354fcd856562081608648025d8f89e786aaf549f5e12bc251f","operation":"claim","outcome":"accepted"},
+    {"file":"claim-stale.json","sha256":"64bd08a7e29cf64abf24ce9121c8f52b2cfeab18427ef7adf92a44f891b3c504","operation":"claim","outcome":"rejected"},
+    {"file":"assignment-accepted.json","sha256":"a3d322730ba7f0241cf39eadf8fce68e10c575f16634f847379c60527ca9f9e6","operation":"assignment","outcome":"accepted"},
+    {"file":"assignment-stale.json","sha256":"e66920248515bf82d593048f36b80f9bc3fdf6d258a8539872bd8d1c604dbb0e","operation":"assignment","outcome":"rejected"},
+    {"file":"exclusion-accepted.json","sha256":"0330c696804483f5d0f594ec55e2d524b6216973e3b9e778e038f4fa302ca8ae","operation":"exclusion","outcome":"accepted"},
+    {"file":"exclusion-stale.json","sha256":"1df23d5f995fefbc834b2ca10db9711a53dfb20487e78ae20f84451d2cfb1167","operation":"exclusion","outcome":"rejected"},
+    {"file":"readmission-accepted.json","sha256":"431ceec7499bb17ee6a83488eba96828f34510887acdaf85016d342c79fb2bbb","operation":"readmission","outcome":"accepted"},
+    {"file":"readmission-stale.json","sha256":"be20312b2b8b09f3b20af814adefc1ffd1c345b19c9eaef729b0e6ffd898dc8f","operation":"readmission","outcome":"rejected"}
+  ]
+}
