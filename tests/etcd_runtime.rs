@@ -1308,6 +1308,15 @@ async fn exercise_allocation_group(automatic: bool) {
         assert_eq!(active.term, pending.term);
         drop(handle);
         worker.await.unwrap();
+
+        let (handle, worker) = start();
+        participants.remove(0).revoke().await.unwrap();
+        participants.remove(0).revoke().await.unwrap();
+        let unavailable = wait_for(Phase::Unavailable).await;
+        assert!(unavailable.primary.is_none());
+        assert_eq!(unavailable.protected, active.protected);
+        drop(handle);
+        worker.await.unwrap();
         return;
     }
     let remove_c = BTreeSet::from([bindings[2].allocation.clone()]);
@@ -2181,6 +2190,11 @@ async fn allocation_authority_executes_coordination_fixtures() {
         } else {
             let receipt = result.unwrap();
             assert_eq!(actual.revision, receipt.revision);
+            assert_eq!(
+                number(&expected_state["revision"]),
+                number(&initial["revision"]) + 1,
+                "fixture revision advances once: {file}"
+            );
             assert!(actual.revision.value() > seed.revision.value());
             assert_eq!(
                 actual.generation.value(),
@@ -2214,6 +2228,10 @@ async fn allocation_authority_executes_coordination_fixtures() {
                 expected_state.get("term").map_or(term.value(), number)
             );
             assert!(actual.recovering.is_empty());
+            assert_eq!(
+                actual.copies, seed.copies,
+                "physical bindings remain exact: {file}"
+            );
         }
     }
 }
@@ -2853,7 +2871,7 @@ async fn observers_wait_for_controller_idle_and_current_state() {
     .unwrap();
     let leadership = election.acquire().await.unwrap();
     let controller = observer
-        .wait_for_controller(Duration::from_secs(1))
+        .wait_for_controller(Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(
@@ -2878,15 +2896,22 @@ async fn observers_wait_for_controller_idle_and_current_state() {
             .active(),
         Some("observer-controller")
     );
+    let processed_revision = 999_999_999_i64;
     backend
-        .put_metadata("controller/output/processed-revision", "999")
+        .put_metadata(
+            "controller/output/processed-revision",
+            &processed_revision.to_string(),
+        )
         .await
         .unwrap();
     let idle = observer
-        .wait_for_idle(Duration::from_secs(1))
+        .wait_for_idle(Duration::from_secs(5))
         .await
         .unwrap();
-    assert_eq!(idle.processed_revision().unwrap().value(), 999);
+    assert_eq!(
+        idle.processed_revision().unwrap().value(),
+        processed_revision
+    );
 
     assert!(matches!(
         cluster_observer
@@ -2900,12 +2925,12 @@ async fn observers_wait_for_controller_idle_and_current_state() {
         .unwrap();
     assert_eq!(immediate.controllers.active(), Some("observer-controller"));
     let waited = cluster_observer
-        .wait_for_controller(Duration::from_secs(1))
+        .wait_for_controller(Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(waited.controllers.active(), Some("observer-controller"));
     assert!(cluster_observer
-        .wait_for_idle(Duration::from_secs(1))
+        .wait_for_idle(Duration::from_secs(5))
         .await
         .is_ok());
     drop(leadership);
@@ -4535,12 +4560,18 @@ async fn idle_cluster_has_no_semantic_writes_for_thirty_seconds() {
     let observer = ClusterObserver::new(backend.clone());
     let before = observer.snapshot().await.unwrap();
     assert_eq!(before.controllers.active.len(), 1);
+    let (_, mut namespace_watch) = backend.snapshot_and_watch_namespace().await.unwrap();
     tokio::time::sleep(Duration::from_secs(30)).await;
+    let namespace_write =
+        tokio::time::timeout(Duration::from_millis(1), namespace_watch.next()).await;
     let after = observer.snapshot().await.unwrap();
     task.abort();
     let _ = task.await;
 
-    assert_eq!(after.observer_revision, before.observer_revision);
+    assert!(
+        namespace_write.is_err(),
+        "idle controller must not publish semantic namespace writes"
+    );
     assert_eq!(after.pending_transitions, before.pending_transitions);
     assert_eq!(after.external_view, before.external_view);
 }

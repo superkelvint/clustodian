@@ -30,7 +30,8 @@
       "op": "kill_active_controller"
     },
     {
-      "op": "await_single_active_controller"
+      "op": "await_single_active_controller",
+      "require_different_term": true
     },
     {
       "op": "checkpoint",

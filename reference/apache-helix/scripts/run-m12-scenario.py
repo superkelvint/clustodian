@@ -63,7 +63,9 @@ class H:
    q=d/(r["name"]+".json");q.write_text(json.dumps(r));self.cmd("m12-probe","put-resource-json",q)
  def step(self,t):
   o=t["op"]
-  if o=="start_controllers":[self.startc(x) for x in t["controllers"]]
+  if o=="start_controllers":
+   [self.startc(x) for x in t["controllers"]]
+   self.wait(lambda:all(self.controller_visible(x) for x in t["controllers"]),"all controllers registered")
   elif o=="await_single_active_controller":self.one(self.active_before if t.get("require_different_term") else None)
   elif o=="start_participants":
    m={x["id"]:x for x in self.s["cluster"]["participants"]}

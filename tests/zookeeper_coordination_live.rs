@@ -559,3 +559,57 @@ async fn coordination_v1_registration_and_claim_fixtures_execute_live() {
         }
     }
 }
+
+/// An event may arrive after the observation but before the one-shot watch is
+/// installed. `changed` must resnapshot and observe the candidate change.
+#[tokio::test]
+#[ignore = "requires a disposable live ZooKeeper ensemble"]
+async fn zookeeper_changed_recovers_candidate_event_before_watch_registration() {
+    let endpoints = std::env::var("CLUSTODIAN_ZK_ENDPOINTS")
+        .expect("set CLUSTODIAN_ZK_ENDPOINTS to the disposable ZooKeeper ensemble");
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let connect = || {
+        ZookeeperCoordination::connect(
+            ZookeeperCoordinationConfig::new(
+                endpoints.clone(),
+                "/clustodian-live-lost-watch-v1",
+                "digest",
+                b"clustodian:secret".to_vec(),
+                Duration::from_secs(10),
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+        )
+    };
+    let observer = connect().await.unwrap();
+    let participant = connect().await.unwrap();
+    let scope = Scope::new(
+        format!("lost-watch-{suffix}"),
+        ResourceId::new("resource").unwrap(),
+        "resource-incarnation",
+        PartitionId::new("partition").unwrap(),
+        "fixture-configuration",
+    )
+    .unwrap();
+    let before = observer.observe(&scope).await.unwrap();
+    let registration = participant
+        .register(
+            Slot::new(scope.clone(), 0),
+            ProcessId::new("node-a").unwrap(),
+        )
+        .await
+        .unwrap();
+    participant
+        .join(&registration, JoinId::new("join-a").unwrap())
+        .await
+        .unwrap();
+
+    let invalidation = observer.changed(&before).await.unwrap();
+    assert!(invalidation.generation > 0);
+    let after = observer.observe(&scope).await.unwrap();
+    assert_eq!(after.election_order().len(), 1);
+    assert_eq!(after.election_order()[0].process.as_str(), "node-a");
+}

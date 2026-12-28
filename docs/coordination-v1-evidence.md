@@ -18,13 +18,13 @@ The fixtures are versioned under `tests/fixtures/coordination-v1/`.
 | C02 participant election, predecessor watches and uncertainty | `changed` watches candidate children, local-session predecessor nodes, epoch, guard and readiness, polls at one second, rebuilds watches and re-observes | Live two-partition election and predecessor invalidation passed on three-member ZooKeeper 3.9.3 | Partial: watch loss, stale callbacks and reconnect schedules are not all driven by tests |
 | C02 exact withdrawal and bounded obsolete witnesses | `withdraw` enumerates exact owned witness/candidate/claim/ready chain and propagates read failures. One join marker per registration and acquisition removes obsolete prior claim/readiness. | Normal withdrawal followed by readmission passed live; client session disconnect/reconnect test passed against a restarted member | Partial: transaction-limit and ambiguous withdrawal schedules remain unqualified |
 | C03 downstream SearchKernel boundary | No SearchKernel dependency or source change. Application evidence remains supplied through the trusted verifier port; data-plane correctness remains downstream. | No SearchKernel process or application integration was run | Separate downstream integration; incomplete |
-| C04 etcd, model, Helix and randomized regressions | Existing etcd/runtime tests, allocation state machine tests and randomized regression. Workspace suites and intact-storage reopen checks are recorded below. | Full 84-test etcd runtime suite passed on `fa931ca`; expanded 12-case × 40-step randomized test passed after the harness fix below. M10 frozen Apache Helix 2.0.1 differential passed all 10 controller scenarios against etcd 3.7.1. M11 stopped because Maven is unavailable. | Partial: full multi-member fault matrix and M11–M13 differential evidence remain |
-| C04 ZooKeeper fault schedules | Live provider tests in `tests/zookeeper_coordination_live.rs` and restart contract in `tests/zookeeper_client_contract.rs` | Three ZooKeeper 3.9.3 members on ports 21881–21883; fixture execution, replacement fencing, two-shard election, readiness, withdrawal, and one member restart/reconnect passed | Partial: lost replies, expiry, watch loss, stale callback and interrupted activation schedules remain |
+| C04 etcd, model, Helix and randomized regressions | Existing etcd/runtime tests, allocation state machine tests and randomized regression. Workspace suites and intact-storage reopen checks are recorded below. | Three-member etcd 3.7.1 runtime and 11 authority cases passed; expanded 12-case × 40-step randomized test passed. M10 passed 10 controller scenarios, M11 passed 12 participant scenarios against clean Apache Helix 2.0.1 + ZooKeeper, and M12 passed 8 election/fencing plus 3 end-to-end scenarios. | Partial: the Docker-backed M13 fault profile and remaining individual fault schedules are not qualified |
+| C04 ZooKeeper fault schedules | Live provider tests in `tests/zookeeper_coordination_live.rs`, `tests/zookeeper_client_contract.rs`, and the ignored reconnect regression in `src/coordination/zookeeper/mod.rs` | Three ZooKeeper 3.9.3 members on ports 21881–21883; fixture execution, replacement fencing, two-shard election, readiness, withdrawal, response-loss recovery, 50-round witness cleanup, member restart/reconnect, whole-ensemble expiry, no-quorum write rejection, candidate-event recovery, and client-process death before/after multi commit passed | Partial: stale-callback and storage-replacement schedules remain incomplete on ZooKeeper |
 | C05 exact protected-set evidence, replay and exclusion authority | Evidence binds previous/resulting protected sets, one-use evidence revision, approver identity/session, and controller-authorized operations in allocation authority. | Pure transition negative controls and etcd evidence/retry regression passed. Controller-assigned APIs expose no caller exclusion identity. | Partial: framework-specific authenticated evidence is an integration port, not SearchKernel qualification |
 | C05 replica admission, incarnation and identity lifecycle | Admission checks active primary approval and both sessions in the etcd transaction. Persistent genesis guard blocks accidental bootstrap after metadata loss. Bootstrap can consume only the exact registered recovering store with fresh-empty evidence; all other recovering copies remain unprotected. Authoritative allocation serial, retire/reuse rejection, unique physical-store binding, and intact-store `Rebind` are implemented. | etcd evidence and rebind regressions passed; provider-backed genesis recovery and state-machine fixture cases execute real transitions | Partial: multi-member replacement and interrupted activation schedules remain |
 | C05 bounded outcomes and retirement | Per-issuer monotone counters, bounded outcome window, persistent retirement watermark, expired replay errors, and evidence cleanup are implemented in `src/coordination/etcd/allocation.rs`. | Local and three-member etcd outcome-window, replay, evidence and retry checks passed in targeted runs | Partial: exhaustive controller-process death and storage replacement timelines are not covered |
-| C05 controller reconciliation and exclusive resource modes | `ClusterAdmin::assign_resource_to_controller` stores an immutable one-way authority mode. Planner config writes compare both the authority record and the standalone reservation. The controller allocation worker supervises configured fixed placements: it checks session liveness, fences a lost owner to `Unavailable`, selects the first live protected allocation in configured rank order, requires fresh assignment evidence, and retries activation of a live `Preparing` owner with fresh evidence. `BeginRecovery` explicitly moves a live excluded copy into recovery. | `allocation_worker_recovers_owner_loss_without_routing_preparing` passed on the branch inherited by `fa931ca`, exercising deterministic promotion, exclusion of a dead owner, `Preparing` across worker restart, and activation after fresh evidence became available. | Full controller process-death and all-candidate-unavailable schedules remain unqualified. |
-| C06 fixture semantics | `coordination_v1_allocation_fixtures_execute_real_transition_validation` applies allocation fixture cases to the pure validator. ZooKeeper registration/claim fixtures execute against the real provider. `allocation_authority_executes_coordination_fixtures` seeds each allocation fixture's declared state and sends accepted and rejected operations through `EtcdAllocationAuthority`. | The unified etcd fixture test passed on the branch inherited by `fa931ca`; it executes all six allocation cases and checks exact committed fields or unchanged initial state on rejection. Existing live ZooKeeper registration/claim evidence remains recorded below. | Other provider and fault schedules remain partial. |
+| C05 controller reconciliation and exclusive resource modes | `ClusterAdmin::assign_resource_to_controller` stores an immutable one-way authority mode. Planner config writes compare both the authority record and the standalone reservation. The controller allocation worker checks session liveness, fences a lost owner to `Unavailable`, selects the first live protected allocation in configured rank order, requires fresh assignment evidence, and retries activation of a live `Preparing` owner with fresh evidence. `BeginRecovery` explicitly moves a live excluded copy into recovery. | `allocation_worker_recovers_owner_loss_without_routing_preparing` passed on three-member etcd. M11 passed the interrupted-handler session-loss fixture after the runtime was changed to reconnect before draining old callbacks. | Deterministic reconciliation and the Helix interrupted-handler differential are covered; exhaustive controller crash and interrupted-evidence schedules remain partial. |
+| C06 fixture semantics | The pure validator, live ZooKeeper adapter, and etcd allocation authority run their corresponding coordination-v1 fixture cases. The etcd fixture executor seeds each allocation fixture's declared state and sends accepted and rejected operations through `EtcdAllocationAuthority`. | All four registration/claim cases passed against live ZooKeeper. All six assignment/exclusion/readmission cases passed against three-member etcd with exact protected sets, owner, term, generation, phase, recovering set, physical bindings, receipt revision, and unchanged rejected state. | Provider-backed semantics are asserted for all ten fixture cases. |
 | C06 adversarial acceptance and immutable handoff | Negative controls include stale generation, rejected protected-set change, self-approval, duplicate store binding, replay, stale registration and stale candidate. | Named tests listed below; this report records actual commands and backend versions | Incomplete: independent adversarial review and complete schedule matrix remain |
 
 ## Executed commands and results
@@ -58,8 +58,22 @@ PROTOC=/tmp/protoc/bin/protoc cargo test --test etcd_runtime \
   --features 'controller-assigned m13-failpoints' -- --test-threads=1
 ```
 
-The updated branch `fa931ca` passed the same etcd/runtime target with 84
-tests, including the unified fixture executor and supervised owner-loss test.
+The latest branch passed the complete etcd/runtime target with 84 tests on a
+three-member etcd 3.7.1 cluster. The test process used member 1 as its endpoint;
+the cluster quorum remained three members throughout the run:
+
+```bash
+CLUSTODIAN_ETCD_TEST_ENDPOINT=http://127.0.0.1:23971 \
+PROTOC=/tmp/protoc/bin/protoc cargo test -p clustodian --test etcd_runtime \
+  --features 'controller-assigned m13-failpoints' -- --test-threads=1
+```
+
+Result: 84 passed. The separate authority filter used all three endpoints and
+passed all 11 selected cases, including process death before and after commit,
+ambiguous completion, allocation fixtures, and exclusion/promotion concurrency.
+Storage replacement and intact-storage reopen use `EtcdFixture` process control,
+so they were run separately against disposable local etcd processes and each
+passed.
 
 The randomized smoke test exposed a harness defect under the expanded workload:
 seed 1 failed at step 15 because the generated SEMI_AUTO preference list kept
@@ -80,6 +94,39 @@ PROTOC=/tmp/protoc/bin/protoc cargo test -p clustodian \
 Both passed after the change. This records fail-before/fix-after evidence for
 the randomized invariant harness defect; it does not establish that every
 coordination defect has an equivalent regression history.
+
+Multi-member qualification also exposed two fixture/integration test defects.
+The etcd fixture assertion initially assumed a verified operation advanced the
+MVCC revision by exactly one. It failed against three-member etcd because the
+durable evidence record and allocation receipt are separate writes. The test
+now checks the fixture's logical one-step revision and that the provider
+revision advanced, while still checking every resulting semantic field. The
+corrected fixture test passed live.
+
+The observer integration test used a fixed processed revision of `999`, below
+the live cluster revision, and compared the entire etcd cluster's global
+revision during a namespace idle test. The former timed out and the latter
+reported unrelated namespace writes. The test now uses a high explicit
+processed revision and watches only its own namespace for semantic events. Both
+observer tests passed individually and the full 84-test etcd runtime target
+passed after these corrections.
+
+The M11 differential exposed a participant recovery deadlock before the fix:
+when a handler was blocked, the runtime drained that handler before registering
+its replacement session, while the fixture waited for replacement registration
+before releasing the handler. M11 scenario
+`08-session-loss-fences-inflight-completion` timed out at 120 seconds before
+the change. The runtime now reconnects while retaining the old worker in its
+JoinSet; the worker's completion remains fenced by its original session ID.
+The same scenario and the complete 12-scenario M11 suite then passed.
+
+M12 exposed a scenario-driver defect before the fix: its failover step waited
+for any active controller, so it could checkpoint the old active controller
+before lease expiry and falsely report that the restarted process preempted a
+successor. The scenario now requires a different active controller after the
+kill, and startup waits for every configured controller to become visible
+before fault injection. The isolated scenario passed, followed by the full
+M12 suite (8 election/fencing scenarios and 3 end-to-end scenarios).
 
 One default workspace attempt hit a transient object-store recovery convergence
 timeout under workspace parallelism. The object-store test passed alone, and a
@@ -117,40 +164,58 @@ CLUSTODIAN_ZK_FAULT_PID_FILE=/tmp/clustodian-zk/member-1/pid \
 ```
 
 Result: 1 passed. This schedule covers one member restart, client session
-invalidation and reconnect. It does not stand in for the remaining C04/C06
-fault schedules.
+invalidation and reconnect. It also reads back a persistent multi-write and
+the same session-owned ephemeral node after reconnect. A second ignored client
+contract stops all three members beyond the session timeout, restarts them with
+their existing data, and verifies the old session expires and its ephemeral
+node is removed; both client contract tests passed together (2 passed).
 
-An etcd 3.7.1 three-member ensemble was available on client ports 23871–23873.
-The following run used port 23871 as the client endpoint while the server still
-had all three members:
+The ignored ZooKeeper reconnect regression injects a lost reply after real
+registration, join, claim, ready, and withdrawal transactions. It also runs 50
+claim/readiness rounds to check obsolete witness cleanup, stale grant fencing,
+and bounded retained nodes:
 
 ```bash
-CLUSTODIAN_ETCD_TEST_ENDPOINT=http://127.0.0.1:23871 \
+CLUSTODIAN_ZK_ENDPOINTS=127.0.0.1:21881,127.0.0.1:21882,127.0.0.1:21883 \
+PROTOC=/tmp/protoc/bin/protoc cargo test -p clustodian --lib \
+  --no-default-features --features zookeeper \
+  coordination::zookeeper::reconnect_tests::surviving_session_retires_old_generation_without_reusing_its_grant \
+  -- --ignored --exact --nocapture
+```
+
+Result: 1 passed against the three-member ensemble. The 50-round schedule took
+225.39 seconds.
+
+The final ZooKeeper additions passed against the restored three-member
+ensemble: `changed` recovered a candidate event before waiting began, and the
+expiry schedule attempted a write while all members were stopped, verified it
+could not report success, then verified the marker was absent after quorum
+restoration. The client contract target passed 2 tests in 18.10 seconds; the
+lost-watch target passed in 8.51 seconds.
+
+The expanded client contract target passed all 4 ignored tests in 15.82
+seconds. Its process-death test kills a child client while a multi is staged
+but not committed, then kills another child immediately after its multi commit
+returns. The first marker is absent and the second marker is durable in the
+parent session.
+
+An etcd 3.7.1 three-member ensemble was available on client ports 23971–23973.
+The full target above used port 23971; this targeted run passed all three
+client endpoints to the authority tests:
+
+```bash
+CLUSTODIAN_ETCD_TEST_ENDPOINT=http://127.0.0.1:23971,http://127.0.0.1:23972,http://127.0.0.1:23973 \
 PROTOC=/tmp/protoc/bin/protoc \
   cargo test --test etcd_runtime --features 'controller-assigned m13-failpoints' \
   allocation_authority_ -- --test-threads=1 --nocapture
 ```
 
-Result: 6 passed. This filtered run skipped the process-death child cases and
-the storage reopen/replacement cases, which were exercised by the local etcd
-runtime suite. It reached exact retry/fencing, ambiguous commit resolution,
-bounded outcomes, and evidence persistence/retry on the three-member ensemble.
-The separate exclusion/promotion race passed separately on the same ensemble:
-
-```bash
-CLUSTODIAN_ETCD_TEST_ENDPOINT=http://127.0.0.1:23871 \
-PROTOC=/tmp/protoc/bin/protoc \
-  cargo test --test etcd_runtime --features 'controller-assigned m13-failpoints' \
-  allocation_exclusion_and_promotion_race_on_one_expected_revision -- --exact --nocapture
-```
-
-Result: 1 passed. Exhaustive external-ensemble race and fault schedules remain
-open.
-
-The accepted allocation fixture executor and supervised owner-loss test also
-passed against this three-member ensemble. The complete runtime target was run
-locally with its disposable etcd process and passed all 84 tests, including
-process-death and storage replacement cases.
+Result: 11 passed. The storage reopen/replacement tests return early for an
+externally managed endpoint; the two storage process-control cases were run
+separately as noted above. The fixture executor asserts exact resulting fields
+and exact unchanged initial state on rejected requests. The supervised
+owner-loss test additionally reaches `Unavailable` after every protected copy
+session expires.
 
 Additional local etcd 3.7.1 process tests passed after the remote branch
 advanced:
@@ -173,18 +238,19 @@ and no-default workspace suite on the rebased branch.
 
 ## Remaining acceptance blockers
 
-- Re-run formatting, isolated feature checks, workspace tests, the complete etcd runtime suite, and live ZooKeeper schedules on the final qualified commit. These gates passed on `fa931ca`; remaining live multi-member schedules are listed below.
-- Execute every upstream C04/C06 fault schedule against disposable multi-member
-  ZooKeeper and etcd, including ambiguous replies, process death around commit,
-  expiry, watch loss, stale callbacks, storage replacement, concurrency and
-  interrupted activation.
-- Complete deterministic/provider semantic assertions for all remaining fixture
-  cases and backend-specific schedules.
-- Preserve explicit fail-before/fix-after regression evidence for every listed
-  defect; this worktree has added negative controls, but it does not establish
-  that every regression was first observed failing before its corresponding fix.
-- Finish the remaining live etcd matrix, Helix differential evidence and an
-  independent adversarial review against the full specification.
+- Re-run the required gates after recording the final evidence commit. Formatting,
+  Clippy, no-default workspace tests, all-features workspace tests, the full
+  three-member etcd runtime target, and recorded live ZooKeeper schedules
+  passed on this worktree.
+- Run the Docker-backed M13 etcd chaos profile. Docker is installed but its
+  daemon/socket is unavailable in this environment; M10, M11, M12, and the
+  three-member etcd runtime/authority schedules passed.
+- Obtain an independent adversarial review against the full specification and
+  record fail-before/fix-after evidence for every defect in the complete fault
+  matrix. This run records observed pre-fix failures for the randomized
+  invariant, etcd/observer harness, M11 participant recovery, and M12 scenario
+  driver; passing schedules without an observed pre-fix failure are not
+  represented as product defects.
 - Record the final immutable revision and fixture digest after qualification.
 
 The implementation and PR remain **incomplete** until these items pass. No
