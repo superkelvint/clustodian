@@ -233,7 +233,7 @@ Add the published crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-clustodian = "0.1.0"
+clustodian = "0.2.0"
 ```
 
 

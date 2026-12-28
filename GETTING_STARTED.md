@@ -37,7 +37,7 @@ This is the easiest way to see the complete runtime before writing any integrati
 
 ```toml
 [dependencies]
-clustodian = "0.1.0"
+clustodian = "0.2.0"
 ```
 
 The distributed runtime also needs a running etcd. For local development, Clustodian defaults to:
