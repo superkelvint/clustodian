@@ -172,7 +172,7 @@ impl ControllerAllocationWorker {
         tokio::select! {
             _ = shutdown => {},
             _ = supervise(&self.authority) => {},
-            _ = Self::process_requests(&self.authority,&mut self.requests) => {},
+            _ = Self::process_requests(&self.authority, &mut self.requests) => {},
         }
     }
 
