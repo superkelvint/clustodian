@@ -146,7 +146,7 @@ impl WatchEvent {
     }
 }
 
-pub(crate) fn is_lease_backed_delete(event: &WatchEvent) -> bool {
+pub fn is_lease_backed_delete(event: &WatchEvent) -> bool {
     event.kind == WatchEventKind::Delete
         && (event.key.starts_with("live/") || event.key.starts_with("current-state/"))
 }

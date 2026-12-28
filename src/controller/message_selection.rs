@@ -441,6 +441,37 @@ mod tests {
     }
 
     #[test]
+    fn selects_helix_error_reset_for_a_replica_removed_from_placement() {
+        let ideal = single_replica_ideal();
+        let removed = partition("p-removed");
+        let current = {
+            let mut builder = CurrentState::builder();
+            builder
+                .set_state(removed.clone(), instance("node-a"), state("ERROR"))
+                .unwrap();
+            builder.build()
+        };
+        let candidate = TransitionRequest::new(
+            resource(),
+            removed,
+            instance("node-a"),
+            state("ERROR"),
+            state("DROPPED"),
+        );
+        let selected = select_transitions(
+            &resource(),
+            &ideal,
+            &current,
+            &BTreeSet::from([instance("node-a")]),
+            std::slice::from_ref(&candidate),
+            &[],
+            &leader_standby(),
+        )
+        .unwrap();
+        assert_eq!(selected, vec![candidate]);
+    }
+
+    #[test]
     fn demotion_priority_precedes_promotion_and_partitions_are_independent() {
         let ideal = ideal(&["p0", "p1"]);
         let demotion = candidate("p0", "node-a", "LEADER", "STANDBY");

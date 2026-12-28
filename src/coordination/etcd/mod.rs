@@ -260,7 +260,7 @@ impl EtcdConnectionOptions {
 
 pub use metadata::{CasResult, MetadataEntry};
 pub use session::{EtcdParticipantSession, RegistrationOptions};
-pub(crate) use watch::is_lease_backed_delete;
+pub use watch::is_lease_backed_delete;
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) use watch::WatchCursor;
 pub use watch::{

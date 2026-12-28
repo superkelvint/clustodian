@@ -143,7 +143,10 @@ pub struct ClusterSnapshot {
 }
 
 impl ClusterSnapshot {
-    fn with_authoritative_floor(mut self, floor: ObserverRevision) -> Self {
+    /// Raise the authoritative watermark for lease-backed deletes observed by
+    /// a watch. etcd removes lease keys without retaining a key revision, so
+    /// consumers that process the delete event can supply its MVCC revision.
+    pub fn with_authoritative_floor(mut self, floor: ObserverRevision) -> Self {
         self.authoritative_revision = self.authoritative_revision.max(floor);
         self
     }

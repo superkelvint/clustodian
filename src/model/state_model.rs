@@ -94,6 +94,20 @@ impl StateModelDefinition {
         self.next_states
             .get(from)
             .and_then(|targets| targets.get(to))
+            .or_else(|| {
+                // Helix-defined ERROR is not part of an application's state
+                // priority list. Helix still resets it to the model's initial
+                // state, or drops it when the desired state is DROPPED.
+                if from.as_str() == "ERROR" && to == &self.initial_state {
+                    Some(&self.initial_state)
+                } else if from.as_str() == "ERROR" && to.as_str() == "DROPPED" {
+                    self.states_by_priority
+                        .iter()
+                        .find(|state| state.as_str() == "DROPPED")
+                } else {
+                    None
+                }
+            })
     }
 
     /// Return the first state Helix uses when moving from `from` toward `to`.

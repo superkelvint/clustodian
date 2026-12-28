@@ -81,7 +81,8 @@ class H:
   elif o=="pause_active_controller_until_lease_expires":i=self.active();assert i;self.active_before=i;os.kill(self.c[i].pid,signal.SIGSTOP);self.one(i);self.ev.append({"kind":"lease_loss","new_controller_elected":True,"old_controller_fenced":True})
   elif o=="resume_stale_controller":
    if self.active_before and self.c[self.active_before].poll() is None:os.kill(self.c[self.active_before].pid,signal.SIGCONT);time.sleep(.2)
-  elif o=="restart_last_killed_controller":self.startc(self.dead[-1])
+  elif o=="restart_last_killed_controller":
+   i=self.dead[-1];self.startc(i);self.wait(lambda:self.controller_visible(i),i+" rejoined")
   elif o=="restart_one_standby_controller":i=self.snap()["controllers"]["standby"][0];self.stop(self.c[i]);self.startc(i)
   elif o=="assert_active_controller_unchanged":
    cur=self.active()

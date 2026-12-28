@@ -47,4 +47,18 @@ mod tests {
             Some(StateCardinality::ReplicaCount)
         );
     }
+
+    #[test]
+    fn helix_error_state_resets_to_initial_or_dropped() {
+        let model = leader_standby();
+        let error = State::new("ERROR").expect("valid state");
+        let offline = State::new("OFFLINE").expect("valid state");
+        let dropped = State::new("DROPPED").expect("valid state");
+        assert_eq!(model.next_state_toward(&error, &offline), Some(&offline));
+        assert_eq!(model.next_state_toward(&error, &dropped), Some(&dropped));
+        assert_eq!(
+            model.next_state_toward(&error, &State::new("LEADER").unwrap()),
+            None
+        );
+    }
 }

@@ -18,7 +18,7 @@ The fixtures are versioned under `tests/fixtures/coordination-v1/`.
 | C02 participant election, predecessor watches and uncertainty | `changed` watches candidate children, local-session predecessor nodes, epoch, guard and readiness, polls at one second, rebuilds watches and re-observes | Live two-partition election and predecessor invalidation passed on three-member ZooKeeper 3.9.3 | Partial: watch loss, stale callbacks and reconnect schedules are not all driven by tests |
 | C02 exact withdrawal and bounded obsolete witnesses | `withdraw` enumerates exact owned witness/candidate/claim/ready chain and propagates read failures. One join marker per registration and acquisition removes obsolete prior claim/readiness. | Normal withdrawal followed by readmission passed live; client session disconnect/reconnect test passed against a restarted member | Partial: transaction-limit and ambiguous withdrawal schedules remain unqualified |
 | C03 downstream SearchKernel boundary | No SearchKernel dependency or source change. Application evidence remains supplied through the trusted verifier port; data-plane correctness remains downstream. | No SearchKernel process or application integration was run | Separate downstream integration; incomplete |
-| C04 etcd, model, Helix and randomized regressions | Existing etcd/runtime tests, allocation state machine tests and randomized regression. Workspace suites and intact-storage reopen checks are recorded below. | Three-member etcd 3.7.1 runtime and 11 authority cases passed; expanded 12-case × 40-step randomized test passed. M10 passed 10 controller scenarios, M11 passed 12 participant scenarios against clean Apache Helix 2.0.1 + ZooKeeper, and M12 passed 8 election/fencing plus 3 end-to-end scenarios. | Partial: the Docker-backed M13 fault profile and remaining individual fault schedules are not qualified |
+| C04 etcd, model, Helix and randomized regressions | Existing etcd/runtime tests, allocation state machine tests and randomized regression. Workspace suites and intact-storage reopen checks are recorded below. | Three-member etcd 3.7.1 runtime and 11 authority cases passed; expanded 12-case × 40-step randomized test passed. M10 passed 10 controller scenarios, M11 passed 12 participant scenarios against clean Apache Helix 2.0.1 + ZooKeeper, and M12 passed 8 election/fencing plus 3 end-to-end scenarios. | Partial: the M13 local crash profile exposes callback-panic recovery that does not converge; the full fault matrix remains unqualified |
 | C04 ZooKeeper fault schedules | Live provider tests in `tests/zookeeper_coordination_live.rs`, `tests/zookeeper_client_contract.rs`, and the ignored reconnect regression in `src/coordination/zookeeper/mod.rs` | Three ZooKeeper 3.9.3 members on ports 21881–21883; fixture execution, replacement fencing, two-shard election, readiness, withdrawal, response-loss recovery, 50-round witness cleanup, member restart/reconnect, whole-ensemble expiry, no-quorum write rejection, candidate-event recovery, and client-process death before/after multi commit passed | Partial: stale-callback and storage-replacement schedules remain incomplete on ZooKeeper |
 | C05 exact protected-set evidence, replay and exclusion authority | Evidence binds previous/resulting protected sets, one-use evidence revision, approver identity/session, and controller-authorized operations in allocation authority. | Pure transition negative controls and etcd evidence/retry regression passed. Controller-assigned APIs expose no caller exclusion identity. | Partial: framework-specific authenticated evidence is an integration port, not SearchKernel qualification |
 | C05 replica admission, incarnation and identity lifecycle | Admission checks active primary approval and both sessions in the etcd transaction. Persistent genesis guard blocks accidental bootstrap after metadata loss. Bootstrap can consume only the exact registered recovering store with fresh-empty evidence; all other recovering copies remain unprotected. Authoritative allocation serial, retire/reuse rejection, unique physical-store binding, and intact-store `Rebind` are implemented. | etcd evidence and rebind regressions passed; provider-backed genesis recovery and state-machine fixture cases execute real transitions | Partial: multi-member replacement and interrupted activation schedules remain |
@@ -127,6 +127,45 @@ successor. The scenario now requires a different active controller after the
 kill, and startup waits for every configured controller to become visible
 before fault injection. The isolated scenario passed, followed by the full
 M12 suite (8 election/fencing scenarios and 3 end-to-end scenarios).
+
+The M13 verifier has a supported local three-member etcd runtime. Its first
+run exposed a nondeterministic M12 harness boundary: after restarting the old
+leader, the driver checkpointed before confirming that it had rejoined. The
+driver now waits for that controller's visibility. Before the fix, the M12
+repeatability check observed standby counts 2 and 1 at the same checkpoint;
+after the fix, the complete M12 verifier passed all 8 election/fencing and 3
+end-to-end scenarios.
+
+The first local M13 PR seed found that callback faults could be superseded by
+back-to-back preference-list actions before the targeted participant entered a
+transition. The chaos driver now waits for quiescence and convergence before
+activating a callback fault. A later seed run exposed a false observer safety
+failure: lease-backed deletes advanced the etcd revision without a surviving
+key revision, while the M13 observer failed to advance its authoritative
+watermark. The observer now carries the watch delete revision into its exact
+snapshot. Seed 187231 then completed its callback-panic/restart schedule on a
+three-member local etcd cluster. The independent raw etcd oracle initially
+failed to parse the numeric CurrentState session path component as hex; it now
+parses that component as a decimal session id. The oracle then passed with 68
+records, 5 live participants, 0 pending transitions, and matching derived
+ExternalView. The first four-seed PR run found another harness boundary in
+seed 9001: participant failpoints could be armed before earlier preference-list
+work settled, and the boundary was never hit. Failpoint activation now uses
+the same quiescence and convergence gate as callback fault activation. Before
+the fix, seed 9001 timed out with the failpoint unreachable; after the fix, it
+passed with 64 raw records, 4 live participants, 0 pending transitions, and
+matching ExternalView.
+
+The first seed 12003 run spent its five-minute bound reproducing a transient
+failure. Two subsequent focused reruns passed, and the final four-seed PR run
+passed for seeds 187231, 4117, 9001, and 12003. Each seed's independent raw
+etcd oracle passed with no pending transitions and matching ExternalView. A
+crash-matrix attempt also observed `node-3` pending messages while the
+authoritative watermark was ahead of the controller watermark; safety checking
+deferred that state. A fresh-stack rerun passed all 16 controller and
+participant crash windows, including the callback/current-state boundary.
+Local quorum-loss and recovery passed as well. Docker network faults and
+independent adversarial qualification remain open.
 
 One default workspace attempt hit a transient object-store recovery convergence
 timeout under workspace parallelism. The object-store test passed alone, and a
@@ -242,9 +281,10 @@ and no-default workspace suite on the rebased branch.
   Clippy, no-default workspace tests, all-features workspace tests, the full
   three-member etcd runtime target, and recorded live ZooKeeper schedules
   passed on this worktree.
-- Run the Docker-backed M13 etcd chaos profile. Docker is installed but its
-  daemon/socket is unavailable in this environment; M10, M11, M12, and the
-  three-member etcd runtime/authority schedules passed.
+- Complete the remaining M13 provider fault schedules. The four-seed local PR
+  set, deterministic crash windows, and quorum-loss recovery passed. Docker
+  network faults remain unavailable because the Docker daemon/socket is absent.
+  M10, M11, M12, and the three-member etcd runtime/authority schedules passed.
 - Obtain an independent adversarial review against the full specification and
   record fail-before/fix-after evidence for every defect in the complete fault
   matrix. This run records observed pre-fix failures for the randomized

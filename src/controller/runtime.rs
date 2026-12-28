@@ -1853,6 +1853,36 @@ mod tests {
     }
 
     #[test]
+    fn controller_resets_error_replica_when_placement_removes_it() {
+        let error_snapshot = snapshot(
+            &[
+                (
+                    "controller/instance-configs",
+                    r#"[{"name":"node-a","zone":"zone-a"},{"name":"node-c","zone":"zone-c"}]"#,
+                ),
+                (
+                    "controller/resources/documents",
+                    r#"{"name":"documents","state_model":"LeaderStandby","placement":{"kind":"SEMI_AUTO","replicas":1,"preference_lists":{"documents_0":["node-c"]}}}"#,
+                ),
+            ],
+            &["node-a", "node-c"],
+            BTreeMap::from([(
+                ResourceId::new("documents").unwrap(),
+                current(&[
+                    ("documents_0", "node-a", "ERROR"),
+                    ("documents_0", "node-c", "LEADER"),
+                ]),
+            )]),
+        );
+
+        let (_, pending) =
+            compute_outputs_with_mode(&error_snapshot, &[], ReconcileMode::Normal).unwrap();
+        assert!(pending.iter().any(|message| {
+            message.instance == "node-a" && message.from == "ERROR" && message.to == "DROPPED"
+        }));
+    }
+
+    #[test]
     fn runtime_handles_empty_and_crush_plans() {
         let empty = snapshot(&[], &[], BTreeMap::new());
         let (external, pending) =
