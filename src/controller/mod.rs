@@ -10,7 +10,9 @@ mod message_throttle;
 mod runtime;
 
 #[cfg(feature = "controller-assigned")]
-pub use allocation::{AllocationOperation, AllocationWorkerHandle, ControllerAllocationWorker};
+pub use allocation::{
+    AllocationOperation, AllocationWorkerHandle, ControllerAllocationWorker, PrimaryRequests,
+};
 pub use intermediate_state::IntermediateState;
 pub use message_generation::{generate_transitions, TransitionGenerationError};
 pub use message_selection::{select_transitions, MessageSelectionError};

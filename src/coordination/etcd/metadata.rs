@@ -29,7 +29,17 @@ pub(super) async fn put_planner_resource(
         .kv_client()
         .txn(
             Txn::new()
-                .when([Compare::version(authority_key.clone(), CompareOp::Equal, 0)])
+                .when([
+                    Compare::version(authority_key.clone(), CompareOp::Equal, 0),
+                    Compare::version(
+                        backend.namespaced_key(&format!(
+                            "controller/standalone/{}",
+                            encode_segment(resource.as_str())
+                        )),
+                        CompareOp::Equal,
+                        0,
+                    ),
+                ])
                 .and_then({
                     let mut operations = vec![TxnOp::put(resource_key, value, None)];
                     if is_authoritative_metadata_key(&resource_logical_key) {

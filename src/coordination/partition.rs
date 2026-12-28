@@ -193,6 +193,7 @@ pub struct Observation {
     pub(crate) claim: Option<EpochClaim>,
     pub(crate) ready_owner: Option<ReadyOwner>,
     pub(crate) refresh_token: u64,
+    pub(crate) observed_epoch: u64,
 }
 
 impl Observation {
@@ -331,6 +332,7 @@ impl Observation {
         claim: Option<EpochClaim>,
         ready_owner: Option<ReadyOwner>,
         refresh_token: u64,
+        observed_epoch: u64,
     ) -> Self {
         Self {
             scope,
@@ -339,6 +341,7 @@ impl Observation {
             claim,
             ready_owner,
             refresh_token,
+            observed_epoch,
         }
     }
 }

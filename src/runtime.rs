@@ -1,7 +1,7 @@
 //! Public controller process runtime.
 
 #[cfg(feature = "controller-assigned")]
-use crate::controller::{AllocationWorkerHandle, ControllerAllocationWorker};
+use crate::controller::{ControllerAllocationWorker, PrimaryRequests};
 use crate::controller::{ControllerReconciler, LeaderRunResult};
 #[cfg(feature = "controller-assigned")]
 use crate::coordination::allocation::TrustedEvidenceVerifier;
@@ -41,8 +41,7 @@ pub struct ControllerRuntime {
 type ReadyCallback = Box<dyn FnOnce() -> Result<(), Box<dyn Error + Send + Sync>> + Send + Sync>;
 type AuthorityReadyCallback = Box<dyn FnOnce(ControllerAuthority) + Send + 'static>;
 #[cfg(feature = "controller-assigned")]
-type AllocationWorkerCallback =
-    std::sync::Arc<dyn Fn(AllocationWorkerHandle) + Send + Sync + 'static>;
+type AllocationWorkerCallback = std::sync::Arc<dyn Fn(PrimaryRequests) + Send + Sync + 'static>;
 
 impl ControllerRuntime {
     /// Construct a failover-aware controller runtime.
@@ -98,8 +97,9 @@ impl ControllerRuntime {
     }
 
     /// Start a lease-scoped allocation worker whenever this runtime becomes
-    /// controller. The callback receives a request handle, never the commit
-    /// capability. Requests are canceled when this leadership session ends.
+    /// controller. The callback receives restricted primary requests, never
+    /// administrative rebind, retirement, or authority transition operations.
+    /// Requests are canceled when this leadership session ends.
     #[cfg(feature = "controller-assigned")]
     pub fn on_allocation_requests<F>(
         mut self,
@@ -107,7 +107,7 @@ impl ControllerRuntime {
         callback: F,
     ) -> Self
     where
-        F: Fn(AllocationWorkerHandle) + Send + Sync + 'static,
+        F: Fn(PrimaryRequests) + Send + Sync + 'static,
     {
         self.allocation_verifier = Some(verifier);
         self.allocation_callback = Some(std::sync::Arc::new(callback));
@@ -203,7 +203,7 @@ impl ControllerRuntime {
                     .with_evidence_verifier(verifier)
                     .map_err(|error| boxed(error.to_string()))?;
                     let (handle, worker) = ControllerAllocationWorker::channel(authority, 64);
-                    callback(handle);
+                    callback(handle.primary_requests());
                     let (stop, stopped) = tokio::sync::oneshot::channel();
                     let task = tokio::spawn(worker.run_until(async move {
                         let _ = stopped.await;

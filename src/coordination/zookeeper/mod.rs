@@ -78,6 +78,8 @@ impl ZookeeperCoordinationConfig {
 pub struct ZookeeperCoordination {
     client: Client,
     root: String,
+    #[cfg(test)]
+    lose_replies: AtomicU64,
     registration_attempt: AtomicU64,
     connection_generation: Arc<AtomicU64>,
     invalidation_generation: Arc<AtomicU64>,
@@ -114,16 +116,15 @@ impl ZookeeperCoordination {
         let connection_generation = Arc::new(AtomicU64::new(1));
         let invalidation_generation = Arc::new(AtomicU64::new(1));
         let mut watcher = client.state_watcher();
-        let mut previous = watcher.state();
+
         let generations = Arc::clone(&connection_generation);
         let invalidations = Arc::clone(&invalidation_generation);
         tokio::spawn(async move {
             loop {
                 let state = watcher.changed().await;
-                if state != previous {
+                {
                     let _ = increment_atomic(&generations);
                     let _ = increment_atomic(&invalidations);
-                    previous = state;
                 }
                 if state.is_terminated() {
                     break;
@@ -133,10 +134,21 @@ impl ZookeeperCoordination {
         Ok(Self {
             client,
             root: config.root,
+            #[cfg(test)]
+            lose_replies: AtomicU64::new(0),
             registration_attempt: AtomicU64::new(0),
             connection_generation,
             invalidation_generation,
         })
+    }
+
+    // Drop one actual committed reply per operation, on this client only.
+    #[cfg(test)]
+    fn test_reply<T, E: From<zookeeper_client::Error>>(&self, bit: u64, reply: T) -> Result<T, E> {
+        if self.lose_replies.fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
+            return Err(zookeeper_client::Error::ConnectionLoss.into());
+        }
+        Ok(reply)
     }
 
     fn check_connected(&self) -> Result<u64, Error> {
@@ -618,6 +630,9 @@ impl ZookeeperCoordination {
         if witness_stat.ephemeral_owner != self.client.session_id().0
             || witness.epoch != record.epoch
             || witness.process != candidacy.registration.process.as_str()
+            || witness.candidate_path != candidacy.candidate_path
+            || witness.session_identity != candidacy.registration.session_identity
+            || witness.connection_generation != self.check_connected()?
             || witness.round != round.as_str()
         {
             return Err(Error::Conflict);
@@ -786,7 +801,10 @@ impl PartitionCoordination for ZookeeperCoordination {
                 }
                 Err(error) => return Err(map_read_error(error)),
             }
-            match multi.commit().await {
+            let result = multi.commit().await;
+            #[cfg(test)]
+            let result = result.and_then(|reply| self.test_reply(1, reply));
+            match result {
                 Ok(_) => self.resolve_registration(&slot, &record).await,
                 Err(error) => match self.resolve_registration(&slot, &record).await {
                     Ok(registration) => Ok(registration),
@@ -877,7 +895,10 @@ impl PartitionCoordination for ZookeeperCoordination {
                     &CreateMode::EphemeralSequential.with_acls(Acls::creator_all()),
                 )
                 .map_err(map_write_error)?;
-            match multi.commit().await {
+            let result = multi.commit().await;
+            #[cfg(test)]
+            let result = result.and_then(|reply| self.test_reply(2, reply));
+            match result {
                 Ok(_) => self.resolve_candidacy(member, &nonce).await,
                 Err(error) => match self.resolve_candidacy(member, &nonce).await {
                     Ok(candidacy) => Ok(candidacy),
@@ -1071,6 +1092,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                 claim,
                 ready_owner,
                 token,
+                epoch.epoch,
             ))
         })
     }
@@ -1147,23 +1169,17 @@ impl PartitionCoordination for ZookeeperCoordination {
                 && current.connection_generation == generation
                 && current.round.as_deref() == Some(round.as_str())
             {
-                if let Some(witness) = current.claim_witness.as_ref() {
-                    if let Some((data, stat)) = self.get_data_if_present(witness).await? {
-                        let record: ClaimWitness = decode(&data)?;
-                        if stat.ephemeral_owner == self.client.session_id().0
-                            && record.epoch == current.epoch
-                        {
-                            return Ok(EpochClaim::observed(
-                                seen.scope.clone(),
-                                current.epoch,
-                                candidacy.registration.process.clone(),
-                                generation,
-                                round,
-                                witness.clone(),
-                            ));
-                        }
-                    }
-                }
+                return self.resolve_claim(seen, candidacy, &round).await;
+            }
+            // A delayed retry from a superseded round must not mint another
+            // epoch. The persistent counter survives loss of its ephemeral owner.
+            if current.epoch != seen.observed_epoch {
+                return Err(Error::StaleObservation);
+            }
+            if !(0..i32::MAX).contains(&epoch_stat.version)
+                || !(0..i32::MAX).contains(&witness_stat.version)
+            {
+                return Err(Error::Unavailable);
             }
             let next_epoch = current.epoch.checked_add(1).ok_or(Error::Unavailable)?;
             let next = EpochRecord {
@@ -1260,7 +1276,10 @@ impl PartitionCoordination for ZookeeperCoordination {
                     &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
                 )
                 .map_err(map_write_error)?;
-            match multi.commit().await {
+            let result = multi.commit().await;
+            #[cfg(test)]
+            let result = result.and_then(|reply| self.test_reply(4, reply));
+            match result {
                 Ok(_) => Ok(EpochClaim::observed(
                     seen.scope.clone(),
                     next_epoch,
@@ -1414,7 +1433,10 @@ impl PartitionCoordination for ZookeeperCoordination {
                     &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
                 )
                 .map_err(map_write_error)?;
-            match multi.commit().await {
+            let result = multi.commit().await;
+            #[cfg(test)]
+            let result = result.and_then(|reply| self.test_reply(8, reply));
+            match result {
                 Ok(_) => Ok(()),
                 Err(error) => match self.client.get_data(&path).await {
                     Ok((existing, stat))
@@ -1432,8 +1454,16 @@ impl PartitionCoordination for ZookeeperCoordination {
     fn changed<'a>(&'a self, after: &'a Observation) -> CoordinationFuture<'a, Invalidation> {
         Box::pin(async move {
             self.check_connected()?;
+            let mut session_watch = self.client.state_watcher();
             let paths = self.ensure_scope(&after.scope).await?;
             loop {
+                if self.check_connected()? != after.session_generation
+                    || self.invalidation_generation.load(Ordering::Acquire) != after.refresh_token
+                {
+                    return Ok(Invalidation {
+                        generation: self.invalidation_generation.load(Ordering::Acquire),
+                    });
+                }
                 let invalidation_token = self.invalidation_generation.load(Ordering::Acquire);
                 let (children, child_watch) = self
                     .client
@@ -1493,9 +1523,8 @@ impl PartitionCoordination for ZookeeperCoordination {
                             format!("{}/{}", paths.candidates, name) == candidate.candidate_path
                         })
                     });
-                let epoch_changed = decode::<EpochRecord>(&epoch_data)?.epoch
-                    != after.claim.as_ref().map_or(0, EpochClaim::epoch)
-                    && after.claim.is_some();
+                let epoch_changed =
+                    decode::<EpochRecord>(&epoch_data)?.epoch != after.observed_epoch;
                 let ready_changed = after.claim.as_ref().is_some_and(|claim| {
                     ready_children.contains(&encode_segment(claim.round.as_str()))
                         != after.ready_owner.is_some()
@@ -1516,6 +1545,7 @@ impl PartitionCoordination for ZookeeperCoordination {
                     });
                 }
                 let notified = tokio::select! {
+                    _ = session_watch.changed() => true,
                     _ = child_watch.changed() => true,
                     Some(_) = predecessor_watches.join_next(), if !predecessor_watches.is_empty() => true,
                     _ = epoch_watch.changed() => true,
@@ -1633,7 +1663,9 @@ impl PartitionCoordination for ZookeeperCoordination {
             }
             targets.sort_by(|left, right| left.0.cmp(&right.0));
             targets.dedup_by(|left, right| left.0 == right.0);
-            if targets.len() > 48 {
+            // One registration owns at most one slot, witness, marker,
+            // candidate, claim and ready endpoint. Never partially delete.
+            if targets.len() > 6 {
                 return Err(Error::Unavailable);
             }
             let mut multi = self.client.new_multi_writer();
@@ -1650,7 +1682,10 @@ impl PartitionCoordination for ZookeeperCoordination {
                     .add_delete(path, Some(stat.version))
                     .map_err(map_write_error)?;
             }
-            match multi.commit().await {
+            let result = multi.commit().await;
+            #[cfg(test)]
+            let result = result.and_then(|reply| self.test_reply(16, reply));
+            match result {
                 Ok(_) => Ok(()),
                 Err(error) => {
                     let mut all_missing = true;
@@ -1825,12 +1860,17 @@ fn ready_path(paths: &ScopePaths, round: &str) -> String {
 fn candidate_sequence(name: &str) -> Result<u64, Error> {
     let (prefix, suffix) = name.rsplit_once('-').ok_or(Error::Conflict)?;
     if !prefix.starts_with("candidate-")
-        || suffix.is_empty()
+        || prefix.ends_with('-')
+        || suffix.len() != 10
         || !suffix.bytes().all(|byte| byte.is_ascii_digit())
     {
         return Err(Error::Conflict);
     }
-    suffix.parse().map_err(|_| Error::Conflict)
+    let sequence = suffix.parse::<u64>().map_err(|_| Error::Conflict)?;
+    if sequence >= i32::MAX as u64 {
+        return Err(Error::Unavailable);
+    }
+    Ok(sequence)
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
@@ -1886,7 +1926,7 @@ fn map_write_error(error: zookeeper_client::Error) -> Error {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 mod reconnect_tests {
     use super::*;
     use crate::model::{PartitionId, ResourceId};
@@ -1925,6 +1965,7 @@ mod reconnect_tests {
         .expect("race scope");
         let slot = Slot::new(scope.clone(), 0);
         let process = ProcessId::new("a").unwrap();
+        first.lose_replies.store(31, Ordering::Release);
         let old = first.register(slot.clone(), process.clone()).await.unwrap();
         let candidate = first.join(&old, JoinId::new("old").unwrap()).await.unwrap();
         let seen = first.observe(&scope).await.unwrap();
@@ -1944,6 +1985,7 @@ mod reconnect_tests {
             .await
             .is_err());
         let new = first.register(slot, process).await.unwrap();
+        assert_eq!(first.lose_replies.load(Ordering::Acquire), 0);
         assert!(first.withdraw(&old).await.is_err());
         let empty = first.observe(&scope).await.unwrap();
         assert!(empty.ready_owner().is_none());
@@ -1956,6 +1998,33 @@ mod reconnect_tests {
             .unwrap();
         assert!(fresh.epoch() > claim.epoch());
         assert!(first.observe(&scope).await.unwrap().ready_owner().is_none());
+        // Exceed the withdrawal limit in lifetime rounds. Only the latest
+        // round can remain live alongside this registration and candidate.
+        for i in 0..50 {
+            let current = first.observe(&scope).await.unwrap();
+            let next_claim = first
+                .acquire(
+                    &next,
+                    &current,
+                    RoundId::new(format!("repeat-{i}")).unwrap(),
+                )
+                .await
+                .unwrap();
+            first.advertise(&next_claim, ready()).await.unwrap();
+        }
+        assert_eq!(
+            first
+                .acquire(&next, &seen, RoundId::new("second").unwrap())
+                .await,
+            Err(Error::StaleObservation)
+        );
+        let paths = first.scope_paths(&scope);
+        for directory in [&paths.claims, &paths.ready, &paths.joins, &paths.candidates] {
+            assert_eq!(
+                first.client.list_children(directory).await.unwrap().len(),
+                1
+            );
+        }
         first.withdraw(&new).await.unwrap();
     }
 }

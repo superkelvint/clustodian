@@ -77,6 +77,43 @@ impl EtcdAllocationAuthority {
         Ok(self)
     }
 
+    pub(crate) fn verifier(&self) -> Option<&dyn TrustedEvidenceVerifier> {
+        self.evidence_verifier.as_deref()
+    }
+
+    pub(crate) async fn is_live(
+        &self,
+        binding: &crate::coordination::allocation::StoreBinding,
+    ) -> Result<bool, AuthorityError> {
+        Ok(self
+            .coordination
+            .live_session(&binding.node)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?
+            == Some(binding.session))
+    }
+
+    pub(crate) async fn next_reconciliation(
+        &self,
+        state: &AllocationState,
+    ) -> Result<Expected, AuthorityError> {
+        let issuer = "clustodian-reconciler";
+        let (watermark, _) = self.read_outcome_watermark(&state.scope, issuer).await?;
+        let counter = watermark
+            .highest
+            .checked_add(1)
+            .ok_or(AuthorityError::ChangeWindowExceeded)?;
+        let change = ChangeId::sequenced(issuer, counter, state.revision.value().to_string())
+            .map_err(|_| AuthorityError::InvalidChangeId)?;
+        Ok(Expected {
+            scope: state.scope.clone(),
+            revision: state.revision,
+            term: state.term,
+            generation: state.generation,
+            change,
+        })
+    }
+
     fn state_key(&self, scope: &Scope) -> String {
         self.coordination.metadata_key(&format!(
             "allocation/{}/{}/{}/{}/{}",
@@ -292,6 +329,7 @@ impl EtcdAllocationAuthority {
             Change::Assign { proof, .. } => Some(proof.evidence()),
             Change::AddRecovering(_)
             | Change::AllocateRecovering { .. }
+            | Change::BeginRecovery(_)
             | Change::Rebind(_)
             | Change::MarkUnavailable { .. }
             | Change::Retire(_) => None,
@@ -361,6 +399,9 @@ impl EtcdAllocationAuthority {
         };
         let mut receipt: CommittedChange = serde_json::from_slice(kv.value())
             .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+        if receipt.change != *change || receipt.scope != *scope {
+            return Err(AuthorityError::Conflict);
+        }
         receipt.revision = RecordRevision::new(kv.mod_revision() as u64);
         Ok(Some(receipt))
     }
@@ -377,11 +418,19 @@ impl EtcdAllocationAuthority {
             .change
             .sequence()
             .ok_or(AuthorityError::InvalidChangeId)?;
-        if self
-            .read_outcome(&expected.scope, &expected.change)
-            .await?
-            .is_none()
-        {
+        // A replay returns only a historical receipt. Authorization expiry
+        // still fences new writes. Bind all original bytes, including expiry.
+        let bytes = serde_json::to_vec(&(&expected, &change, &envelope))
+            .map_err(|_| AuthorityError::InvalidEvidence)?;
+        let digest = format!("verified-v1:{:x}", Sha256::digest(bytes));
+        if let Some(receipt) = self.read_outcome(&expected.scope, &expected.change).await? {
+            if receipt.request_digest == digest {
+                return Ok(receipt);
+            }
+            if receipt.request_digest.starts_with("verified-v1:") {
+                return Err(AuthorityError::Conflict);
+            }
+        } else {
             let (watermark, _) = self.read_outcome_watermark(&expected.scope, issuer).await?;
             if counter <= watermark.highest {
                 return Err(AuthorityError::ExpiredReplay);
@@ -514,7 +563,9 @@ impl EtcdAllocationAuthority {
                 evidence,
             },
         };
-        let result = AllocationAuthority::submit(self, expected, change).await;
+        let result = self
+            .commit_change(expected, change, digest, Some(&envelope))
+            .await;
         if result.is_err() {
             self.discard_unconsumed_evidence(&evidence_scope, envelope.record(), record_revision)
                 .await?;
@@ -543,321 +594,8 @@ impl AllocationAuthority for EtcdAllocationAuthority {
         change: Change,
     ) -> AllocationFuture<'a, CommittedChange> {
         Box::pin(async move {
-            if self.authority.lost.load(Ordering::Acquire)
-                || self.authority.namespace != self.coordination.namespace()
-            {
-                return Err(AuthorityError::StaleExpected);
-            }
-            let (issuer, counter) = expected
-                .change
-                .sequence()
-                .ok_or(AuthorityError::InvalidChangeId)?;
             let digest = Self::request_digest(&expected, &change)?;
-            if let Some(receipt) = self.read_outcome(&expected.scope, &expected.change).await? {
-                return if receipt.request_digest == digest {
-                    Ok(receipt)
-                } else {
-                    Err(AuthorityError::Conflict)
-                };
-            }
-            let (old_watermark, watermark_revision) =
-                self.read_outcome_watermark(&expected.scope, issuer).await?;
-            if old_watermark.window != 0 && old_watermark.window != self.outcome_window {
-                return Err(AuthorityError::Conflict);
-            }
-            if counter <= old_watermark.retired_through || counter <= old_watermark.highest {
-                return Err(AuthorityError::ExpiredReplay);
-            }
-            if counter > old_watermark.highest.saturating_add(self.outcome_window) {
-                return Err(AuthorityError::ChangeWindowExceeded);
-            }
-            let next_watermark = OutcomeWatermark {
-                highest: counter,
-                retired_through: counter.saturating_sub(self.outcome_window),
-                window: self.outcome_window,
-            };
-            let old_outcomes = self
-                .coordination
-                .kv_client()
-                .get(
-                    self.outcome_issuer_prefix(&expected.scope, issuer),
-                    Some(GetOptions::new().with_prefix()),
-                )
-                .await
-                .map_err(|_| AuthorityError::Unavailable)?;
-            let mut obsolete_outcomes = Vec::new();
-            for kv in old_outcomes.kvs() {
-                let key = std::str::from_utf8(kv.key())
-                    .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
-                let sequence = key
-                    .rsplit('/')
-                    .next()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .ok_or_else(|| {
-                        AuthorityError::InvalidTransition(String::from(
-                            "malformed allocation outcome key",
-                        ))
-                    })?;
-                if sequence <= next_watermark.retired_through {
-                    let receipt: CommittedChange = serde_json::from_slice(kv.value())
-                        .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
-                    obsolete_outcomes.push((kv.key().to_vec(), receipt.evidence_record));
-                }
-            }
-
-            let (state, current_mod_revision) = self.read_raw(&expected.scope).await?;
-            let validated =
-                validate_transition(&state, &expected, &change).map_err(|error| match error {
-                    crate::coordination::allocation::Error::StaleExpected => {
-                        AuthorityError::StaleExpected
-                    }
-                    error => AuthorityError::InvalidTransition(error.to_string()),
-                })?;
-            let key = self.state_key(&expected.scope);
-            let genesis_guard_key = self.genesis_guard_key(&expected.scope);
-            let outcome_key = self.outcome_key(&expected.scope, &expected.change);
-            let mut next = validated.next;
-            let allocated = if matches!(&change, Change::AllocateRecovering { .. }) {
-                next.copies
-                    .keys()
-                    .find(|allocation| !state.copies.contains_key(*allocation))
-                    .cloned()
-            } else {
-                None
-            };
-            // The committed etcd revision is returned by the transaction. Never
-            // predict or persist it as though a process-local increment were it.
-            next.revision = state.revision;
-            let receipt = CommittedChange {
-                scope: expected.scope.clone(),
-                change: expected.change.clone(),
-                request_digest: digest,
-                old_generation: state.generation,
-                generation: next.generation,
-                term: next.term,
-                revision: state.revision,
-                primary: next.primary.clone(),
-                protected: next.protected.clone(),
-                allocated: allocated.clone(),
-                outcome_counter: counter,
-                evidence_record: Self::evidence(&change)
-                    .map(|evidence| evidence.record().to_owned()),
-            };
-            let state_bytes = serde_json::to_vec(&next)
-                .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
-            let receipt_bytes = serde_json::to_vec(&receipt)
-                .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
-            let mut comparisons = vec![
-                Compare::value(
-                    self.coordination.controller_active_key(),
-                    CompareOp::Equal,
-                    self.authority.controller_id.clone(),
-                ),
-                Compare::lease(
-                    self.coordination.controller_active_key(),
-                    CompareOp::Equal,
-                    self.authority.lease_id,
-                ),
-                Compare::create_revision(outcome_key.clone(), CompareOp::Equal, 0),
-            ];
-            let watermark_key = self.outcome_watermark_key(&expected.scope, issuer);
-            if watermark_revision == 0 {
-                comparisons.push(Compare::create_revision(
-                    watermark_key.clone(),
-                    CompareOp::Equal,
-                    0,
-                ));
-            } else {
-                comparisons.push(Compare::mod_revision(
-                    watermark_key.clone(),
-                    CompareOp::Equal,
-                    watermark_revision,
-                ));
-            }
-            if current_mod_revision == 0 {
-                comparisons.push(Compare::create_revision(key.clone(), CompareOp::Equal, 0));
-                comparisons.push(Compare::create_revision(
-                    genesis_guard_key.clone(),
-                    CompareOp::Equal,
-                    0,
-                ));
-            } else {
-                comparisons.push(Compare::mod_revision(
-                    key.clone(),
-                    CompareOp::Equal,
-                    current_mod_revision,
-                ));
-                let guard_value = serde_json::to_vec(&expected.scope)
-                    .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
-                comparisons.push(Compare::value(
-                    genesis_guard_key.clone(),
-                    CompareOp::Equal,
-                    guard_value,
-                ));
-            }
-            let session_binding = match &change {
-                Change::Bootstrap { binding, .. }
-                | Change::AddRecovering(binding)
-                | Change::Rebind(binding) => Some(binding),
-                Change::AllocateRecovering { .. } => {
-                    allocated.as_ref().and_then(|id| next.copies.get(id))
-                }
-                Change::Exclude { requester, .. } => state.copies.get(requester),
-                Change::MarkUnavailable { .. } => None,
-                Change::Admit { allocation, .. }
-                | Change::Assign { allocation, .. }
-                | Change::Activate { allocation, .. } => state.copies.get(allocation),
-                Change::Retire(_) => None,
-            };
-            if let Some(binding) = session_binding {
-                let live_key = self.coordination.live_key(&binding.node);
-                comparisons.push(Compare::value(
-                    live_key,
-                    CompareOp::Equal,
-                    binding.session.sequence().to_string(),
-                ));
-            }
-            if let Change::Admit { .. } = &change {
-                let primary = state
-                    .primary
-                    .as_ref()
-                    .ok_or(AuthorityError::InvalidEvidence)?;
-                let primary_binding = state
-                    .copies
-                    .get(primary)
-                    .ok_or(AuthorityError::InvalidEvidence)?;
-                comparisons.push(Compare::value(
-                    self.coordination.live_key(&primary_binding.node),
-                    CompareOp::Equal,
-                    primary_binding.session.sequence().to_string(),
-                ));
-            }
-            if let Change::MarkUnavailable { owner, session } = &change {
-                let binding = state
-                    .copies
-                    .get(owner)
-                    .ok_or(AuthorityError::InvalidTransition(String::from(
-                        "unavailable owner binding is absent",
-                    )))?;
-                let live_key = self.coordination.live_key(&binding.node);
-                let live = self
-                    .coordination
-                    .kv_client()
-                    .get(live_key.clone(), None)
-                    .await
-                    .map_err(|_| AuthorityError::Unavailable)?;
-                match live.kvs().first() {
-                    Some(kv) if kv.value() == session.sequence().to_string().as_bytes() => {
-                        return Err(AuthorityError::StaleExpected);
-                    }
-                    Some(kv) => comparisons.push(Compare::mod_revision(
-                        live_key,
-                        CompareOp::Equal,
-                        kv.mod_revision(),
-                    )),
-                    None => {
-                        comparisons.push(Compare::create_revision(live_key, CompareOp::Equal, 0))
-                    }
-                }
-            }
-            let mut operations = vec![
-                TxnOp::put(key, state_bytes, None),
-                TxnOp::put(outcome_key, receipt_bytes, None),
-                TxnOp::put(
-                    watermark_key,
-                    serde_json::to_vec(&next_watermark)
-                        .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?,
-                    None,
-                ),
-                self.coordination.authoritative_input_marker_operation(),
-            ];
-            for (obsolete_key, evidence_record) in obsolete_outcomes {
-                operations.push(TxnOp::delete(obsolete_key, None));
-                if let Some(record) = evidence_record {
-                    operations.push(TxnOp::delete(
-                        self.evidence_record_key(&expected.scope, &record),
-                        None,
-                    ));
-                    operations.push(TxnOp::delete(
-                        self.consumed_evidence_key(&expected.scope, &record),
-                        None,
-                    ));
-                }
-            }
-            if current_mod_revision == 0 {
-                let guard_value = serde_json::to_vec(&expected.scope)
-                    .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
-                operations.push(TxnOp::put(genesis_guard_key, guard_value, None));
-            }
-            if let Some(evidence) = Self::evidence(&change) {
-                let evidence_key = self.evidence_key(&expected.scope, evidence);
-                let evidence_revision = i64::try_from(evidence.record_revision().value())
-                    .map_err(|_| AuthorityError::InvalidEvidence)?;
-                if evidence_revision <= 0 {
-                    return Err(AuthorityError::InvalidEvidence);
-                }
-                let consumed_key = self.consumed_evidence_key(&expected.scope, evidence.record());
-                comparisons.push(Compare::mod_revision(
-                    evidence_key,
-                    CompareOp::Equal,
-                    evidence_revision,
-                ));
-                comparisons.push(Compare::create_revision(
-                    consumed_key.clone(),
-                    CompareOp::Equal,
-                    0,
-                ));
-                operations.push(TxnOp::put(consumed_key, expected.change.as_str(), None));
-            }
-            if crate::failpoints::controlled_error_or_abort("controller_allocation_before_txn")
-                .is_err()
-            {
-                return Err(AuthorityError::Unavailable);
-            }
-            let response = self
-                .coordination
-                .client()
-                .kv_client()
-                .txn(Txn::new().when(comparisons).and_then(operations))
-                .await;
-            let response = match response {
-                Ok(response) => response,
-                Err(_) => {
-                    return match self.read_outcome(&expected.scope, &expected.change).await? {
-                        Some(receipt)
-                            if receipt.request_digest
-                                == Self::request_digest(&expected, &change)? =>
-                        {
-                            Ok(receipt)
-                        }
-                        Some(_) => Err(AuthorityError::Conflict),
-                        None => Err(AuthorityError::UnknownCompletion),
-                    };
-                }
-            };
-            if !response.succeeded() {
-                if let Some(receipt) = self.read_outcome(&expected.scope, &expected.change).await? {
-                    return if receipt.request_digest == Self::request_digest(&expected, &change)? {
-                        Ok(receipt)
-                    } else {
-                        Err(AuthorityError::Conflict)
-                    };
-                }
-                return Err(AuthorityError::StaleExpected);
-            }
-            if crate::failpoints::controlled_error_or_abort("controller_allocation_after_txn")
-                .is_err()
-            {
-                return Err(AuthorityError::UnknownCompletion);
-            }
-            let revision = response
-                .header()
-                .map(|header| header.revision())
-                .filter(|revision| *revision > 0)
-                .ok_or(AuthorityError::UnknownCompletion)?;
-            let mut committed = receipt;
-            committed.revision = RecordRevision::new(revision as u64);
-            Ok(committed)
+            self.commit_change(expected, change, digest, None).await
         })
     }
 
@@ -917,5 +655,408 @@ impl AllocationAuthority for EtcdAllocationAuthority {
                 generation: state.generation,
             })
         })
+    }
+}
+
+impl EtcdAllocationAuthority {
+    async fn commit_change(
+        &self,
+        expected: Expected,
+        change: Change,
+        digest: String,
+        envelope: Option<&EvidenceEnvelope>,
+    ) -> Result<CommittedChange, AuthorityError> {
+        if self.authority.lost.load(Ordering::Acquire)
+            || self.authority.namespace != self.coordination.namespace()
+        {
+            return Err(AuthorityError::StaleExpected);
+        }
+        let (issuer, counter) = expected
+            .change
+            .sequence()
+            .ok_or(AuthorityError::InvalidChangeId)?;
+
+        if let Some(receipt) = self.read_outcome(&expected.scope, &expected.change).await? {
+            return if receipt.request_digest == digest {
+                Ok(receipt)
+            } else {
+                Err(AuthorityError::Conflict)
+            };
+        }
+        let (old_watermark, watermark_revision) =
+            self.read_outcome_watermark(&expected.scope, issuer).await?;
+        if old_watermark.window != 0 && old_watermark.window != self.outcome_window {
+            return Err(AuthorityError::Conflict);
+        }
+        if counter <= old_watermark.retired_through || counter <= old_watermark.highest {
+            return Err(AuthorityError::ExpiredReplay);
+        }
+        if counter > old_watermark.highest.saturating_add(self.outcome_window) {
+            return Err(AuthorityError::ChangeWindowExceeded);
+        }
+        let next_watermark = OutcomeWatermark {
+            highest: counter,
+            retired_through: counter.saturating_sub(self.outcome_window),
+            window: self.outcome_window,
+        };
+        let old_outcomes = self
+            .coordination
+            .kv_client()
+            .get(
+                self.outcome_issuer_prefix(&expected.scope, issuer),
+                Some(GetOptions::new().with_prefix()),
+            )
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?;
+        let mut obsolete_outcomes = Vec::new();
+        for kv in old_outcomes.kvs() {
+            let key = std::str::from_utf8(kv.key())
+                .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+            let sequence = key
+                .rsplit('/')
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    AuthorityError::InvalidTransition(String::from(
+                        "malformed allocation outcome key",
+                    ))
+                })?;
+            if sequence <= next_watermark.retired_through {
+                let receipt: CommittedChange = serde_json::from_slice(kv.value())
+                    .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+                obsolete_outcomes.push((kv.key().to_vec(), receipt.evidence_record));
+            }
+        }
+
+        let (state, current_mod_revision) = self.read_raw(&expected.scope).await?;
+        let validated =
+            validate_transition(&state, &expected, &change).map_err(|error| match error {
+                crate::coordination::allocation::Error::StaleExpected => {
+                    AuthorityError::StaleExpected
+                }
+                error => AuthorityError::InvalidTransition(error.to_string()),
+            })?;
+        let key = self.state_key(&expected.scope);
+        let genesis_guard_key = self.genesis_guard_key(&expected.scope);
+        let outcome_key = self.outcome_key(&expected.scope, &expected.change);
+        let mut next = validated.next;
+        let allocated = if matches!(&change, Change::AllocateRecovering { .. }) {
+            next.copies
+                .keys()
+                .find(|allocation| !state.copies.contains_key(*allocation))
+                .cloned()
+        } else {
+            None
+        };
+        // The committed etcd revision is returned by the transaction. Never
+        // predict or persist it as though a process-local increment were it.
+        next.revision = state.revision;
+        let receipt = CommittedChange {
+            scope: expected.scope.clone(),
+            change: expected.change.clone(),
+            request_digest: digest.clone(),
+            old_generation: state.generation,
+            generation: next.generation,
+            term: next.term,
+            revision: state.revision,
+            primary: next.primary.clone(),
+            protected: next.protected.clone(),
+            allocated: allocated.clone(),
+            outcome_counter: counter,
+            evidence_record: Self::evidence(&change).map(|evidence| evidence.record().to_owned()),
+        };
+        let state_bytes = serde_json::to_vec(&next)
+            .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+        let receipt_bytes = serde_json::to_vec(&receipt)
+            .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+        let mut comparisons = vec![
+            Compare::value(
+                self.coordination.controller_active_key(),
+                CompareOp::Equal,
+                self.authority.controller_id.clone(),
+            ),
+            Compare::lease(
+                self.coordination.controller_active_key(),
+                CompareOp::Equal,
+                self.authority.lease_id,
+            ),
+            Compare::create_revision(outcome_key.clone(), CompareOp::Equal, 0),
+        ];
+        // An unconfigured standalone resource reserves controller mode
+        // atomically. Configured planner resources require explicit transfer.
+        let resource = expected.scope.resource().as_str();
+        let mode_key = self
+            .coordination
+            .metadata_key(&format!("controller/resource-authority/{resource}"));
+        let mode = br#""controller_assigned""#.to_vec();
+        let reserve = self
+            .coordination
+            .kv_client()
+            .get(mode_key.clone(), None)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?
+            .kvs()
+            .is_empty();
+        if reserve {
+            comparisons.push(Compare::version(mode_key.clone(), CompareOp::Equal, 0));
+            comparisons.push(Compare::version(
+                self.coordination
+                    .metadata_key(&format!("controller/resources/{resource}")),
+                CompareOp::Equal,
+                0,
+            ));
+        } else {
+            comparisons.push(Compare::value(
+                mode_key.clone(),
+                CompareOp::Equal,
+                mode.clone(),
+            ));
+        }
+        // A second placement digest must not silently bootstrap a second
+        // authority for the same fixed shard. Never switch a live incarnation.
+        let anchor = self.coordination.namespaced_key(&format!(
+            "controller/assigned-scope/{}/{}",
+            encode_segment(resource),
+            encode_segment(expected.scope.partition().as_str())
+        ));
+        let identity = serde_json::to_vec(&expected.scope).map_err(|_| AuthorityError::Conflict)?;
+        let install_anchor = self
+            .coordination
+            .kv_client()
+            .get(anchor.clone(), None)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?
+            .kvs()
+            .is_empty();
+        if install_anchor {
+            comparisons.push(Compare::version(anchor.clone(), CompareOp::Equal, 0));
+        } else {
+            comparisons.push(Compare::value(
+                anchor.clone(),
+                CompareOp::Equal,
+                identity.clone(),
+            ));
+        }
+        let watermark_key = self.outcome_watermark_key(&expected.scope, issuer);
+        if watermark_revision == 0 {
+            comparisons.push(Compare::create_revision(
+                watermark_key.clone(),
+                CompareOp::Equal,
+                0,
+            ));
+        } else {
+            comparisons.push(Compare::mod_revision(
+                watermark_key.clone(),
+                CompareOp::Equal,
+                watermark_revision,
+            ));
+        }
+        if current_mod_revision == 0 {
+            comparisons.push(Compare::create_revision(key.clone(), CompareOp::Equal, 0));
+            comparisons.push(Compare::create_revision(
+                genesis_guard_key.clone(),
+                CompareOp::Equal,
+                0,
+            ));
+        } else {
+            comparisons.push(Compare::mod_revision(
+                key.clone(),
+                CompareOp::Equal,
+                current_mod_revision,
+            ));
+            let guard_value = serde_json::to_vec(&expected.scope)
+                .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+            comparisons.push(Compare::value(
+                genesis_guard_key.clone(),
+                CompareOp::Equal,
+                guard_value,
+            ));
+        }
+        let session_binding = match &change {
+            Change::Bootstrap { binding, .. }
+            | Change::AddRecovering(binding)
+            | Change::Rebind(binding) => Some(binding),
+            Change::AllocateRecovering { .. } => {
+                allocated.as_ref().and_then(|id| next.copies.get(id))
+            }
+            Change::BeginRecovery(id) => state.copies.get(id),
+            Change::Exclude { requester, .. } => state.copies.get(requester),
+            Change::MarkUnavailable { .. } => None,
+            Change::Admit { allocation, .. }
+            | Change::Assign { allocation, .. }
+            | Change::Activate { allocation, .. } => state.copies.get(allocation),
+            Change::Retire(_) => None,
+        };
+        if let Some(binding) = session_binding {
+            let live_key = self.coordination.live_key(&binding.node);
+            comparisons.push(Compare::value(
+                live_key,
+                CompareOp::Equal,
+                binding.session.sequence().to_string(),
+            ));
+        }
+        if let Change::Activate { .. } = &change {
+            for id in &state.protected {
+                let copy = state
+                    .copies
+                    .get(id)
+                    .ok_or(AuthorityError::InvalidEvidence)?;
+                comparisons.push(Compare::value(
+                    self.coordination.live_key(&copy.node),
+                    CompareOp::Equal,
+                    copy.session.sequence().to_string(),
+                ));
+            }
+        }
+        if let Change::Admit { .. } = &change {
+            let primary = state
+                .primary
+                .as_ref()
+                .ok_or(AuthorityError::InvalidEvidence)?;
+            let primary_binding = state
+                .copies
+                .get(primary)
+                .ok_or(AuthorityError::InvalidEvidence)?;
+            comparisons.push(Compare::value(
+                self.coordination.live_key(&primary_binding.node),
+                CompareOp::Equal,
+                primary_binding.session.sequence().to_string(),
+            ));
+        }
+        if let Change::MarkUnavailable { owner, session } = &change {
+            let binding = state
+                .copies
+                .get(owner)
+                .ok_or(AuthorityError::InvalidTransition(String::from(
+                    "unavailable owner binding is absent",
+                )))?;
+            let live_key = self.coordination.live_key(&binding.node);
+            let live = self
+                .coordination
+                .kv_client()
+                .get(live_key.clone(), None)
+                .await
+                .map_err(|_| AuthorityError::Unavailable)?;
+            match live.kvs().first() {
+                Some(kv) if kv.value() == session.sequence().to_string().as_bytes() => {
+                    return Err(AuthorityError::StaleExpected);
+                }
+                Some(kv) => comparisons.push(Compare::mod_revision(
+                    live_key,
+                    CompareOp::Equal,
+                    kv.mod_revision(),
+                )),
+                None => comparisons.push(Compare::create_revision(live_key, CompareOp::Equal, 0)),
+            }
+        }
+        let mut operations = vec![
+            TxnOp::put(key, state_bytes, None),
+            TxnOp::put(outcome_key, receipt_bytes, None),
+            TxnOp::put(
+                watermark_key,
+                serde_json::to_vec(&next_watermark)
+                    .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?,
+                None,
+            ),
+            self.coordination.authoritative_input_marker_operation(),
+        ];
+        if reserve {
+            // Do not publish a planner authority record for a resource which
+            // has no planner config. Reserve the name in a private key.
+            operations.push(TxnOp::put(
+                self.coordination.namespaced_key(&format!(
+                    "controller/standalone/{}",
+                    encode_segment(resource)
+                )),
+                mode,
+                None,
+            ));
+        }
+        if install_anchor {
+            operations.push(TxnOp::put(anchor, identity, None));
+        }
+        for (obsolete_key, evidence_record) in obsolete_outcomes {
+            operations.push(TxnOp::delete(obsolete_key, None));
+            if let Some(record) = evidence_record {
+                operations.push(TxnOp::delete(
+                    self.evidence_record_key(&expected.scope, &record),
+                    None,
+                ));
+                operations.push(TxnOp::delete(
+                    self.consumed_evidence_key(&expected.scope, &record),
+                    None,
+                ));
+            }
+        }
+        if current_mod_revision == 0 {
+            let guard_value = serde_json::to_vec(&expected.scope)
+                .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+            operations.push(TxnOp::put(genesis_guard_key, guard_value, None));
+        }
+        if let Some(evidence) = Self::evidence(&change) {
+            let evidence_key = self.evidence_key(&expected.scope, evidence);
+            let evidence_revision = i64::try_from(evidence.record_revision().value())
+                .map_err(|_| AuthorityError::InvalidEvidence)?;
+            if evidence_revision <= 0 {
+                return Err(AuthorityError::InvalidEvidence);
+            }
+            let consumed_key = self.consumed_evidence_key(&expected.scope, evidence.record());
+            comparisons.push(Compare::mod_revision(
+                evidence_key,
+                CompareOp::Equal,
+                evidence_revision,
+            ));
+            comparisons.push(Compare::create_revision(
+                consumed_key.clone(),
+                CompareOp::Equal,
+                0,
+            ));
+            operations.push(TxnOp::put(consumed_key, expected.change.as_str(), None));
+        }
+        if crate::failpoints::controlled_error_or_abort("controller_allocation_before_txn").is_err()
+        {
+            return Err(AuthorityError::Unavailable);
+        }
+        if envelope.is_some_and(evidence_expired) {
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        let response = self
+            .coordination
+            .client()
+            .kv_client()
+            .txn(Txn::new().when(comparisons).and_then(operations))
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(_) => {
+                return match self.read_outcome(&expected.scope, &expected.change).await? {
+                    Some(receipt) if receipt.request_digest == digest => Ok(receipt),
+                    Some(_) => Err(AuthorityError::Conflict),
+                    None => Err(AuthorityError::UnknownCompletion),
+                };
+            }
+        };
+        if !response.succeeded() {
+            if let Some(receipt) = self.read_outcome(&expected.scope, &expected.change).await? {
+                return if receipt.request_digest == digest {
+                    Ok(receipt)
+                } else {
+                    Err(AuthorityError::Conflict)
+                };
+            }
+            return Err(AuthorityError::StaleExpected);
+        }
+        if crate::failpoints::controlled_error_or_abort("controller_allocation_after_txn").is_err()
+        {
+            return Err(AuthorityError::UnknownCompletion);
+        }
+        let revision = response
+            .header()
+            .map(|header| header.revision())
+            .filter(|revision| *revision > 0)
+            .ok_or(AuthorityError::UnknownCompletion)?;
+        let mut committed = receipt;
+        committed.revision = RecordRevision::new(revision as u64);
+        Ok(committed)
     }
 }

@@ -356,6 +356,22 @@ pub struct VerifiedEvidenceClaims {
 /// Applications must configure the verifier from their trusted framework
 /// binding; an envelope alone never proves a successful decision.
 pub trait TrustedEvidenceVerifier: Send + Sync {
+    /// Fixed placements supervised on every leadership acquisition.
+    /// The ordered node list is desired rank, never evidence of eligibility.
+    fn placements(&self) -> BTreeMap<Scope, Vec<InstanceId>> {
+        BTreeMap::new()
+    }
+
+    /// Supply data-plane evidence for the indicated candidate only. None
+    /// means no safe proof is available. Errors never authorize a transition.
+    fn attest<'a>(
+        &'a self,
+        _state: &'a AllocationState,
+        _change: &'a EvidenceChange,
+    ) -> AllocationFuture<'a, Option<EvidenceEnvelope>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn issuer(&self) -> &str;
 
     fn verify<'a>(&'a self, envelope: &'a EvidenceEnvelope) -> EvidenceFuture<'a>;
@@ -569,6 +585,7 @@ pub enum Change {
         node: InstanceId,
         session: SessionId,
     },
+    BeginRecovery(AllocationId),
     Rebind(StoreBinding),
     Exclude {
         requester: AllocationId,
@@ -750,6 +767,18 @@ pub fn validate_transition(
             )?;
             next.copies.insert(allocation.clone(), binding);
             next.recovering.insert(allocation);
+            true
+        }
+        Change::BeginRecovery(id) => {
+            if state.phase != Phase::Active
+                || !state.copies.contains_key(id)
+                || state.protected.contains(id)
+                || !next.recovering.insert(id.clone())
+            {
+                return Err(Error::InvalidTransition(
+                    "recovery requires an excluded live copy",
+                ));
+            }
             true
         }
         Change::Rebind(binding) => {
@@ -1176,6 +1205,28 @@ mod tests {
         .unwrap();
         assert_eq!(accepted.next.protected, BTreeSet::from([id("a"), id("b")]));
         assert_eq!(accepted.next.generation.value(), 3);
+        let excluded = accepted.next;
+        let begin = Change::BeginRecovery(id("c"));
+        assert!(validate_transition(&state, &expected(&state, "protected"), &begin).is_err());
+        let recovering = validate_transition(&excluded, &expected(&excluded, "begin"), &begin)
+            .unwrap()
+            .next;
+        assert!(!recovering.protected.contains(&id("c")));
+        assert!(
+            validate_transition(&recovering, &expected(&recovering, "duplicate"), &begin).is_err()
+        );
+        let restored = validate_transition(
+            &recovering,
+            &expected(&recovering, "admit"),
+            &Change::Admit {
+                allocation: id("c"),
+                evidence: evidence(&recovering, &id("c"), EvidenceDecision::CatchUpComplete),
+            },
+        )
+        .unwrap()
+        .next;
+        assert_eq!(restored.protected, state.protected);
+        assert_eq!(restored.copies, state.copies);
 
         let rejected = validate_transition(
             &state,
