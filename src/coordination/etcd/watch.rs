@@ -205,6 +205,25 @@ impl std::fmt::Debug for WatchSubscription {
 }
 
 impl WatchSubscription {
+    /// Consume one revision for snapshot-based observers. The flag reports
+    /// whether any event at this revision deleted lease-backed state.
+    /// Use this instead of next() when emitting one snapshot per revision.
+    pub async fn next_revision(&mut self) -> Result<(Revision, bool), WatchError> {
+        let first = self.next().await?;
+        let revision = first.revision();
+        let mut deleted = is_lease_backed_delete(&first);
+        // The watch uses unfragmented responses. A single response may
+        // contain several revisions, so leave later revisions queued.
+        while let Some(event) = self.pending_events.front() {
+            if event.revision() != revision {
+                break;
+            }
+            deleted |= is_lease_backed_delete(event);
+            self.pending_events.pop_front();
+        }
+        Ok((revision, deleted))
+    }
+
     /// Read the next semantic event.
     pub async fn next(&mut self) -> Result<WatchEvent, WatchError> {
         loop {

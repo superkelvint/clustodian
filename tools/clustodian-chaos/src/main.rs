@@ -132,6 +132,7 @@ async fn execute_trace(
     let mut current_config = trace.initial_config.clone();
     let mut active_faults = Vec::new();
     let mut previous_observer_revision = None;
+    let mut observed_sessions = std::collections::BTreeMap::new();
     for (action_index, action) in trace.actions.iter().enumerate() {
         while trace
             .faults
@@ -139,6 +140,17 @@ async fn execute_trace(
             .is_some_and(|fault| fault.action_index == action_index)
         {
             let scheduled = &trace.faults[fault_index];
+            if matches!(
+                &scheduled.fault,
+                Fault::Callback { .. } | Fault::Failpoint { .. }
+            ) {
+                // Callback and participant failpoint faults need a real
+                // transition to reach their boundary. Let the previous
+                // action settle first so a back-to-back preference-list
+                // update cannot supersede that transition.
+                wait_for_quiescence(&mut supervisor, &observer).await?;
+                wait_for_convergence(&observer, 30_000, &current_config).await?;
+            }
             if !matches!(
                 budget.admit(&scheduled.fault),
                 clustodian_chaos::FaultAdmission::Admitted
@@ -166,6 +178,7 @@ async fn execute_trace(
             &mut current_config,
             action,
             &observer,
+            &observed_sessions,
         )
         .await;
         let mut cleanup_error = None;
@@ -193,6 +206,12 @@ async fn execute_trace(
         })?;
         supervisor.record_observation(&snapshot)?;
         let observer_revision = snapshot.observer_revision.value();
+        observed_sessions.extend(
+            snapshot
+                .live_instances
+                .iter()
+                .map(|(id, session)| (id.clone(), *session)),
+        );
         let semantic_revision_delta = previous_observer_revision
             .map_or(0, |previous| observer_revision.saturating_sub(previous));
         previous_observer_revision = Some(observer_revision);
@@ -261,6 +280,7 @@ async fn apply_action(
     config: &mut ClusterConfig,
     action: &Action,
     observer: &ClusterObserver,
+    observed_sessions: &std::collections::BTreeMap<String, u64>,
 ) -> Result<(), ChaosError> {
     match action {
         Action::StartController { id } | Action::RestartController { id } => {
@@ -275,16 +295,33 @@ async fn apply_action(
         Action::CrashController { id } => {
             supervisor.crash_controller(id)?;
         }
-        Action::StartParticipant { id } | Action::RestartParticipant { id } => {
-            if matches!(action, Action::RestartParticipant { .. }) {
-                supervisor.stop_participant(id)?;
-            }
+        Action::StartParticipant { id } => {
             let participant = config
                 .participants
                 .iter()
                 .find(|participant| participant.id == *id)
                 .ok_or_else(|| ChaosError::InvalidArguments(format!("unknown participant {id}")))?;
             supervisor.start_participant(participant)?;
+        }
+        Action::RestartParticipant { id } => {
+            let previous_session = match observed_sessions.get(id).copied() {
+                Some(session) => Some(session),
+                None => observer
+                    .snapshot()
+                    .await
+                    .map_err(|error| ChaosError::InvalidArguments(error.to_string()))?
+                    .live_instances
+                    .get(id)
+                    .copied(),
+            };
+            supervisor.stop_participant(id)?;
+            let participant = config
+                .participants
+                .iter()
+                .find(|participant| participant.id == *id)
+                .ok_or_else(|| ChaosError::InvalidArguments(format!("unknown participant {id}")))?;
+            supervisor.start_participant(participant)?;
+            wait_for_participant_session_replacement(observer, id, previous_session).await?;
         }
         Action::GracefulStopParticipant { id } => {
             supervisor.stop_participant(id)?;
@@ -1094,10 +1131,18 @@ async fn wait_for_convergence(
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_millis(deadline_milliseconds);
     loop {
-        let snapshot = observer
-            .snapshot()
-            .await
-            .map_err(|error| ChaosError::InvalidArguments(error.to_string()))?;
+        let snapshot = match observer.snapshot().await {
+            Ok(snapshot) => snapshot,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(error) => {
+                return Err(ChaosError::InvalidArguments(format!(
+                    "observer did not recover before convergence deadline: {error}"
+                )))
+            }
+        };
         if let Some(violation) = check_safety(&snapshot).into_iter().next() {
             return Err(ChaosError::Invariant(violation));
         }
@@ -1110,6 +1155,60 @@ async fn wait_for_convergence(
             )));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_for_participant_session_replacement(
+    observer: &ClusterObserver,
+    instance: &str,
+    previous_session: Option<u64>,
+) -> Result<(), ChaosError> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let snapshot = observer
+            .snapshot()
+            .await
+            .map_err(|error| ChaosError::InvalidArguments(error.to_string()))?;
+        if snapshot
+            .live_instances
+            .get(instance)
+            .is_some_and(|session| previous_session != Some(*session))
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ChaosError::InvalidArguments(format!(
+                "participant {instance} did not register a replacement session"
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_participant_fenced_and_drained(
+    observer: &ClusterObserver,
+    instance: &str,
+) -> Result<(), ChaosError> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let snapshot = observer
+            .snapshot()
+            .await
+            .map_err(|error| ChaosError::InvalidArguments(error.to_string()))?;
+        let unregistered = !snapshot.live_instances.contains_key(instance);
+        let no_pending = snapshot
+            .pending_transitions
+            .iter()
+            .all(|transition| transition.instance != instance);
+        if unregistered && no_pending {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ChaosError::InvalidArguments(format!(
+                "participant {instance} did not expire and drain its pending transitions"
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 
@@ -1827,6 +1926,7 @@ async fn run_crash_case(
                 put_resource(&admin, changed_resource).await?;
                 wait_for_crash_exit(&mut supervisor, case.process, "node-1").await?;
                 assert_named_fault_hit(&supervisor, case.point)?;
+                wait_for_participant_fenced_and_drained(&observer, "node-1").await?;
                 supervisor.set_failpoint(case.point, "off")?;
                 supervisor.start_participant(
                     config
@@ -1845,6 +1945,7 @@ async fn run_crash_case(
             )?;
             wait_for_crash_exit(&mut supervisor, case.process, "node-1").await?;
             assert_named_fault_hit(&supervisor, case.point)?;
+            wait_for_participant_fenced_and_drained(&observer, "node-1").await?;
             supervisor.set_failpoint(case.point, "off")?;
             supervisor.start_participant(
                 config

@@ -233,10 +233,30 @@ Add the published crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-clustodian = "0.1.0"
+clustodian = "0.2.0"
 ```
 
 
+
+### Choosing a coordination backend in 0.2
+
+| Cargo features | Capability |
+|---|---|
+| Default (`etcd-runtime`) | Existing etcd controller, participants and observation |
+| No defaults | Deterministic models and planning |
+| No defaults + `partition-election` | Partition election contracts only |
+| No defaults + `zookeeper` | Session-scoped shard elections and readiness publication |
+| `controller-assigned` | etcd allocation authority and protected membership |
+
+For a ZooKeeper-only consumer, use this dependency declaration.
+
+```toml
+clustodian = { version = "0.2.0", default-features = false, features = ["zookeeper"] }
+```
+
+A shard election claim identifies a candidate. The application framework must
+fence earlier writes and verify recovery before advertising readiness.
+Controller-assigned promotion requires trusted evidence and configured placements.
 
 ## How it works
 
@@ -619,7 +639,7 @@ The goals are:
 - storage-agnostic;
 - application-RPC-agnostic.
 
-For runtime coordination, Clustodian uses etcd rather than ZooKeeper.
+The default controller runtime uses etcd. The optional ZooKeeper provider supports participant elections within individual partitions.
 
 The goal is **semantic portability**, not ZooKeeper API compatibility.
 

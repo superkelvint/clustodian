@@ -138,14 +138,23 @@ async fn run_observer() -> Result<(), Box<dyn std::error::Error>> {
     let (snapshot, mut watch) = observer.snapshot_and_watch_namespace().await?;
     append_observer_snapshot(&output, &snapshot)?;
     let mut last_revision = snapshot.observer_revision.value();
+    let mut authoritative_floor = snapshot.authoritative_revision;
     loop {
-        match watch.next().await {
-            Ok(event) => {
-                let revision = event.revision().value();
+        match watch.next_revision().await {
+            Ok((observed, deleted)) => {
+                let revision = observed.value();
                 if revision <= last_revision {
                     continue;
                 }
-                let snapshot = observer.snapshot_at_revision(event.revision()).await?;
+                if deleted {
+                    authoritative_floor = authoritative_floor
+                        .max(clustodian::observe::ObserverRevision::from_value(revision));
+                }
+                let snapshot = observer
+                    .snapshot_at_revision(observed)
+                    .await?
+                    .with_authoritative_floor(authoritative_floor);
+                authoritative_floor = snapshot.authoritative_revision;
                 append_observer_snapshot(&output, &snapshot)?;
                 last_revision = revision;
             }
@@ -155,8 +164,12 @@ async fn run_observer() -> Result<(), Box<dyn std::error::Error>> {
                     recovery,
                     clustodian::coordination::etcd::WatchRecovery::Namespace(_)
                 ) {
-                    let snapshot = observer.snapshot().await?;
+                    let snapshot = observer
+                        .snapshot()
+                        .await?
+                        .with_authoritative_floor(authoritative_floor);
                     last_revision = snapshot.observer_revision.value();
+                    authoritative_floor = authoritative_floor.max(snapshot.authoritative_revision);
                     append_observer_snapshot(&output, &snapshot)?;
                 }
             }

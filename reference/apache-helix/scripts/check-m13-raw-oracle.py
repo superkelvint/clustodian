@@ -83,7 +83,9 @@ def main():
         elif len(parts) == 5 and parts[0] == "current-state":
             instance = segment(parts[1])
             try:
-                session = int(segment(parts[2]))
+                # Session ids are numeric path components; the other path
+                # components use the coordination key's hex encoding.
+                session = int(parts[2])
             except ValueError as error:
                 fail(f"invalid CurrentState session {parts[2]!r}: {error}")
             resource = segment(parts[3])
