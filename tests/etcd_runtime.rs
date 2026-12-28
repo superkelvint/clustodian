@@ -1973,6 +1973,355 @@ async fn allocation_authority_executes_stale_coordination_fixtures() {
     }
 }
 
+#[cfg(feature = "controller-assigned")]
+#[tokio::test]
+async fn allocation_authority_executes_accepted_coordination_fixtures() {
+    use clustodian::coordination::allocation::{
+        AllocationAuthority, AllocationId, AllocationState, AssignmentTerm, Change, ChangeId,
+        EvidenceChange, EvidenceDecision, EvidenceEnvelope, EvidenceFuture, Expected,
+        MembershipGeneration, RecordRevision, Scope as AllocationScope, StoreBinding,
+        TrustedEvidenceVerifier, VerifiedEvidenceClaims,
+    };
+    use clustodian::coordination::etcd::EtcdAllocationAuthority;
+    use serde_json::Value;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FixtureVerifier(Arc<Mutex<VerifiedEvidenceClaims>>);
+    impl TrustedEvidenceVerifier for FixtureVerifier {
+        fn issuer(&self) -> &str {
+            "coordination-v1-fixture"
+        }
+
+        fn verify<'a>(&'a self, _: &'a EvidenceEnvelope) -> EvidenceFuture<'a> {
+            let claims = self.0.lock().unwrap().clone();
+            Box::pin(async move { Ok(claims) })
+        }
+    }
+
+    async fn submit_fixture_evidence(
+        authority: &EtcdAllocationAuthority,
+        claims_state: &Arc<Mutex<VerifiedEvidenceClaims>>,
+        state: &AllocationState,
+        binding: &StoreBinding,
+        decision: EvidenceDecision,
+        resulting_protected: BTreeSet<AllocationId>,
+        approver: Option<&StoreBinding>,
+        change: EvidenceChange,
+        counter: u64,
+        case_id: &str,
+        now: u64,
+    ) -> clustodian::coordination::allocation::CommittedChange {
+        *claims_state.lock().unwrap() = VerifiedEvidenceClaims {
+            scope: state.scope.clone(),
+            revision: state.revision,
+            term: state.term,
+            generation: state.generation,
+            allocation: binding.allocation.clone(),
+            store_uuid: binding.store_uuid.clone(),
+            session: binding.session,
+            round: format!("{case_id}-round-{counter}"),
+            decision,
+            previous_protected: state.protected.clone(),
+            resulting_protected,
+            approver: approver.map(|value| value.allocation.clone()),
+            approver_session: approver.map(|value| value.session),
+        };
+        let envelope = EvidenceEnvelope::new(
+            "coordination-v1-fixture",
+            format!("{case_id}-evidence-{counter}"),
+            now + 120_000,
+            format!("fixture evidence {case_id} {counter}").into_bytes(),
+        )
+        .unwrap();
+        authority
+            .submit_verified(
+                Expected {
+                    scope: state.scope.clone(),
+                    revision: state.revision,
+                    term: state.term,
+                    generation: state.generation,
+                    change: ChangeId::sequenced(
+                        "fixture-provider",
+                        counter,
+                        format!("{case_id}-{counter}"),
+                    )
+                    .unwrap(),
+                },
+                change,
+                envelope,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{case_id} provider transition failed: {error}"))
+    }
+
+    let Some(fixture) = EtcdFixture::new() else {
+        return;
+    };
+    let backend = fixture.connect().await.expect("etcd becomes ready");
+    let election = ControllerElection::new(
+        backend.clone(),
+        ControllerElectionConfig {
+            cluster: String::from("test"),
+            controller_id: String::from("coordination-accepted-fixture-controller"),
+            lease_ttl_ms: 2_000,
+        },
+    )
+    .await
+    .expect("controller election configured");
+    let leadership = election.acquire().await.expect("controller elected");
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/coordination-v1");
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(root.join("manifest.json")).expect("fixture manifest exists"),
+    )
+    .expect("fixture manifest is JSON");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is after the epoch")
+        .as_millis() as u64;
+    let accepted_cases: Vec<_> = manifest["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry["operation"].as_str(),
+                Some("assignment" | "exclusion" | "readmission")
+            ) && entry["outcome"] == "accepted"
+        })
+        .collect();
+    assert_eq!(accepted_cases.len(), 3);
+
+    for entry in accepted_cases {
+        let file = entry["file"].as_str().unwrap();
+        let fixture_data: Value =
+            serde_json::from_slice(&fs::read(root.join(file)).expect("fixture exists"))
+                .expect("fixture JSON");
+        let case_id = fixture_data["case_id"].as_str().unwrap();
+        let operation = fixture_data["operation"].as_str().unwrap();
+        let event = &fixture_data["events"][0];
+        let scope = AllocationScope::new(
+            format!("coordination-v1-{operation}"),
+            resource("coordination-v1-fixture-resource"),
+            format!("fixture-resource-{operation}"),
+            partition(&format!("fixture-{operation}")),
+            "fixture-configuration",
+        )
+        .unwrap();
+        let mut participants = Vec::new();
+        let mut bindings = BTreeMap::new();
+        for name in ["allocation-a", "allocation-b", "allocation-c"] {
+            let node = format!("fixture-{operation}-{name}");
+            let participant = backend
+                .register(
+                    instance(&node),
+                    RegistrationOptions::new(Duration::from_secs(30)).unwrap(),
+                )
+                .await
+                .expect("fixture participant registered");
+            bindings.insert(
+                name.to_owned(),
+                StoreBinding::new(
+                    AllocationId::new(name).unwrap(),
+                    format!("fixture-store-{operation}-{name}"),
+                    instance(&node),
+                    participant.session_id(),
+                )
+                .unwrap(),
+            );
+            participants.push(participant);
+        }
+        let binding_a = bindings.get("allocation-a").unwrap();
+        let binding_b = bindings.get("allocation-b").unwrap();
+        let binding_c = bindings.get("allocation-c").unwrap();
+        let claims_state = Arc::new(Mutex::new(VerifiedEvidenceClaims {
+            scope: scope.clone(),
+            revision: RecordRevision::new(0),
+            term: AssignmentTerm::new(0),
+            generation: MembershipGeneration::new(0),
+            allocation: binding_a.allocation.clone(),
+            store_uuid: binding_a.store_uuid.clone(),
+            session: binding_a.session,
+            round: String::from("uninitialized"),
+            decision: EvidenceDecision::FreshEmptyStore,
+            previous_protected: BTreeSet::new(),
+            resulting_protected: BTreeSet::from([binding_a.allocation.clone()]),
+            approver: None,
+            approver_session: None,
+        }));
+        let authority = EtcdAllocationAuthority::new(backend.clone(), leadership.authority())
+            .unwrap()
+            .with_evidence_verifier(Arc::new(FixtureVerifier(Arc::clone(&claims_state))))
+            .unwrap();
+        let mut counter = 1;
+        let initial = authority.read(&scope).await.unwrap();
+        submit_fixture_evidence(
+            &authority,
+            &claims_state,
+            &initial,
+            binding_a,
+            EvidenceDecision::FreshEmptyStore,
+            BTreeSet::from([binding_a.allocation.clone()]),
+            None,
+            EvidenceChange::Bootstrap(binding_a.clone()),
+            counter,
+            case_id,
+            now,
+        )
+        .await;
+        counter += 1;
+        let preparing = authority.read(&scope).await.unwrap();
+        submit_fixture_evidence(
+            &authority,
+            &claims_state,
+            &preparing,
+            binding_a,
+            EvidenceDecision::TermInstalled,
+            preparing.protected.clone(),
+            None,
+            EvidenceChange::Activate(binding_a.allocation.clone()),
+            counter,
+            case_id,
+            now,
+        )
+        .await;
+        counter += 1;
+
+        for binding in [binding_b, binding_c] {
+            if operation != "exclusion" && binding.allocation == binding_c.allocation {
+                break;
+            }
+            let current = authority.read(&scope).await.unwrap();
+            authority
+                .submit(
+                    Expected {
+                        scope: scope.clone(),
+                        revision: current.revision,
+                        term: current.term,
+                        generation: current.generation,
+                        change: ChangeId::sequenced(
+                            "fixture-provider",
+                            counter,
+                            format!("{case_id}-recovering-{}", binding.allocation.as_str()),
+                        )
+                        .unwrap(),
+                    },
+                    Change::AddRecovering(binding.clone()),
+                )
+                .await
+                .expect("fixture recovering copy recorded");
+            counter += 1;
+            if operation == "readmission" {
+                continue;
+            }
+            let current = authority.read(&scope).await.unwrap();
+            let mut resulting = current.protected.clone();
+            resulting.insert(binding.allocation.clone());
+            submit_fixture_evidence(
+                &authority,
+                &claims_state,
+                &current,
+                binding,
+                EvidenceDecision::CatchUpComplete,
+                resulting,
+                Some(binding_a),
+                EvidenceChange::Admit(binding.allocation.clone()),
+                counter,
+                case_id,
+                now,
+            )
+            .await;
+            counter += 1;
+        }
+
+        let before = authority.read(&scope).await.unwrap();
+        let resulting_protected: BTreeSet<_> = fixture_data["expected"]["protected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+            .collect();
+        let target_result = match operation {
+            "assignment" => {
+                let retained = resulting_protected.clone();
+                submit_fixture_evidence(
+                    &authority,
+                    &claims_state,
+                    &before,
+                    binding_b,
+                    EvidenceDecision::AssignmentSafe,
+                    retained.clone(),
+                    None,
+                    EvidenceChange::Assign {
+                        allocation: binding_b.allocation.clone(),
+                        retained,
+                    },
+                    counter,
+                    case_id,
+                    now,
+                )
+                .await
+            }
+            "exclusion" => {
+                let remove: BTreeSet<_> = event["remove"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|value| AllocationId::new(value.as_str().unwrap()).unwrap())
+                    .collect();
+                submit_fixture_evidence(
+                    &authority,
+                    &claims_state,
+                    &before,
+                    binding_a,
+                    EvidenceDecision::ExclusionApproved,
+                    resulting_protected.clone(),
+                    None,
+                    EvidenceChange::Exclude { remove },
+                    counter,
+                    case_id,
+                    now,
+                )
+                .await
+            }
+            "readmission" => {
+                submit_fixture_evidence(
+                    &authority,
+                    &claims_state,
+                    &before,
+                    binding_b,
+                    EvidenceDecision::CatchUpComplete,
+                    resulting_protected.clone(),
+                    Some(binding_a),
+                    EvidenceChange::Admit(binding_b.allocation.clone()),
+                    counter,
+                    case_id,
+                    now,
+                )
+                .await
+            }
+            _ => unreachable!(),
+        };
+        let final_state = authority.read(&scope).await.unwrap();
+        assert_eq!(target_result.protected, resulting_protected, "{file}");
+        assert_eq!(final_state.protected, resulting_protected, "{file}");
+        assert!(target_result.revision > before.revision, "{file}");
+        assert_eq!(
+            final_state.generation.value(),
+            before.generation.value() + 1,
+            "{file}"
+        );
+        if operation == "assignment" {
+            assert_eq!(final_state.primary, Some(binding_b.allocation.clone()));
+            assert_eq!(final_state.term.value(), before.term.value() + 1);
+        } else {
+            assert_eq!(final_state.primary, Some(binding_a.allocation.clone()));
+        }
+        drop(participants);
+    }
+}
+
 #[tokio::test]
 async fn public_cluster_facade_rejects_invalid_configuration_before_connecting() {
     let invalid_configs = [
