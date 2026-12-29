@@ -4,8 +4,8 @@
 //! bounded request handle and a committed receipt or an authority error.
 
 use crate::coordination::allocation::{
-    AllocationId, AllocationRuntimeAuthority, AllocationState, AuthorityError, Change, CommittedChange,
-    EvidenceChange, EvidenceEnvelope, Expected, StoreBinding,
+    AllocationId, AllocationRuntimeAuthority, AllocationState, AuthorityError, Change,
+    CommittedChange, EvidenceChange, EvidenceEnvelope, Expected, StoreBinding,
 };
 use crate::coordination::allocation::{Phase, Scope};
 use crate::model::{InstanceId, SessionId};
