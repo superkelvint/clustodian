@@ -116,7 +116,7 @@ Place one parameterized harness in tests/backend_conformance/ with an integratio
 
 | Schedule | Required assertions on both providers |
 |---|---|
-| API and packaging | Compile an external consumer from the packaged crate with default, deterministic-only, ZooKeeper-only, etcd-only and combined features. Combined binary changes backend by config alone. ZooKeeper-only dependency tree excludes etcd-client. Unsupported combinations fail before I/O |
+| API and packaging | Compile an external consumer from the packaged crate with default, deterministic-only, allocation-core-only, ZooKeeper-only, etcd-only and combined features. Combined binary changes backend by config alone. Allocation-core-only and ZooKeeper-only dependency trees exclude etcd-client. Unsupported combinations fail before I/O |
 | Lifecycle and admin | Apply identical configuration twice, race updates, remove and recreate a resource, replay old writes and transfer modes. One owner per resource, no orphan serving state, no stale mutation |
 | Snapshot coherence | Pause after reading each dependency. Expire a participant, replace its slot and change placement before publication. Old publish fails. Observer yields a complete earlier or later image or uncertainty, never a mixture |
 | Controller failover | Kill active controller before and after output commit. Pause old process beyond expiry, elect successor, resume old writer. No stale publication, duplicate queue delivery from replay or term change on healthy shards merely due to controller replacement |
