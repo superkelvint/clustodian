@@ -17,12 +17,12 @@ fn descriptor_key(scope: &DescriptorScope) -> String {
 }
 
 fn read_error(_error: CoordinationError) -> DescriptorError {
-    DescriptorDescriptorError::Unavailable
+    DescriptorError::Unavailable
 }
 
 fn write_error(error: CoordinationError) -> DescriptorError {
     match error {
-        CoordinationError::StaleRevision => DescriptorDescriptorError::Conflict,
+        CoordinationError::StaleRevision => DescriptorError::Conflict,
         _ => DescriptorError::UnknownCompletion,
     }
 }
@@ -73,7 +73,7 @@ impl DescriptorStore for EtcdCoordination {
         &'a self,
         scope: &'a DescriptorScope,
         value: Vec<u8>,
-    ) -> CoordinationFuture<'a, DescriptorRecord> {
+    ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
             let key = descriptor_key(scope);
             let value_string = value_to_string(DescriptorPayload::live(value.clone()))?;
@@ -82,7 +82,7 @@ impl DescriptorStore for EtcdCoordination {
                 .await
                 .map_err(write_error)?;
             if !result.applied() {
-                return Err(Error::Conflict);
+                return Err(DescriptorError::Conflict);
             }
             Ok(record(
                 scope.clone(),
@@ -97,18 +97,18 @@ impl DescriptorStore for EtcdCoordination {
         scope: &'a DescriptorScope,
         expected: DescriptorVersion,
         value: Vec<u8>,
-    ) -> CoordinationFuture<'a, DescriptorRecord> {
+    ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
             let expected = expected
                 .etcd_value()
                 .and_then(|value| i64::try_from(value).ok())
                 .and_then(|value| Revision::new(value).ok())
-                .ok_or(Error::Conflict)?;
-            let current = self.descriptor_read(scope).await?.ok_or(Error::Conflict)?;
+                .ok_or(DescriptorError::Conflict)?;
+            let current = self.descriptor_read(scope).await?.ok_or(DescriptorError::Conflict)?;
             if current.version() != &DescriptorVersion::etcd(expected.value() as u64)
                 || current.value().is_none()
             {
-                return Err(Error::Conflict);
+                return Err(DescriptorError::Conflict);
             }
             let value_string = value_to_string(DescriptorPayload::live(value.clone()))?;
             let result = self
@@ -116,7 +116,7 @@ impl DescriptorStore for EtcdCoordination {
                 .await
                 .map_err(write_error)?;
             if !result.applied() {
-                return Err(Error::Conflict);
+                return Err(DescriptorError::Conflict);
             }
             Ok(record(
                 scope.clone(),
@@ -130,18 +130,18 @@ impl DescriptorStore for EtcdCoordination {
         &'a self,
         scope: &'a DescriptorScope,
         expected: DescriptorVersion,
-    ) -> CoordinationFuture<'a, DescriptorRecord> {
+    ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
             let expected = expected
                 .etcd_value()
                 .and_then(|value| i64::try_from(value).ok())
                 .and_then(|value| Revision::new(value).ok())
-                .ok_or(Error::Conflict)?;
-            let current = self.descriptor_read(scope).await?.ok_or(Error::Conflict)?;
+                .ok_or(DescriptorError::Conflict)?;
+            let current = self.descriptor_read(scope).await?.ok_or(DescriptorError::Conflict)?;
             if current.version() != &DescriptorVersion::etcd(expected.value() as u64)
                 || current.value().is_none()
             {
-                return Err(Error::Conflict);
+                return Err(DescriptorError::Conflict);
             }
             let value_string = value_to_string(DescriptorPayload::tombstone())?;
             let result = self
@@ -149,7 +149,7 @@ impl DescriptorStore for EtcdCoordination {
                 .await
                 .map_err(write_error)?;
             if !result.applied() {
-                return Err(Error::Conflict);
+                return Err(DescriptorError::Conflict);
             }
             Ok(record(scope.clone(), None, result.revision())?)
         })
@@ -158,7 +158,7 @@ impl DescriptorStore for EtcdCoordination {
     fn descriptors<'a>(
         &'a self,
         cluster_incarnation: &'a str,
-    ) -> CoordinationFuture<'a, Vec<DescriptorRecord>> {
+    ) -> DescriptorFuture<'a, Vec<DescriptorRecord>> {
         Box::pin(async move {
             let snapshot = self.controller_snapshot().await.map_err(read_error)?;
             let prefix = format!("descriptor-v1/{}/", encode_segment(cluster_incarnation));
@@ -180,7 +180,7 @@ impl DescriptorStore for EtcdCoordination {
                 let resource_name = decode_segment(resource_segment).map_err(read_error)?;
                 let incarnation = decode_segment(incarnation_segment).map_err(read_error)?;
                 let resource = ResourceId::try_from(resource_name.as_str())
-                    .map_err(|_| Error::Unavailable)?;
+                    .map_err(|_| DescriptorError::Unavailable)?;
                 let scope = DescriptorScope::new(
                     cluster_incarnation.to_owned(),
                     resource,
