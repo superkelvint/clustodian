@@ -422,6 +422,119 @@ impl ZookeeperCoordination {
         self.ensure_directory(&resource_path).await
     }
 
+    async fn persist_descriptor_request(
+        &self,
+        scope: &DescriptorScope,
+        request_id: &str,
+        mutation: DescriptorMutation,
+        expected_version: Option<i32>,
+        payload: DescriptorPayload,
+        result_value: Option<Vec<u8>>,
+        result_version: u64,
+    ) -> Result<DescriptorRecord, DescriptorError> {
+        if request_id.is_empty() {
+            return Err(DescriptorError::InvalidIdentity);
+        }
+        self.ensure_descriptor_scope(scope).await?;
+        self.ensure_directory(&self.descriptor_requests_path(scope))
+            .await?;
+        if let Some(record) = self
+            .resolve_descriptor_request(scope, request_id, &mutation)
+            .await?
+        {
+            return Ok(record);
+        }
+
+        let outcome = DescriptorOutcome::new(
+            mutation.clone(),
+            result_value,
+            Some(result_version),
+        )
+        .encode()?;
+        let payload = payload.encode()?;
+        let request_path = self.descriptor_request_path(scope, request_id);
+        let mut multi = self.client.new_multi_writer();
+        match expected_version {
+            Some(version) => {
+                multi
+                    .add_set_data(&self.versioned_descriptor_path(scope), &payload, Some(version))
+                    .map_err(map_write_error)?;
+            }
+            None => {
+                multi
+                    .add_create(
+                        &self.versioned_descriptor_path(scope),
+                        &payload,
+                        &CreateMode::Persistent.with_acls(Acls::creator_all()),
+                    )
+                    .map_err(map_write_error)?;
+            }
+        }
+        multi
+            .add_create(
+                &request_path,
+                &outcome,
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            )
+            .map_err(map_write_error)?;
+        let result = multi.commit().await;
+        if let Some(record) = self
+            .resolve_descriptor_request(scope, request_id, &mutation)
+            .await?
+        {
+            return Ok(record);
+        }
+        match result {
+            Ok(_) => Err(DescriptorError::UnknownCompletion),
+            Err(error) => Err(map_write_error(error.into()).into()),
+        }
+    }
+
+    async fn resolve_descriptor_request(
+        &self,
+        scope: &DescriptorScope,
+        request_id: &str,
+        mutation: &DescriptorMutation,
+    ) -> Result<Option<DescriptorRecord>, DescriptorError> {
+        let path = self.descriptor_request_path(scope, request_id);
+        match self.client.get_data(&path).await {
+            Ok((bytes, _)) => {
+                let outcome = DescriptorOutcome::decode(&bytes)?;
+                if !outcome.matches(mutation) {
+                    return Err(DescriptorError::Conflict);
+                }
+                let version = outcome
+                    .zookeeper_version()
+                    .ok_or(DescriptorError::CorruptState)?;
+                Ok(Some(DescriptorRecord::new(
+                    scope.clone(),
+                    outcome.result_value(),
+                    DescriptorVersion::zookeeper(version),
+                )))
+            }
+            Err(zookeeper_client::Error::NoNode) => Ok(None),
+            Err(error) => Err(map_read_error(error).into()),
+        }
+    }
+
+    fn descriptor_requests_path(&self, scope: &DescriptorScope) -> String {
+        format!(
+            "{}/clusters/{}/resources/{}/{}/descriptor-v1-requests",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+        )
+    }
+
+    fn descriptor_request_path(&self, scope: &DescriptorScope, request_id: &str) -> String {
+        format!(
+            "{}/{}",
+            self.descriptor_requests_path(scope),
+            encode_segment(request_id),
+        )
+    }
+
     fn versioned_descriptor_path(&self, scope: &DescriptorScope) -> String {
         format!(
             "{}/clusters/{}/resources/{}/{}/descriptor-v1",
