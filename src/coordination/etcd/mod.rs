@@ -3,6 +3,7 @@
 #[cfg(feature = "controller-assigned")]
 mod allocation;
 mod metadata;
+mod descriptor;
 mod session;
 mod watch;
 
@@ -742,6 +743,15 @@ impl EtcdCoordination {
         value: &str,
     ) -> Result<bool, CoordinationError> {
         metadata::compare_and_put_absent(self, key, value).await
+    }
+
+    /// Put metadata only when absent and return the exact transaction revision.
+    pub async fn put_metadata_if_absent_with_revision(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<CasResult, CoordinationError> {
+        metadata::compare_and_put_absent_with_revision(self, key, value).await
     }
 
     /// Advance a numeric metadata watermark without allowing it to regress.
