@@ -7,7 +7,7 @@ license = "Apache-2.0"
 description = "A Rust control-plane library for partitioned, replicated systems, porting Apache Helix semantics."
 repository = "https://github.com/superkelvint/clustodian"
 readme = "README.md"
-keywords = ["distributed-systems", "control-plane", "rebalancing", "etcd"]
+keywords = ["distributed-systems", "control-plane", "rebalancing", "replication", "etcd"]
 categories = ["asynchronous", "algorithms"]
 # Keep workspace laboratories, examples, scripts, and generated artifacts out
 # of the published library. This policy belongs to the package, not the
