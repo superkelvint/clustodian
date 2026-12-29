@@ -2,6 +2,12 @@
 
 Proposed release contract. Audit baseline [main dc956738](https://github.com/superkelvint/clustodian/tree/dc956738d0141689a48207fde99921677fc02c03), merged 0.2.0 release PR. The requirements below are unimplemented targets unless explicitly described as observed.
 
+## Implementation checkpoint
+
+The first code slice is on this branch: `allocation-core` exposes provider-neutral allocation contracts and validation without enabling etcd. The shared controller allocation worker consumes `AllocationRuntimeAuthority`; the existing etcd authority implements that port, and `controller-assigned` remains the compatibility feature bundle.
+
+This does not establish backend parity. The cluster, admin, observer, participant and controller runtime still use etcd types directly. ZooKeeper still provides its existing partition-election path only. No shared cluster snapshot/commit port or live backend-conformance evidence has been implemented yet.
+
 ## Release decision
 
 An application selects a backend at startup. The same compiled application, resource specifications, transition handlers, observer predicates, authority verifier and recovery policy must run against either three-member ensemble. Switching an empty deployment changes only connection configuration and credentials. Existing etcd deployments retain their data and default configuration. Existing clients may continue using backend-specific extensions.
