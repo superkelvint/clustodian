@@ -3,8 +3,7 @@
 use super::{encode_segment, EtcdCoordination};
 use crate::coordination::allocation::{
     validate_transition, AllocationAuthority, AllocationFuture, AllocationRuntimeAuthority,
-    AllocationState, AssignmentProof,
-    AuthorityError, Change, ChangeId, CommittedChange, EvidenceChange, EvidenceDecision,
+    AllocationState, AssignmentProof, AuthorityError, Change, ChangeId, CommittedChange, EvidenceChange, EvidenceDecision,
     EvidenceEnvelope, EvidenceRef, Expected, Invalidation, RecordRevision, Resolution, Scope,
     TrustedEvidenceVerifier,
 };
@@ -607,7 +606,6 @@ impl AllocationAuthority for EtcdAllocationAuthority {
             self.commit_change(expected, change, digest, None).await
         })
     }
-
 
     fn resolve<'a>(
         &'a self,
