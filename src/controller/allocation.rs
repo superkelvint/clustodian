@@ -134,14 +134,14 @@ impl AllocationWorkerHandle {
 
 /// Single-owner worker that applies explicit allocation requests under the
 /// active controller lease.
-pub struct ControllerAllocationWorker<A: AllocationRuntimeAuthority> {
-    authority: A,
+pub struct ControllerAllocationWorker {
+    authority: Box<dyn AllocationRuntimeAuthority>,
     requests: mpsc::Receiver<Request>,
 }
 
-impl<A: AllocationRuntimeAuthority> ControllerAllocationWorker<A> {
+impl ControllerAllocationWorker {
     /// Build a worker and a bounded handle. Capacity is clamped to at least one.
-    pub fn channel(
+    pub fn channel<A: AllocationRuntimeAuthority + 'static>(
         authority: A,
         capacity: usize,
     ) -> (AllocationWorkerHandle, Self) {
@@ -149,7 +149,7 @@ impl<A: AllocationRuntimeAuthority> ControllerAllocationWorker<A> {
         (
             AllocationWorkerHandle { sender },
             Self {
-                authority,
+                authority: Box::new(authority),
                 requests,
             },
         )
@@ -175,7 +175,7 @@ impl<A: AllocationRuntimeAuthority> ControllerAllocationWorker<A> {
     }
 
     async fn process_requests(
-        authority: &A,
+        authority: &dyn AllocationRuntimeAuthority,
         requests: &mut mpsc::Receiver<Request>,
     ) {
         loop {
@@ -243,7 +243,7 @@ impl<A: AllocationRuntimeAuthority> ControllerAllocationWorker<A> {
     }
 }
 
-async fn supervise<A: AllocationRuntimeAuthority>(authority: &A) {
+async fn supervise(authority: &dyn AllocationRuntimeAuthority) {
     let placements = authority
         .verifier()
         .map(|v| v.placements())
@@ -265,8 +265,8 @@ async fn supervise<A: AllocationRuntimeAuthority>(authority: &A) {
     }
 }
 
-async fn reconcile<A: AllocationRuntimeAuthority>(
-    authority: &A,
+async fn reconcile(
+    authority: &dyn AllocationRuntimeAuthority,
     scope: &Scope,
     rank: &[InstanceId],
 ) -> Result<(), AuthorityError> {
