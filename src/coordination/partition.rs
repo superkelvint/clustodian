@@ -68,7 +68,7 @@ pub struct DescriptorVersion {
     value: u64,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum DescriptorBackend {
     Etcd,
     Zookeeper,
@@ -187,15 +187,15 @@ impl DescriptorPayload {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let value: Self = serde_json::from_slice(bytes).map_err(|_| Error::CorruptState)?;
+        let value: Self = serde_json::from_slice(bytes).map_err(|_| Error::Unavailable)?;
         if value.schema != 1 {
-            return Err(Error::CorruptState);
+            return Err(Error::Unavailable);
         }
         Ok(value)
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {
-        serde_json::to_vec(self).map_err(|_| Error::CorruptState)
+        serde_json::to_vec(self).map_err(|_| Error::Unavailable)
     }
 
     pub(crate) fn value(self) -> Option<Vec<u8>> {
@@ -463,7 +463,6 @@ pub enum Error {
     UnknownCompletion,
     Unavailable,
     UnsupportedConfiguration,
-    CorruptState,
 }
 
 /// Backend-independent participant election and readiness publication port.
