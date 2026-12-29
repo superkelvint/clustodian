@@ -246,16 +246,6 @@ pub(crate) async fn compare_and_put_absent(
     key: &str,
     value: &str,
 ) -> Result<bool, CoordinationError> {
-    Ok(compare_and_put_absent_with_revision(backend, key, value)
-        .await?
-        .applied())
-}
-
-pub(crate) async fn compare_and_put_absent_with_revision(
-    backend: &EtcdCoordination,
-    key: &str,
-    value: &str,
-) -> Result<CasResult, CoordinationError> {
     let client = backend.client();
     let encoded_key = backend.metadata_key(key);
     let mut operations = vec![TxnOp::put(encoded_key.clone(), value, None)];
@@ -270,10 +260,7 @@ pub(crate) async fn compare_and_put_absent_with_revision(
                 .and_then(operations),
         )
         .await?;
-    Ok(CasResult {
-        applied: response.succeeded(),
-        revision: revision_from_header(response.header())?,
-    })
+    Ok(response.succeeded())
 }
 
 pub(crate) async fn initialize_authoritative_input_marker(
