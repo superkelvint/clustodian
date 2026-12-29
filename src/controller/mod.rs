@@ -1,6 +1,6 @@
 //! Deterministic controller stages and the etcd-backed controller runtime.
 
-#[cfg(feature = "controller-assigned")]
+#[cfg(feature = "allocation-core")]
 mod allocation;
 mod intermediate_state;
 mod message_generation;
@@ -9,7 +9,7 @@ mod message_throttle;
 #[cfg(feature = "etcd-runtime")]
 mod runtime;
 
-#[cfg(feature = "controller-assigned")]
+#[cfg(feature = "allocation-core")]
 pub use allocation::{
     AllocationOperation, AllocationWorkerHandle, ControllerAllocationWorker, PrimaryRequests,
 };
