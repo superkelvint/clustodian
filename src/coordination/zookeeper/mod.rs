@@ -4,10 +4,13 @@
 //! whether the candidate's application data is safe to serve.
 
 use super::partition::{
-    ActivationId, Candidacy, Candidate, CoordinationFuture, DescriptorPayload, DescriptorRecord,
-    DescriptorScope, DescriptorStore, DescriptorVersion, EpochClaim, Error, Invalidation, JoinId,
-    Observation, PartitionCoordination, ProcessId, ReadyBinding, ReadyOwner, RegisteredReplica,
-    Registration, RoundId, Scope, Slot,
+    ActivationId, Candidacy, Candidate, CoordinationFuture, EpochClaim, Error, Invalidation,
+    JoinId, Observation, PartitionCoordination, ProcessId, ReadyBinding, ReadyOwner,
+    RegisteredReplica, Registration, RoundId, Scope, Slot,
+};
+use super::descriptor::{
+    DescriptorError, DescriptorFuture, DescriptorPayload, DescriptorRecord, DescriptorScope,
+    DescriptorStore, DescriptorVersion,
 };
 use crate::model::{ResourceId, SessionId};
 use serde::{Deserialize, Serialize};
@@ -97,7 +100,7 @@ impl DescriptorStore for ZookeeperCoordination {
     fn descriptor_read<'a>(
         &'a self,
         scope: &'a DescriptorScope,
-    ) -> CoordinationFuture<'a, Option<DescriptorRecord>> {
+    ) -> DescriptorFuture<'a, Option<DescriptorRecord>> {
         Box::pin(async move {
             self.ensure_descriptor_scope(scope).await?;
             let path = self.versioned_descriptor_path(scope);
@@ -111,7 +114,7 @@ impl DescriptorStore for ZookeeperCoordination {
                     )))
                 }
                 Err(zookeeper_client::Error::NoNode) => Ok(None),
-                Err(error) => Err(map_read_error(error)),
+                Err(error) => Err(map_read_error(error).into()),
             }
         })
     }
@@ -120,7 +123,7 @@ impl DescriptorStore for ZookeeperCoordination {
         &'a self,
         scope: &'a DescriptorScope,
         value: Vec<u8>,
-    ) -> CoordinationFuture<'a, DescriptorRecord> {
+    ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
             self.ensure_descriptor_scope(scope).await?;
             let path = self.versioned_descriptor_path(scope);
@@ -146,18 +149,18 @@ impl DescriptorStore for ZookeeperCoordination {
         scope: &'a DescriptorScope,
         expected: DescriptorVersion,
         value: Vec<u8>,
-    ) -> CoordinationFuture<'a, DescriptorRecord> {
+    ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
             self.ensure_descriptor_scope(scope).await?;
             let version = expected
                 .zookeeper_value()
                 .and_then(|version| i32::try_from(version).ok())
-                .ok_or(Error::Conflict)?;
-            let current = self.descriptor_read(scope).await?.ok_or(Error::Conflict)?;
+                .ok_or(DescriptorError::Conflict)?;
+            let current = self.descriptor_read(scope).await?.ok_or(DescriptorError::Conflict)?;
             if current.version() != &expected || current.value().is_none() {
-                return Err(Error::Conflict);
+                return Err(DescriptorError::Conflict);
             }
-            let next = version.checked_add(1).ok_or(Error::Unavailable)?;
+            let next = version.checked_add(1).ok_or(DescriptorError::Unavailable)?;
             let bytes = DescriptorPayload::live(value.clone()).encode()?;
             let mut multi = self.client.new_multi_writer();
             multi
@@ -179,14 +182,14 @@ impl DescriptorStore for ZookeeperCoordination {
         &'a self,
         scope: &'a DescriptorScope,
         expected: DescriptorVersion,
-    ) -> CoordinationFuture<'a, DescriptorRecord> {
+    ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
             self.ensure_descriptor_scope(scope).await?;
             let expected = expected
                 .zookeeper_value()
                 .and_then(|version| i32::try_from(version).ok())
-                .ok_or(Error::Conflict)?;
-            let next = expected.checked_add(1).ok_or(Error::Unavailable)?;
+                .ok_or(DescriptorError::Conflict)?;
+            let next = expected.checked_add(1).ok_or(DescriptorError::Unavailable)?;
             let bytes = DescriptorPayload::tombstone().encode()?;
             let mut multi = self.client.new_multi_writer();
             multi
@@ -207,7 +210,7 @@ impl DescriptorStore for ZookeeperCoordination {
     fn descriptors<'a>(
         &'a self,
         cluster_incarnation: &'a str,
-    ) -> CoordinationFuture<'a, Vec<DescriptorRecord>> {
+    ) -> DescriptorFuture<'a, Vec<DescriptorRecord>> {
         Box::pin(async move {
             self.check_connected()?;
             let cluster = encode_segment(cluster_incarnation);
@@ -221,7 +224,7 @@ impl DescriptorStore for ZookeeperCoordination {
             for resource_segment in resources {
                 let resource_name = decode_segment(&resource_segment)?;
                 let resource = ResourceId::try_from(resource_name.as_str())
-                    .map_err(|_| Error::InvalidIdentity)?;
+                    .map_err(|_| DescriptorError::InvalidIdentity)?;
                 let resource_path = format!("{resources_path}/{resource_segment}");
                 let incarnations = match self.client.list_children(&resource_path).await {
                     Ok(children) => children,
