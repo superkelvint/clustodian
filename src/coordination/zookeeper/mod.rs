@@ -149,15 +149,19 @@ impl DescriptorStore for ZookeeperCoordination {
     ) -> CoordinationFuture<'a, DescriptorRecord> {
         Box::pin(async move {
             self.ensure_descriptor_scope(scope).await?;
-            let expected = expected
+            let version = expected
                 .zookeeper_value()
                 .and_then(|version| i32::try_from(version).ok())
                 .ok_or(Error::Conflict)?;
-            let next = expected.checked_add(1).ok_or(Error::Unavailable)?;
+            let current = self.descriptor_read(scope).await?.ok_or(Error::Conflict)?;
+            if current.version() != &expected || current.value().is_none() {
+                return Err(Error::Conflict);
+            }
+            let next = version.checked_add(1).ok_or(Error::Unavailable)?;
             let bytes = DescriptorPayload::live(value.clone()).encode()?;
             let mut multi = self.client.new_multi_writer();
             multi
-                .add_set_data(&self.versioned_descriptor_path(scope), &bytes, Some(expected))
+                .add_set_data(&self.versioned_descriptor_path(scope), &bytes, Some(version))
                 .map_err(map_write_error)?;
             multi
                 .commit()
@@ -186,7 +190,7 @@ impl DescriptorStore for ZookeeperCoordination {
             let bytes = DescriptorPayload::tombstone().encode()?;
             let mut multi = self.client.new_multi_writer();
             multi
-                .add_set_data(&self.versioned_descriptor_path(scope), &bytes, Some(expected))
+                .add_set_data(&self.versioned_descriptor_path(scope), &bytes, Some(version))
                 .map_err(map_write_error)?;
             multi
                 .commit()
