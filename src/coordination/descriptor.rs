@@ -17,6 +17,7 @@ pub enum DescriptorError {
     Disconnected,
     Expired,
     UnknownCompletion,
+    CorruptState,
     Unavailable,
 }
 
@@ -28,6 +29,7 @@ impl std::fmt::Display for DescriptorError {
             Self::Disconnected => formatter.write_str("descriptor provider is disconnected"),
             Self::Expired => formatter.write_str("descriptor provider session has expired"),
             Self::UnknownCompletion => formatter.write_str("descriptor completion is unknown"),
+            Self::CorruptState => formatter.write_str("descriptor state is corrupt or unsupported"),
             Self::Unavailable => formatter.write_str("descriptor provider is unavailable"),
         }
     }
@@ -202,9 +204,9 @@ impl DescriptorPayload {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DescriptorError> {
-        let value: Self = serde_json::from_slice(bytes).map_err(|_| DescriptorError::Unavailable)?;
+        let value: Self = serde_json::from_slice(bytes).map_err(|_| DescriptorError::CorruptState)?;
         if value.schema != 1 {
-            return Err(DescriptorError::Unavailable);
+            return Err(DescriptorError::CorruptState);
         }
         Ok(value)
     }
