@@ -4,7 +4,7 @@
 //! bounded request handle and a committed receipt or an authority error.
 
 use crate::coordination::allocation::{
-    AllocationAuthority, AllocationId, AllocationState, AuthorityError, Change, CommittedChange,
+    AllocationId, AllocationRuntimeAuthority, AllocationState, AuthorityError, Change, CommittedChange,
     EvidenceChange, EvidenceEnvelope, Expected, StoreBinding,
 };
 use crate::coordination::allocation::{Phase, Scope};
@@ -134,12 +134,12 @@ impl AllocationWorkerHandle {
 
 /// Single-owner worker that applies explicit allocation requests under the
 /// active controller lease.
-pub struct ControllerAllocationWorker<A: AllocationAuthority> {
+pub struct ControllerAllocationWorker<A: AllocationRuntimeAuthority> {
     authority: A,
     requests: mpsc::Receiver<Request>,
 }
 
-impl<A: AllocationAuthority> ControllerAllocationWorker<A> {
+impl<A: AllocationRuntimeAuthority> ControllerAllocationWorker<A> {
     /// Build a worker and a bounded handle. Capacity is clamped to at least one.
     pub fn channel(
         authority: A,
@@ -243,7 +243,7 @@ impl<A: AllocationAuthority> ControllerAllocationWorker<A> {
     }
 }
 
-async fn supervise<A: AllocationAuthority>(authority: &A) {
+async fn supervise<A: AllocationRuntimeAuthority>(authority: &A) {
     let placements = authority
         .verifier()
         .map(|v| v.placements())
@@ -265,7 +265,7 @@ async fn supervise<A: AllocationAuthority>(authority: &A) {
     }
 }
 
-async fn reconcile<A: AllocationAuthority>(
+async fn reconcile<A: AllocationRuntimeAuthority>(
     authority: &A,
     scope: &Scope,
     rank: &[InstanceId],
