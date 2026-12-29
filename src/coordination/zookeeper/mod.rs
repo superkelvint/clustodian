@@ -218,7 +218,7 @@ impl DescriptorStore for ZookeeperCoordination {
             let resources = match self.client.list_children(&resources_path).await {
                 Ok(children) => children,
                 Err(zookeeper_client::Error::NoNode) => return Ok(Vec::new()),
-                Err(error) => return Err(map_read_error(error)),
+                Err(error) => return Err(map_read_error(error).into()),
             };
             let mut records = Vec::new();
             for resource_segment in resources {
@@ -229,7 +229,7 @@ impl DescriptorStore for ZookeeperCoordination {
                 let incarnations = match self.client.list_children(&resource_path).await {
                     Ok(children) => children,
                     Err(zookeeper_client::Error::NoNode) => continue,
-                    Err(error) => return Err(map_read_error(error)),
+                    Err(error) => return Err(map_read_error(error).into()),
                 };
                 for incarnation_segment in incarnations {
                     let incarnation = decode_segment(&incarnation_segment)?;
