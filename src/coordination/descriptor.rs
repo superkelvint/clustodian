@@ -1,0 +1,235 @@
+//! Provider-neutral versioned descriptor storage.
+
+use crate::model::ResourceId;
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
+
+/// A sendable future returned by a descriptor provider.
+pub type DescriptorFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, DescriptorError>> + Send + 'a>>;
+
+/// Errors callers must distinguish for descriptor operations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DescriptorError {
+    InvalidIdentity,
+    Conflict,
+    Disconnected,
+    Expired,
+    UnknownCompletion,
+    Unavailable,
+}
+
+impl std::fmt::Display for DescriptorError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidIdentity => formatter.write_str("descriptor identity is invalid"),
+            Self::Conflict => formatter.write_str("descriptor version conflicts with current state"),
+            Self::Disconnected => formatter.write_str("descriptor provider is disconnected"),
+            Self::Expired => formatter.write_str("descriptor provider session has expired"),
+            Self::UnknownCompletion => formatter.write_str("descriptor completion is unknown"),
+            Self::Unavailable => formatter.write_str("descriptor provider is unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for DescriptorError {}
+
+/// Collection identity for metadata coordination, independent of a partition.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DescriptorScope {
+    cluster_incarnation: String,
+    resource: ResourceId,
+    resource_incarnation: String,
+}
+
+impl DescriptorScope {
+    pub fn new(
+        cluster_incarnation: impl Into<String>,
+        resource: ResourceId,
+        resource_incarnation: impl Into<String>,
+    ) -> Result<Self, DescriptorError> {
+        let value = Self {
+            cluster_incarnation: cluster_incarnation.into(),
+            resource,
+            resource_incarnation: resource_incarnation.into(),
+        };
+        if value.cluster_incarnation.is_empty() || value.resource_incarnation.is_empty() {
+            return Err(DescriptorError::InvalidIdentity);
+        }
+        Ok(value)
+    }
+
+    pub fn cluster_incarnation(&self) -> &str {
+        &self.cluster_incarnation
+    }
+
+    pub fn resource(&self) -> &ResourceId {
+        &self.resource
+    }
+
+    pub fn resource_incarnation(&self) -> &str {
+        &self.resource_incarnation
+    }
+}
+
+/// Provider-tagged optimistic concurrency token for a descriptor.
+///
+/// Tokens are opaque to consumers and cannot be reused against another
+/// coordination provider.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct DescriptorVersion {
+    backend: DescriptorBackend,
+    value: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum DescriptorBackend {
+    Etcd,
+    Zookeeper,
+}
+
+impl DescriptorVersion {
+    pub(crate) const fn etcd(value: u64) -> Self {
+        Self {
+            backend: DescriptorBackend::Etcd,
+            value,
+        }
+    }
+
+    pub(crate) const fn zookeeper(value: u64) -> Self {
+        Self {
+            backend: DescriptorBackend::Zookeeper,
+            value,
+        }
+    }
+
+    pub(crate) const fn etcd_value(&self) -> Option<u64> {
+        match self.backend {
+            DescriptorBackend::Etcd => Some(self.value),
+            DescriptorBackend::Zookeeper => None,
+        }
+    }
+
+    pub(crate) const fn zookeeper_value(&self) -> Option<u64> {
+        match self.backend {
+            DescriptorBackend::Etcd => None,
+            DescriptorBackend::Zookeeper => Some(self.value),
+        }
+    }
+}
+
+/// Versioned descriptor state. A tombstone has value=None and retains its version.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DescriptorRecord {
+    scope: DescriptorScope,
+    value: Option<Vec<u8>>,
+    version: DescriptorVersion,
+}
+
+impl DescriptorRecord {
+    pub(crate) fn new(
+        scope: DescriptorScope,
+        value: Option<Vec<u8>>,
+        version: DescriptorVersion,
+    ) -> Self {
+        Self { scope, value, version }
+    }
+
+    pub fn scope(&self) -> &DescriptorScope {
+        &self.scope
+    }
+
+    pub fn value(&self) -> Option<&[u8]> {
+        self.value.as_deref()
+    }
+
+    pub fn version(&self) -> &DescriptorVersion {
+        &self.version
+    }
+}
+
+/// Provider-neutral versioned descriptor operations.
+///
+/// Delete writes a tombstone. Recreating a deleted descriptor requires a new
+/// resource incarnation, so stale versions cannot revive retired data.
+pub trait DescriptorStore: Send + Sync {
+    fn descriptor_read<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+    ) -> DescriptorFuture<'a, Option<DescriptorRecord>>;
+    fn descriptor_create<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+        value: Vec<u8>,
+    ) -> DescriptorFuture<'a, DescriptorRecord>;
+    fn descriptor_replace<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+        expected: DescriptorVersion,
+        value: Vec<u8>,
+    ) -> DescriptorFuture<'a, DescriptorRecord>;
+    fn descriptor_delete<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+        expected: DescriptorVersion,
+    ) -> DescriptorFuture<'a, DescriptorRecord>;
+    fn descriptors<'a>(
+        &'a self,
+        cluster_incarnation: &'a str,
+    ) -> DescriptorFuture<'a, Vec<DescriptorRecord>>;
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct DescriptorPayload {
+    schema: u32,
+    value: Option<Vec<u8>>,
+}
+
+impl DescriptorPayload {
+    pub(crate) fn live(value: Vec<u8>) -> Self {
+        Self {
+            schema: 1,
+            value: Some(value),
+        }
+    }
+
+    pub(crate) fn tombstone() -> Self {
+        Self {
+            schema: 1,
+            value: None,
+        }
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DescriptorError> {
+        let value: Self = serde_json::from_slice(bytes).map_err(|_| DescriptorError::Unavailable)?;
+        if value.schema != 1 {
+            return Err(DescriptorError::Unavailable);
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, DescriptorError> {
+        serde_json::to_vec(self).map_err(|_| DescriptorError::Unavailable)
+    }
+
+    pub(crate) fn value(self) -> Option<Vec<u8>> {
+        self.value
+    }
+}
+
+impl From<crate::coordination::partition::Error> for DescriptorError {
+    fn from(error: crate::coordination::partition::Error) -> Self {
+        use crate::coordination::partition::Error as PartitionError;
+        match error {
+            PartitionError::InvalidIdentity => Self::InvalidIdentity,
+            PartitionError::Conflict | PartitionError::StaleObservation => Self::Conflict,
+            PartitionError::Disconnected => Self::Disconnected,
+            PartitionError::Expired => Self::Expired,
+            PartitionError::UnknownCompletion => Self::UnknownCompletion,
+            PartitionError::Unavailable | PartitionError::UnsupportedConfiguration => {
+                Self::Unavailable
+            }
+        }
+    }
+}
