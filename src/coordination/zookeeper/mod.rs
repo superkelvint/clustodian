@@ -9,8 +9,8 @@ use super::partition::{
     RegisteredReplica, Registration, RoundId, Scope, Slot,
 };
 use super::descriptor::{
-    DescriptorError, DescriptorFuture, DescriptorPayload, DescriptorRecord, DescriptorScope,
-    DescriptorStore, DescriptorVersion,
+    DescriptorError, DescriptorFuture, DescriptorMutation, DescriptorOutcome, DescriptorPayload,
+    DescriptorRecord, DescriptorScope, DescriptorStore, DescriptorVersion,
 };
 use crate::model::{ResourceId, SessionId};
 use serde::{Deserialize, Serialize};
@@ -122,25 +122,21 @@ impl DescriptorStore for ZookeeperCoordination {
     fn descriptor_create<'a>(
         &'a self,
         scope: &'a DescriptorScope,
+        request_id: String,
         value: Vec<u8>,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
-            self.ensure_descriptor_scope(scope).await?;
-            let path = self.versioned_descriptor_path(scope);
-            let bytes = DescriptorPayload::live(value.clone()).encode()?;
-            self.client
-                .create(
-                    &path,
-                    &bytes,
-                    &CreateMode::Persistent.with_acls(Acls::creator_all()),
-                )
-                .await
-                .map_err(map_write_error)?;
-            Ok(DescriptorRecord::new(
-                scope.clone(),
+            let mutation = DescriptorMutation::Create(value.clone());
+            self.persist_descriptor_request(
+                scope,
+                &request_id,
+                mutation,
+                None,
+                DescriptorPayload::live(value.clone()),
                 Some(value),
-                DescriptorVersion::zookeeper(0),
-            ))
+                0,
+            )
+            .await
         })
     }
 
@@ -148,10 +144,10 @@ impl DescriptorStore for ZookeeperCoordination {
         &'a self,
         scope: &'a DescriptorScope,
         expected: DescriptorVersion,
+        request_id: String,
         value: Vec<u8>,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
-            self.ensure_descriptor_scope(scope).await?;
             let version = expected
                 .zookeeper_value()
                 .and_then(|version| i32::try_from(version).ok())
@@ -161,20 +157,20 @@ impl DescriptorStore for ZookeeperCoordination {
                 return Err(DescriptorError::Conflict);
             }
             let next = version.checked_add(1).ok_or(DescriptorError::Unavailable)?;
-            let bytes = DescriptorPayload::live(value.clone()).encode()?;
-            let mut multi = self.client.new_multi_writer();
-            multi
-                .add_set_data(&self.versioned_descriptor_path(scope), &bytes, Some(version))
-                .map_err(map_write_error)?;
-            multi
-                .commit()
-                .await
-                .map_err(|error| map_write_error(error.into()))?;
-            Ok(DescriptorRecord::new(
-                scope.clone(),
+            let mutation = DescriptorMutation::Replace {
+                expected,
+                value: value.clone(),
+            };
+            self.persist_descriptor_request(
+                scope,
+                &request_id,
+                mutation,
+                Some(version),
+                DescriptorPayload::live(value.clone()),
                 Some(value),
-                DescriptorVersion::zookeeper(next as u64),
-            ))
+                next as u64,
+            )
+            .await
         })
     }
 
@@ -182,9 +178,9 @@ impl DescriptorStore for ZookeeperCoordination {
         &'a self,
         scope: &'a DescriptorScope,
         expected: DescriptorVersion,
+        request_id: String,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
-            self.ensure_descriptor_scope(scope).await?;
             let version = expected
                 .zookeeper_value()
                 .and_then(|version| i32::try_from(version).ok())
@@ -194,20 +190,19 @@ impl DescriptorStore for ZookeeperCoordination {
                 return Err(DescriptorError::Conflict);
             }
             let next = version.checked_add(1).ok_or(DescriptorError::Unavailable)?;
-            let bytes = DescriptorPayload::tombstone().encode()?;
-            let mut multi = self.client.new_multi_writer();
-            multi
-                .add_set_data(&self.versioned_descriptor_path(scope), &bytes, Some(version))
-                .map_err(map_write_error)?;
-            multi
-                .commit()
-                .await
-                .map_err(|error| map_write_error(error.into()))?;
-            Ok(DescriptorRecord::new(
-                scope.clone(),
+            let mutation = DescriptorMutation::Delete {
+                expected,
+            };
+            self.persist_descriptor_request(
+                scope,
+                &request_id,
+                mutation,
+                Some(version),
+                DescriptorPayload::tombstone(),
                 None,
-                DescriptorVersion::zookeeper(next as u64),
-            ))
+                next as u64,
+            )
+            .await
         })
     }
 
@@ -247,6 +242,7 @@ impl DescriptorStore for ZookeeperCoordination {
                     }
                 }
             }
+            records.sort_by(|left, right| left.scope().cmp(right.scope()));
             Ok(records)
         })
     }
