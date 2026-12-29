@@ -1,9 +1,9 @@
 //! Etcd adapter for the provider-neutral versioned descriptor contract.
 
 use super::{decode_segment, encode_segment, CoordinationError, EtcdCoordination, Revision};
-use crate::coordination::partition::{
-    CoordinationFuture, DescriptorPayload, DescriptorRecord, DescriptorScope, DescriptorStore,
-    DescriptorVersion, Error,
+use crate::coordination::descriptor::{
+    DescriptorError, DescriptorFuture, DescriptorPayload, DescriptorRecord, DescriptorScope,
+    DescriptorStore, DescriptorVersion,
 };
 use crate::model::ResourceId;
 
@@ -16,27 +16,27 @@ fn descriptor_key(scope: &DescriptorScope) -> String {
     )
 }
 
-fn read_error(_error: CoordinationError) -> Error {
-    Error::Unavailable
+fn read_error(_error: CoordinationError) -> DescriptorError {
+    DescriptorDescriptorError::Unavailable
 }
 
-fn write_error(error: CoordinationError) -> Error {
+fn write_error(error: CoordinationError) -> DescriptorError {
     match error {
-        CoordinationError::StaleRevision => Error::Conflict,
-        _ => Error::UnknownCompletion,
+        CoordinationError::StaleRevision => DescriptorDescriptorError::Conflict,
+        _ => DescriptorError::UnknownCompletion,
     }
 }
 
-fn value_to_string(payload: DescriptorPayload) -> Result<String, Error> {
-    String::from_utf8(payload.encode()?).map_err(|_| Error::Unavailable)
+fn value_to_string(payload: DescriptorPayload) -> Result<String, DescriptorError> {
+    String::from_utf8(payload.encode()?).map_err(|_| DescriptorError::Unavailable)
 }
 
 fn record(
     scope: DescriptorScope,
     value: Option<Vec<u8>>,
     revision: Revision,
-) -> Result<DescriptorRecord, Error> {
-    let version = u64::try_from(revision.value()).map_err(|_| Error::Unavailable)?;
+) -> Result<DescriptorRecord, DescriptorError> {
+    let version = u64::try_from(revision.value()).map_err(|_| DescriptorError::Unavailable)?;
     Ok(DescriptorRecord::new(
         scope,
         value,
@@ -48,7 +48,7 @@ impl DescriptorStore for EtcdCoordination {
     fn descriptor_read<'a>(
         &'a self,
         scope: &'a DescriptorScope,
-    ) -> CoordinationFuture<'a, Option<DescriptorRecord>> {
+    ) -> DescriptorFuture<'a, Option<DescriptorRecord>> {
         Box::pin(async move {
             let entry = self
                 .get_metadata(&descriptor_key(scope))
