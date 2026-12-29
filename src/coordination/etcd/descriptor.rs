@@ -1,11 +1,15 @@
 //! Etcd adapter for the provider-neutral versioned descriptor contract.
 
-use super::{decode_segment, encode_segment, CoordinationError, EtcdCoordination, Revision};
+use super::{
+    decode_segment, encode_segment, is_authoritative_metadata_key, revision_from_header,
+    CoordinationError, EtcdCoordination, Revision,
+};
 use crate::coordination::descriptor::{
-    DescriptorError, DescriptorFuture, DescriptorPayload, DescriptorRecord, DescriptorScope,
-    DescriptorStore, DescriptorVersion,
+    DescriptorError, DescriptorFuture, DescriptorMutation, DescriptorOutcome, DescriptorPayload,
+    DescriptorRecord, DescriptorScope, DescriptorStore, DescriptorVersion,
 };
 use crate::model::ResourceId;
+use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 
 fn descriptor_key(scope: &DescriptorScope) -> String {
     format!(
@@ -16,19 +20,30 @@ fn descriptor_key(scope: &DescriptorScope) -> String {
     )
 }
 
+fn request_key(scope: &DescriptorScope, request_id: &str) -> String {
+    format!(
+        "descriptor-requests-v1/{}/{}/{}/{}",
+        encode_segment(scope.cluster_incarnation()),
+        encode_segment(scope.resource().as_str()),
+        encode_segment(scope.resource_incarnation()),
+        encode_segment(request_id),
+    )
+}
+
 fn read_error(_error: CoordinationError) -> DescriptorError {
     DescriptorError::Unavailable
 }
 
-fn write_error(error: CoordinationError) -> DescriptorError {
-    match error {
-        CoordinationError::StaleRevision => DescriptorError::Conflict,
-        _ => DescriptorError::UnknownCompletion,
-    }
+fn write_error(_error: CoordinationError) -> DescriptorError {
+    DescriptorError::UnknownCompletion
 }
 
 fn value_to_string(payload: DescriptorPayload) -> Result<String, DescriptorError> {
     String::from_utf8(payload.encode()?).map_err(|_| DescriptorError::Unavailable)
+}
+
+fn outcome_to_string(outcome: DescriptorOutcome) -> Result<String, DescriptorError> {
+    String::from_utf8(outcome.encode()?).map_err(|_| DescriptorError::Unavailable)
 }
 
 fn record(
@@ -42,6 +57,112 @@ fn record(
         value,
         DescriptorVersion::etcd(version),
     ))
+}
+
+async fn resolve_request(
+    backend: &EtcdCoordination,
+    scope: &DescriptorScope,
+    request_id: &str,
+    mutation: &DescriptorMutation,
+) -> Result<Option<DescriptorRecord>, DescriptorError> {
+    let Some(entry) = backend
+        .get_metadata(&request_key(scope, request_id))
+        .await
+        .map_err(read_error)?
+    else {
+        return Ok(None);
+    };
+    let Some(value) = entry.value() else {
+        return Ok(None);
+    };
+    let outcome = DescriptorOutcome::decode(value.as_bytes())?;
+    if !outcome.matches(mutation) {
+        return Err(DescriptorError::Conflict);
+    }
+    Ok(Some(record(
+        scope.clone(),
+        outcome.result_value(),
+        entry.revision(),
+    )?))
+}
+
+async fn persist_request(
+    backend: &EtcdCoordination,
+    scope: &DescriptorScope,
+    request_id: &str,
+    mutation: DescriptorMutation,
+    expected_revision: Option<Revision>,
+    payload: DescriptorPayload,
+    result_value: Option<Vec<u8>>,
+) -> Result<DescriptorRecord, DescriptorError> {
+    if request_id.is_empty() {
+        return Err(DescriptorError::InvalidIdentity);
+    }
+    if let Some(record) = resolve_request(backend, scope, request_id, &mutation).await? {
+        return Ok(record);
+    }
+
+    let logical_descriptor_key = descriptor_key(scope);
+    let logical_request_key = request_key(scope, request_id);
+    let descriptor_key = backend.metadata_key(&logical_descriptor_key);
+    let request_key = backend.metadata_key(&logical_request_key);
+    let mut comparisons = vec![Compare::version(
+        request_key.clone(),
+        CompareOp::Equal,
+        0,
+    )];
+    match expected_revision {
+        Some(revision) => comparisons.push(Compare::mod_revision(
+            descriptor_key.clone(),
+            CompareOp::Equal,
+            revision.value(),
+        )),
+        None => comparisons.push(Compare::version(
+            descriptor_key.clone(),
+            CompareOp::Equal,
+            0,
+        )),
+    }
+
+    let descriptor_value = value_to_string(payload)?;
+    let request_value = outcome_to_string(DescriptorOutcome::new(
+        mutation.clone(),
+        result_value,
+        None,
+    ))?;
+    let mut operations = vec![
+        TxnOp::put(descriptor_key, descriptor_value, None),
+        TxnOp::put(request_key, request_value, None),
+    ];
+    if is_authoritative_metadata_key(&logical_descriptor_key) {
+        operations.push(backend.authoritative_input_marker_operation());
+    }
+
+    let result = backend
+        .client()
+        .kv_client()
+        .txn(Txn::new().when(comparisons).and_then(operations))
+        .await;
+    match result {
+        Ok(response) if response.succeeded() => resolve_request(
+            backend,
+            scope,
+            request_id,
+            &mutation,
+        )
+        .await?
+        .ok_or(DescriptorError::UnknownCompletion),
+        Ok(_) => match resolve_request(backend, scope, request_id, &mutation).await? {
+            Some(record) => Ok(record),
+            None => Err(DescriptorError::Conflict),
+        },
+        Err(error) => match resolve_request(backend, scope, request_id, &mutation).await {
+            Ok(Some(record)) => Ok(record),
+            Ok(None) => Err(write_error(error)),
+            Err(DescriptorError::Conflict) => Err(DescriptorError::Conflict),
+            Err(_) => Err(DescriptorError::UnknownCompletion),
+        },
+    }
 }
 
 impl DescriptorStore for EtcdCoordination {
@@ -72,23 +193,21 @@ impl DescriptorStore for EtcdCoordination {
     fn descriptor_create<'a>(
         &'a self,
         scope: &'a DescriptorScope,
+        request_id: String,
         value: Vec<u8>,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
-            let key = descriptor_key(scope);
-            let value_string = value_to_string(DescriptorPayload::live(value.clone()))?;
-            let result = self
-                .put_metadata_if_absent_with_revision(&key, &value_string)
-                .await
-                .map_err(write_error)?;
-            if !result.applied() {
-                return Err(DescriptorError::Conflict);
-            }
-            Ok(record(
-                scope.clone(),
+            let mutation = DescriptorMutation::Create(value.clone());
+            persist_request(
+                self,
+                scope,
+                &request_id,
+                mutation,
+                None,
+                DescriptorPayload::live(value.clone()),
                 Some(value),
-                result.revision(),
-            )?)
+            )
+            .await
         })
     }
 
@@ -96,33 +215,39 @@ impl DescriptorStore for EtcdCoordination {
         &'a self,
         scope: &'a DescriptorScope,
         expected: DescriptorVersion,
+        request_id: String,
         value: Vec<u8>,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
-            let expected = expected
+            if request_id.is_empty() {
+                return Err(DescriptorError::InvalidIdentity);
+            }
+            let mutation = DescriptorMutation::Replace {
+                expected: expected.clone(),
+                value: value.clone(),
+            };
+            if let Some(record) = resolve_request(self, scope, &request_id, &mutation).await? {
+                return Ok(record);
+            }
+            let expected_revision = expected
                 .etcd_value()
                 .and_then(|value| i64::try_from(value).ok())
                 .and_then(|value| Revision::new(value).ok())
                 .ok_or(DescriptorError::Conflict)?;
             let current = self.descriptor_read(scope).await?.ok_or(DescriptorError::Conflict)?;
-            if current.version() != &DescriptorVersion::etcd(expected.value() as u64)
-                || current.value().is_none()
-            {
+            if current.version() != &expected || current.value().is_none() {
                 return Err(DescriptorError::Conflict);
             }
-            let value_string = value_to_string(DescriptorPayload::live(value.clone()))?;
-            let result = self
-                .compare_and_put_metadata(&descriptor_key(scope), expected, &value_string)
-                .await
-                .map_err(write_error)?;
-            if !result.applied() {
-                return Err(DescriptorError::Conflict);
-            }
-            Ok(record(
-                scope.clone(),
+            persist_request(
+                self,
+                scope,
+                &request_id,
+                mutation,
+                Some(expected_revision),
+                DescriptorPayload::live(value.clone()),
                 Some(value),
-                result.revision(),
-            )?)
+            )
+            .await
         })
     }
 
@@ -130,28 +255,37 @@ impl DescriptorStore for EtcdCoordination {
         &'a self,
         scope: &'a DescriptorScope,
         expected: DescriptorVersion,
+        request_id: String,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
-            let expected = expected
+            if request_id.is_empty() {
+                return Err(DescriptorError::InvalidIdentity);
+            }
+            let mutation = DescriptorMutation::Delete {
+                expected: expected.clone(),
+            };
+            if let Some(record) = resolve_request(self, scope, &request_id, &mutation).await? {
+                return Ok(record);
+            }
+            let expected_revision = expected
                 .etcd_value()
                 .and_then(|value| i64::try_from(value).ok())
                 .and_then(|value| Revision::new(value).ok())
                 .ok_or(DescriptorError::Conflict)?;
             let current = self.descriptor_read(scope).await?.ok_or(DescriptorError::Conflict)?;
-            if current.version() != &DescriptorVersion::etcd(expected.value() as u64)
-                || current.value().is_none()
-            {
+            if current.version() != &expected || current.value().is_none() {
                 return Err(DescriptorError::Conflict);
             }
-            let value_string = value_to_string(DescriptorPayload::tombstone())?;
-            let result = self
-                .compare_and_put_metadata(&descriptor_key(scope), expected, &value_string)
-                .await
-                .map_err(write_error)?;
-            if !result.applied() {
-                return Err(DescriptorError::Conflict);
-            }
-            Ok(record(scope.clone(), None, result.revision())?)
+            persist_request(
+                self,
+                scope,
+                &request_id,
+                mutation,
+                Some(expected_revision),
+                DescriptorPayload::tombstone(),
+                None,
+            )
+            .await
         })
     }
 
@@ -196,6 +330,7 @@ impl DescriptorStore for EtcdCoordination {
                     entry.revision(),
                 )?);
             }
+            records.sort_by(|left, right| left.scope().cmp(right.scope()));
             Ok(records)
         })
     }
