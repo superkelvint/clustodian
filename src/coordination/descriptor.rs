@@ -79,7 +79,7 @@ impl DescriptorScope {
 ///
 /// Tokens are opaque to consumers and cannot be reused against another
 /// coordination provider.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct DescriptorVersion {
     backend: DescriptorBackend,
     value: u64,
@@ -151,12 +151,72 @@ impl DescriptorRecord {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum DescriptorMutation {
+    Create(Vec<u8>),
+    Replace {
+        expected: DescriptorVersion,
+        value: Vec<u8>,
+    },
+    Delete {
+        expected: DescriptorVersion,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct DescriptorOutcome {
+    schema: u32,
+    mutation: DescriptorMutation,
+    result_value: Option<Vec<u8>>,
+    zookeeper_version: Option<u64>,
+}
+
+impl DescriptorOutcome {
+    pub(crate) fn new(
+        mutation: DescriptorMutation,
+        result_value: Option<Vec<u8>>,
+        zookeeper_version: Option<u64>,
+    ) -> Self {
+        Self {
+            schema: 1,
+            mutation,
+            result_value,
+            zookeeper_version,
+        }
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DescriptorError> {
+        let value: Self = serde_json::from_slice(bytes).map_err(|_| DescriptorError::CorruptState)?;
+        if value.schema != 1 {
+            return Err(DescriptorError::CorruptState);
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, DescriptorError> {
+        serde_json::to_vec(self).map_err(|_| DescriptorError::Unavailable)
+    }
+
+    pub(crate) fn matches(&self, mutation: &DescriptorMutation) -> bool {
+        &self.mutation == mutation
+    }
+
+    pub(crate) fn result_value(&self) -> Option<Vec<u8>> {
+        self.result_value.clone()
+    }
+
+    pub(crate) fn zookeeper_version(&self) -> Option<u64> {
+        self.zookeeper_version
+    }
+}
+
 /// Provider-neutral versioned descriptor operations.
 ///
 /// Delete writes a tombstone. Recreating a deleted descriptor requires a new
-/// resource incarnation, so stale versions cannot revive retired data. Listing
-/// returns individually versioned entries and does not promise a cluster-wide
-/// atomic snapshot.
+/// resource incarnation, so stale versions cannot revive retired data. A
+/// repeated request ID with identical content returns its original result;
+/// reusing an ID for different content conflicts. Listing returns individually
+/// versioned entries and does not promise a cluster-wide atomic snapshot.
 pub trait DescriptorStore: Send + Sync {
     fn descriptor_read<'a>(
         &'a self,
@@ -165,18 +225,21 @@ pub trait DescriptorStore: Send + Sync {
     fn descriptor_create<'a>(
         &'a self,
         scope: &'a DescriptorScope,
+        request_id: String,
         value: Vec<u8>,
     ) -> DescriptorFuture<'a, DescriptorRecord>;
     fn descriptor_replace<'a>(
         &'a self,
         scope: &'a DescriptorScope,
         expected: DescriptorVersion,
+        request_id: String,
         value: Vec<u8>,
     ) -> DescriptorFuture<'a, DescriptorRecord>;
     fn descriptor_delete<'a>(
         &'a self,
         scope: &'a DescriptorScope,
         expected: DescriptorVersion,
+        request_id: String,
     ) -> DescriptorFuture<'a, DescriptorRecord>;
     fn descriptors<'a>(
         &'a self,
