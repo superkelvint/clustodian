@@ -607,6 +607,32 @@ impl AllocationAuthority for EtcdAllocationAuthority {
         })
     }
 
+    fn submit_verified<'a>(
+        &'a self,
+        expected: Expected,
+        change: EvidenceChange,
+        envelope: EvidenceEnvelope,
+    ) -> AllocationFuture<'a, CommittedChange> {
+        Box::pin(async move {
+            EtcdAllocationAuthority::submit_verified(self, expected, change, envelope).await
+        })
+    }
+
+    fn is_live<'a>(&'a self, binding: &'a StoreBinding) -> AllocationFuture<'a, bool> {
+        Box::pin(async move { EtcdAllocationAuthority::is_live(self, binding).await })
+    }
+
+    fn next_reconciliation<'a>(
+        &'a self,
+        state: &'a AllocationState,
+    ) -> AllocationFuture<'a, Expected> {
+        Box::pin(async move { EtcdAllocationAuthority::next_reconciliation(self, state).await })
+    }
+
+    fn verifier(&self) -> Option<&dyn TrustedEvidenceVerifier> {
+        EtcdAllocationAuthority::verifier(self)
+    }
+
     fn resolve<'a>(
         &'a self,
         scope: &'a Scope,
