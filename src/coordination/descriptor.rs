@@ -154,7 +154,9 @@ impl DescriptorRecord {
 /// Provider-neutral versioned descriptor operations.
 ///
 /// Delete writes a tombstone. Recreating a deleted descriptor requires a new
-/// resource incarnation, so stale versions cannot revive retired data.
+/// resource incarnation, so stale versions cannot revive retired data. Listing
+/// returns individually versioned entries and does not promise a cluster-wide
+/// atomic snapshot.
 pub trait DescriptorStore: Send + Sync {
     fn descriptor_read<'a>(
         &'a self,
