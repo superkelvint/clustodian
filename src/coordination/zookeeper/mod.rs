@@ -148,6 +148,19 @@ impl DescriptorStore for ZookeeperCoordination {
         value: Vec<u8>,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
+            if request_id.is_empty() {
+                return Err(DescriptorError::InvalidIdentity);
+            }
+            let mutation = DescriptorMutation::Replace {
+                expected: expected.clone(),
+                value: value.clone(),
+            };
+            if let Some(record) = self
+                .resolve_descriptor_request(scope, &request_id, &mutation)
+                .await?
+            {
+                return Ok(record);
+            }
             let version = expected
                 .zookeeper_value()
                 .and_then(|version| i32::try_from(version).ok())
@@ -157,10 +170,6 @@ impl DescriptorStore for ZookeeperCoordination {
                 return Err(DescriptorError::Conflict);
             }
             let next = version.checked_add(1).ok_or(DescriptorError::Unavailable)?;
-            let mutation = DescriptorMutation::Replace {
-                expected,
-                value: value.clone(),
-            };
             self.persist_descriptor_request(
                 scope,
                 &request_id,
@@ -181,6 +190,18 @@ impl DescriptorStore for ZookeeperCoordination {
         request_id: String,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
+            if request_id.is_empty() {
+                return Err(DescriptorError::InvalidIdentity);
+            }
+            let mutation = DescriptorMutation::Delete {
+                expected: expected.clone(),
+            };
+            if let Some(record) = self
+                .resolve_descriptor_request(scope, &request_id, &mutation)
+                .await?
+            {
+                return Ok(record);
+            }
             let version = expected
                 .zookeeper_value()
                 .and_then(|version| i32::try_from(version).ok())
@@ -190,9 +211,6 @@ impl DescriptorStore for ZookeeperCoordination {
                 return Err(DescriptorError::Conflict);
             }
             let next = version.checked_add(1).ok_or(DescriptorError::Unavailable)?;
-            let mutation = DescriptorMutation::Delete {
-                expected,
-            };
             self.persist_descriptor_request(
                 scope,
                 &request_id,
