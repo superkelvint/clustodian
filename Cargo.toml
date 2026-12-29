@@ -7,7 +7,7 @@ license = "Apache-2.0"
 description = "A Rust control-plane library for partitioned, replicated systems, porting Apache Helix semantics."
 repository = "https://github.com/superkelvint/clustodian"
 readme = "README.md"
-keywords = ["distributed-systems", "control-plane", "rebalancing", "replication", "etcd"]
+keywords = ["distributed-systems", "control-plane", "rebalancing", "etcd"]
 categories = ["asynchronous", "algorithms"]
 # Keep workspace laboratories, examples, scripts, and generated artifacts out
 # of the published library. This policy belongs to the package, not the
@@ -46,7 +46,10 @@ default = ["etcd-runtime"]
 etcd-runtime = ["dep:etcd-client"]
 partition-election = []
 zookeeper = ["partition-election", "dep:zookeeper-client"]
-controller-assigned = ["etcd-runtime", "dep:sha2"]
+# Provider-independent allocation data types, validation, and authority contracts.
+allocation-core = []
+# Compatibility bundle for the existing etcd-backed allocation worker.
+controller-assigned = ["allocation-core", "etcd-runtime", "dep:sha2"]
 shuttle = ["dep:shuttle", "dep:shuttle-tokio", "shuttle-tokio/shuttle"]
 m13-failpoints = ["dep:fail", "fail/failpoints"]
 
