@@ -185,11 +185,15 @@ impl DescriptorStore for ZookeeperCoordination {
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
             self.ensure_descriptor_scope(scope).await?;
-            let expected = expected
+            let version = expected
                 .zookeeper_value()
                 .and_then(|version| i32::try_from(version).ok())
                 .ok_or(DescriptorError::Conflict)?;
-            let next = expected.checked_add(1).ok_or(DescriptorError::Unavailable)?;
+            let current = self.descriptor_read(scope).await?.ok_or(DescriptorError::Conflict)?;
+            if current.version() != &expected || current.value().is_none() {
+                return Err(DescriptorError::Conflict);
+            }
+            let next = version.checked_add(1).ok_or(DescriptorError::Unavailable)?;
             let bytes = DescriptorPayload::tombstone().encode()?;
             let mut multi = self.client.new_multi_writer();
             multi
