@@ -48,14 +48,14 @@ impl DescriptorScope {
         cluster_incarnation: impl Into<String>,
         resource: ResourceId,
         resource_incarnation: impl Into<String>,
-    ) -> Result<Self, DescriptorError> {
+    ) -> Result<Self, crate::coordination::partition::Error> {
         let value = Self {
             cluster_incarnation: cluster_incarnation.into(),
             resource,
             resource_incarnation: resource_incarnation.into(),
         };
         if value.cluster_incarnation.is_empty() || value.resource_incarnation.is_empty() {
-            return Err(DescriptorError::InvalidIdentity);
+            return Err(crate::coordination::partition::Error::InvalidIdentity);
         }
         Ok(value)
     }
