@@ -6,7 +6,9 @@ pub(crate) mod session;
 pub mod allocation;
 #[cfg(feature = "etcd-runtime")]
 pub mod etcd;
-#[cfg(feature = "partition-election")]
+#[cfg(any(feature = "partition-election", feature = "etcd-runtime"))]
+pub mod descriptor;
+#[cfg(any(feature = "partition-election", feature = "etcd-runtime"))]
 pub mod partition;
 #[cfg(feature = "zookeeper")]
 pub mod zookeeper;
