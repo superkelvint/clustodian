@@ -85,7 +85,7 @@ pub struct DescriptorVersion {
     value: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 enum DescriptorBackend {
     Etcd,
     Zookeeper,
