@@ -566,6 +566,20 @@ pub trait AllocationAuthority: Send + Sync {
         expected: Expected,
         change: Change,
     ) -> AllocationFuture<'a, CommittedChange>;
+    fn resolve<'a>(
+        &'a self,
+        scope: &'a Scope,
+        change: &'a ChangeId,
+    ) -> AllocationFuture<'a, Resolution>;
+    fn changed<'a>(&'a self, seen: &'a AllocationState) -> AllocationFuture<'a, Invalidation>;
+}
+
+/// Additional capabilities required by the shared controller allocation supervisor.
+///
+/// Keeping these out of AllocationAuthority preserves the storage port for
+/// providers that support direct allocation operations but do not run the
+/// controller supervisor.
+pub trait AllocationRuntimeAuthority: AllocationAuthority {
     /// Submit a transition whose evidence was produced by the trusted verifier.
     fn submit_verified<'a>(
         &'a self,
@@ -573,12 +587,6 @@ pub trait AllocationAuthority: Send + Sync {
         change: EvidenceChange,
         envelope: EvidenceEnvelope,
     ) -> AllocationFuture<'a, CommittedChange>;
-    fn resolve<'a>(
-        &'a self,
-        scope: &'a Scope,
-        change: &'a ChangeId,
-    ) -> AllocationFuture<'a, Resolution>;
-    fn changed<'a>(&'a self, seen: &'a AllocationState) -> AllocationFuture<'a, Invalidation>;
     /// Check whether the exact process session named by a stored binding is live.
     fn is_live<'a>(&'a self, binding: &'a StoreBinding) -> AllocationFuture<'a, bool>;
     /// Allocate the next unique reconciliation request for this observed state.
