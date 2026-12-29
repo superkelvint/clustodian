@@ -4,9 +4,9 @@ Proposed release contract. Audit baseline [main dc956738](https://github.com/sup
 
 ## Implementation checkpoint
 
-The first code slice is on this branch: `allocation-core` exposes provider-neutral allocation contracts and validation without enabling etcd. The shared controller allocation worker consumes `AllocationRuntimeAuthority`; the existing etcd authority implements that port, and `controller-assigned` remains the compatibility feature bundle.
+The first code slices are on this branch. `allocation-core` exposes provider-neutral allocation contracts and validation without enabling etcd. The shared controller allocation worker consumes `AllocationRuntimeAuthority`; the existing etcd authority implements that port, and `controller-assigned` remains the compatibility feature bundle. A shared `DescriptorStore` port now has etcd and ZooKeeper adapters with version-checked writes and persistent tombstones.
 
-This does not establish backend parity. The cluster, admin, observer, participant and controller runtime still use etcd types directly. ZooKeeper still provides its existing partition-election path only. No shared cluster snapshot/commit port or live backend-conformance evidence has been implemented yet.
+These slices do not establish backend parity. Descriptor request-ID replay receipts and the full descriptor conformance suite remain unimplemented. The cluster, admin, observer, participant and controller runtime still use etcd types directly. ZooKeeper still has no general cluster runtime. No shared cluster snapshot/commit port or live backend-conformance evidence has been implemented yet.
 
 ## Release decision
 
