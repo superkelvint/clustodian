@@ -1,4 +1,4 @@
-//! Deterministic controller stages and the etcd-backed controller runtime.
+//! Deterministic controller stages and provider-backed runtime workers.
 
 #[cfg(feature = "allocation-core")]
 mod allocation;
