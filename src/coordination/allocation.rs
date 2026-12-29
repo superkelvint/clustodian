@@ -566,12 +566,30 @@ pub trait AllocationAuthority: Send + Sync {
         expected: Expected,
         change: Change,
     ) -> AllocationFuture<'a, CommittedChange>;
+    /// Submit a transition whose evidence was produced by the trusted verifier.
+    fn submit_verified<'a>(
+        &'a self,
+        expected: Expected,
+        change: EvidenceChange,
+        envelope: EvidenceEnvelope,
+    ) -> AllocationFuture<'a, CommittedChange>;
     fn resolve<'a>(
         &'a self,
         scope: &'a Scope,
         change: &'a ChangeId,
     ) -> AllocationFuture<'a, Resolution>;
     fn changed<'a>(&'a self, seen: &'a AllocationState) -> AllocationFuture<'a, Invalidation>;
+    /// Check whether the exact process session named by a stored binding is live.
+    fn is_live<'a>(&'a self, binding: &'a StoreBinding) -> AllocationFuture<'a, bool>;
+    /// Allocate the next unique reconciliation request for this observed state.
+    fn next_reconciliation<'a>(
+        &'a self,
+        state: &'a AllocationState,
+    ) -> AllocationFuture<'a, Expected>;
+    /// Configured policy and evidence source used by the shared supervisor.
+    fn verifier(&self) -> Option<&dyn TrustedEvidenceVerifier> {
+        None
+    }
 }
 
 /// Requested authoritative membership transition.
