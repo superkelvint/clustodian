@@ -1,10 +1,8 @@
-//! Coordination backends used by the runtime layers.
-
 //! Coordination backends used by the control-plane runtimes.
 
 pub(crate) mod session;
 
-#[cfg(feature = "controller-assigned")]
+#[cfg(feature = "allocation-core")]
 pub mod allocation;
 #[cfg(feature = "etcd-runtime")]
 pub mod etcd;
