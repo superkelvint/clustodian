@@ -4,11 +4,12 @@
 //! whether the candidate's application data is safe to serve.
 
 use super::partition::{
-    ActivationId, Candidacy, Candidate, CoordinationFuture, DescriptorScope, EpochClaim, Error,
-    Invalidation, JoinId, Observation, PartitionCoordination, ProcessId, ReadyBinding, ReadyOwner,
-    RegisteredReplica, Registration, RoundId, Scope, Slot,
+    ActivationId, Candidacy, Candidate, CoordinationFuture, DescriptorPayload, DescriptorRecord,
+    DescriptorScope, DescriptorStore, DescriptorVersion, EpochClaim, Error, Invalidation, JoinId,
+    Observation, PartitionCoordination, ProcessId, ReadyBinding, ReadyOwner, RegisteredReplica,
+    Registration, RoundId, Scope, Slot,
 };
-use crate::model::SessionId;
+use crate::model::{ResourceId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,6 +91,154 @@ pub struct ZookeeperCoordination {
 pub struct VersionedDescriptor {
     pub value: Vec<u8>,
     pub version: i32,
+}
+
+impl DescriptorStore for ZookeeperCoordination {
+    fn descriptor_read<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+    ) -> CoordinationFuture<'a, Option<DescriptorRecord>> {
+        Box::pin(async move {
+            self.ensure_descriptor_scope(scope).await?;
+            let path = self.versioned_descriptor_path(scope);
+            match self.client.get_data(&path).await {
+                Ok((bytes, stat)) => {
+                    let payload = DescriptorPayload::decode(&bytes)?;
+                    Ok(Some(DescriptorRecord::new(
+                        scope.clone(),
+                        payload.value(),
+                        DescriptorVersion::zookeeper(stat.version as u64),
+                    )))
+                }
+                Err(zookeeper_client::Error::NoNode) => Ok(None),
+                Err(error) => Err(map_read_error(error)),
+            }
+        })
+    }
+
+    fn descriptor_create<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+        value: Vec<u8>,
+    ) -> CoordinationFuture<'a, DescriptorRecord> {
+        Box::pin(async move {
+            self.ensure_descriptor_scope(scope).await?;
+            let path = self.versioned_descriptor_path(scope);
+            let bytes = DescriptorPayload::live(value.clone()).encode()?;
+            self.client
+                .create(
+                    &path,
+                    &bytes,
+                    &CreateMode::Persistent.with_acls(Acls::creator_all()),
+                )
+                .await
+                .map_err(map_write_error)?;
+            Ok(DescriptorRecord::new(
+                scope.clone(),
+                Some(value),
+                DescriptorVersion::zookeeper(0),
+            ))
+        })
+    }
+
+    fn descriptor_replace<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+        expected: DescriptorVersion,
+        value: Vec<u8>,
+    ) -> CoordinationFuture<'a, DescriptorRecord> {
+        Box::pin(async move {
+            self.ensure_descriptor_scope(scope).await?;
+            let expected = expected
+                .zookeeper_value()
+                .and_then(|version| i32::try_from(version).ok())
+                .ok_or(Error::Conflict)?;
+            let next = expected.checked_add(1).ok_or(Error::Unavailable)?;
+            let bytes = DescriptorPayload::live(value.clone()).encode()?;
+            let mut multi = self.client.new_multi_writer();
+            multi
+                .add_set_data(&self.versioned_descriptor_path(scope), &bytes, Some(expected))
+                .map_err(map_write_error)?;
+            multi
+                .commit()
+                .await
+                .map_err(|error| map_write_error(error.into()))?;
+            Ok(DescriptorRecord::new(
+                scope.clone(),
+                Some(value),
+                DescriptorVersion::zookeeper(next as u64),
+            ))
+        })
+    }
+
+    fn descriptor_delete<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+        expected: DescriptorVersion,
+    ) -> CoordinationFuture<'a, DescriptorRecord> {
+        Box::pin(async move {
+            self.ensure_descriptor_scope(scope).await?;
+            let expected = expected
+                .zookeeper_value()
+                .and_then(|version| i32::try_from(version).ok())
+                .ok_or(Error::Conflict)?;
+            let next = expected.checked_add(1).ok_or(Error::Unavailable)?;
+            let bytes = DescriptorPayload::tombstone().encode()?;
+            let mut multi = self.client.new_multi_writer();
+            multi
+                .add_set_data(&self.versioned_descriptor_path(scope), &bytes, Some(expected))
+                .map_err(map_write_error)?;
+            multi
+                .commit()
+                .await
+                .map_err(|error| map_write_error(error.into()))?;
+            Ok(DescriptorRecord::new(
+                scope.clone(),
+                None,
+                DescriptorVersion::zookeeper(next as u64),
+            ))
+        })
+    }
+
+    fn descriptors<'a>(
+        &'a self,
+        cluster_incarnation: &'a str,
+    ) -> CoordinationFuture<'a, Vec<DescriptorRecord>> {
+        Box::pin(async move {
+            self.check_connected()?;
+            let cluster = encode_segment(cluster_incarnation);
+            let resources_path = format!("{}/clusters/{cluster}/resources", self.root);
+            let resources = match self.client.list_children(&resources_path).await {
+                Ok(children) => children,
+                Err(zookeeper_client::Error::NoNode) => return Ok(Vec::new()),
+                Err(error) => return Err(map_read_error(error)),
+            };
+            let mut records = Vec::new();
+            for resource_segment in resources {
+                let resource_name = decode_segment(&resource_segment)?;
+                let resource = ResourceId::try_from(resource_name.as_str())
+                    .map_err(|_| Error::InvalidIdentity)?;
+                let resource_path = format!("{resources_path}/{resource_segment}");
+                let incarnations = match self.client.list_children(&resource_path).await {
+                    Ok(children) => children,
+                    Err(zookeeper_client::Error::NoNode) => continue,
+                    Err(error) => return Err(map_read_error(error)),
+                };
+                for incarnation_segment in incarnations {
+                    let incarnation = decode_segment(&incarnation_segment)?;
+                    let scope = DescriptorScope::new(
+                        cluster_incarnation.to_owned(),
+                        resource.clone(),
+                        incarnation,
+                    )?;
+                    if let Some(record) = self.descriptor_read(&scope).await? {
+                        records.push(record);
+                    }
+                }
+            }
+            Ok(records)
+        })
+    }
 }
 
 impl fmt::Debug for ZookeeperCoordination {
@@ -264,6 +413,16 @@ impl ZookeeperCoordination {
             encode_segment(scope.resource_incarnation()),
         );
         self.ensure_directory(&resource_path).await
+    }
+
+    fn versioned_descriptor_path(&self, scope: &DescriptorScope) -> String {
+        format!(
+            "{}/clusters/{}/resources/{}/{}/descriptor-v1",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+        )
     }
 
     fn resource_descriptor_path(&self, scope: &DescriptorScope) -> String {
@@ -2003,6 +2162,19 @@ fn encode_segment(value: &str) -> String {
         let _ = write!(&mut encoded, "{byte:02x}");
     }
     encoded
+}
+
+fn decode_segment(value: &str) -> Result<String, Error> {
+    if value.len() % 2 != 0 {
+        return Err(Error::InvalidIdentity);
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    for pair in value.as_bytes().chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16).ok_or(Error::InvalidIdentity)?;
+        let low = (pair[1] as char).to_digit(16).ok_or(Error::InvalidIdentity)?;
+        bytes.push(((high << 4) | low) as u8);
+    }
+    String::from_utf8(bytes).map_err(|_| Error::InvalidIdentity)
 }
 
 fn join_marker(paths: &ScopePaths, nonce: &JoinId) -> String {
