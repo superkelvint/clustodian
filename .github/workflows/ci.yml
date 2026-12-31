@@ -127,6 +127,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
       - name: Compile the shared portable application
         run: cargo check -p clustodian --bin portable-partition --no-default-features --features "etcd-runtime,zookeeper"
+      - name: Run the same portable application against etcd
+        env:
+          CLUSTODIAN_BACKEND: etcd
+          CLUSTODIAN_ETCD_ENDPOINT: http://127.0.0.1:2379
+        run: cargo run -p clustodian --bin portable-partition --no-default-features --features "etcd-runtime,zookeeper"
+      - name: Run the same portable application against ZooKeeper
+        env:
+          CLUSTODIAN_BACKEND: zookeeper
+          CLUSTODIAN_ZOOKEEPER_ENDPOINT: 127.0.0.1:2181
+          CLUSTODIAN_ZOOKEEPER_AUTH: clustodian:clustodian
+        run: cargo run -p clustodian --bin portable-partition --no-default-features --features "etcd-runtime,zookeeper"
       - name: Run the same descriptor and partition workflows against both providers
         env:
           CLUSTODIAN_ETCD_TEST_ENDPOINT: http://127.0.0.1:2379
