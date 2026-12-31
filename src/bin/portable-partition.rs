@@ -127,6 +127,41 @@ async fn run_portable_workflow(
     {
         return Err("descriptor read did not return the created value".into());
     }
+    let replaced_descriptor = cluster
+        .descriptors()
+        .descriptor_replace(
+            &descriptor_scope,
+            descriptor.version().clone(),
+            "portable-descriptor-replace".to_owned(),
+            b"portable-descriptor-v2".to_vec(),
+        )
+        .await?;
+    let observed_replacement = cluster
+        .descriptors()
+        .descriptor_read(&descriptor_scope)
+        .await?;
+    if observed_replacement
+        .as_ref()
+        .and_then(|record| record.value())
+        != Some(&b"portable-descriptor-v2"[..])
+    {
+        return Err("descriptor read did not return the replaced value".into());
+    }
+    let tombstone = cluster
+        .descriptors()
+        .descriptor_delete(
+            &descriptor_scope,
+            replaced_descriptor.version().clone(),
+            "portable-descriptor-delete".to_owned(),
+        )
+        .await?;
+    let observed_tombstone = cluster
+        .descriptors()
+        .descriptor_read(&descriptor_scope)
+        .await?;
+    if !matches!(observed_tombstone, Some(record) if record.value().is_none()) {
+        return Err("descriptor delete did not leave a readable tombstone".into());
+    }
     let scope = Scope::new(
         incarnation.clone(),
         ResourceId::new("portable-resource")?,
@@ -169,7 +204,7 @@ async fn run_portable_workflow(
         "{} elected for epoch {} and is ready with descriptor version {:?}",
         claim.process(),
         claim.epoch(),
-        descriptor.version()
+        tombstone.version()
     );
     Ok(())
 }
