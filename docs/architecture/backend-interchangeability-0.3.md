@@ -8,7 +8,7 @@ The first code slices are on this branch. `allocation-core` exposes provider-neu
 
 `Cluster::descriptors()` and `Cluster::partition_coordination()` expose the provider-neutral ports on the existing facade. `PortableCluster::connect(PortableBackendConfig)` selects etcd or ZooKeeper and exposes those same descriptor and election ports through one application handle. The legacy `Cluster` still connects to etcd only and retains its existing controller, admin, observer and participant APIs.
 
-`examples/portable-partition.rs` is the first application-shaped usage of that handle. Build it with `cargo run --example portable-partition --no-default-features --features "etcd-runtime,zookeeper"`, then set `CLUSTODIAN_BACKEND=etcd` or `CLUSTODIAN_BACKEND=zookeeper` to run the same register, elect, claim and readiness flow against either service.
+`src/bin/portable-partition.rs` is the first application-shaped usage of that handle. Build it with `cargo run --bin portable-partition --no-default-features --features "etcd-runtime,zookeeper"`, then set `CLUSTODIAN_BACKEND=etcd` or `CLUSTODIAN_BACKEND=zookeeper` to run the same register, elect, claim and readiness flow against either service.
 
 A portable-feature CI matrix was added for `allocation-core`, ZooKeeper and their combination with default features disabled; it also checks that `etcd-client` is absent from those dependency trees. GitHub has not reported a run for this lane yet, and it does not establish cross-provider workflow parity.
 
