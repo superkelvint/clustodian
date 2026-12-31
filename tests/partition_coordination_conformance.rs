@@ -1,12 +1,11 @@
 #![cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
 
 use clustodian::coordination::partition::{
-    ActivationId, Error, JoinId, ProcessId, ReadyBinding, RoundId, Scope,
-    Slot,
+    ActivationId, Error, JoinId, ProcessId, ReadyBinding, RoundId, Scope, Slot,
 };
 use clustodian::{
-    ClusterPorts, InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster, ResourceSpec,
-    ThrottleSpec,
+    ClusterPorts, InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster,
+    ResourceSpec, ThrottleSpec,
 };
 use clustodian::model::{PartitionId, ResourceId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
