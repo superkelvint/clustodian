@@ -80,14 +80,12 @@ impl PortableCluster {
                 cluster,
                 options,
             } => {
-                let backend = crate::coordination::etcd::EtcdCoordination::connect_endpoints_with_options(
-                    endpoints,
-                    prefix,
-                    cluster,
-                    options,
-                )
-                .await
-                .map_err(PortableBackendError::Etcd)?;
+                let backend =
+                    crate::coordination::etcd::EtcdCoordination::connect_endpoints_with_options(
+                        endpoints, prefix, cluster, options,
+                    )
+                    .await
+                    .map_err(PortableBackendError::Etcd)?;
                 Ok(Self::from_etcd(backend))
             }
             #[cfg(feature = "zookeeper")]
