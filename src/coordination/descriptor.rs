@@ -317,6 +317,14 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_payload_rejects_unknown_schema() {
+        assert!(matches!(
+            DescriptorPayload::decode(br#"{"schema":2,"value":null}"#),
+            Err(DescriptorError::CorruptState)
+        ));
+    }
+
+    #[test]
     fn descriptor_receipt_binds_request_and_retains_original_result() {
         let expected = DescriptorVersion::zookeeper(7);
         let mutation = DescriptorMutation::Replace {
