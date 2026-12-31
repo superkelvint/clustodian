@@ -10,5 +10,7 @@ pub mod etcd;
 pub mod descriptor;
 #[cfg(any(feature = "partition-election", feature = "etcd-runtime"))]
 pub mod partition;
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub mod portable;
 #[cfg(feature = "zookeeper")]
 pub mod zookeeper;
