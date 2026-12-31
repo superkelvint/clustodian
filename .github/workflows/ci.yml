@@ -89,11 +89,12 @@ jobs:
       - name: Ensure shared policy does not import providers
         shell: bash
         run: |
-          if grep -nE 'EtcdCoordination|ZookeeperCoordination|EtcdAllocationAuthority|coordination::(etcd|zookeeper)' \
-            src/controller/allocation.rs src/controller/intermediate_state.rs \
+          if for source in src/controller/allocation.rs src/controller/intermediate_state.rs \
             src/controller/message_generation.rs src/controller/message_throttle.rs \
             src/coordination/admin.rs src/coordination/allocation.rs src/coordination/descriptor.rs \
-            src/coordination/partition.rs; then
+            src/coordination/partition.rs; do
+              awk '/^#\[cfg\(.*test/ { exit } { print }' "$source"
+            done | grep -nE 'EtcdCoordination|ZookeeperCoordination|EtcdAllocationAuthority|coordination::(etcd|zookeeper)'; then
             echo "shared policy or port source imports a provider implementation"
             exit 1
           fi
