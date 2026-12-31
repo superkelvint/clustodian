@@ -51,6 +51,13 @@ fn etcd_admin_implements_the_provider_neutral_port() {
     assert_store::<crate::admin::ClusterAdmin>();
 }
 
+#[cfg(all(test, feature = "zookeeper"))]
+#[test]
+fn zookeeper_admin_implements_the_provider_neutral_port() {
+    fn assert_store<T: AdminStore>() {}
+    assert_store::<crate::coordination::zookeeper::ZookeeperCoordination>();
+}
+
 /// An instance configuration supplied to the controller.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstanceSpec {
