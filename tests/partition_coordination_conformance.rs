@@ -115,15 +115,21 @@ async fn exercise_admin_contract(cluster: &PortableCluster) {
 
 async fn exercise_session_contract(cluster: &PortableCluster) {
     let instance = clustodian::model::InstanceId::new("presence-node").unwrap();
+    assert!(cluster.sessions().live_instances().await.unwrap().is_empty());
     let guard = cluster
         .sessions()
-        .register_instance(instance, Duration::from_secs(15))
+        .register_instance(instance.clone(), Duration::from_secs(15))
         .await
         .unwrap();
     assert!(cluster.sessions().session_current(&guard).await.unwrap());
+    let observed = cluster.sessions().live_instances().await.unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].instance_id(), &instance);
+    assert_eq!(observed[0].session_id(), guard.session_id());
     cluster.sessions().keep_alive(&guard).await.unwrap();
     cluster.sessions().close(&guard).await.unwrap();
     assert!(!cluster.sessions().session_current(&guard).await.unwrap());
+    assert!(cluster.sessions().live_instances().await.unwrap().is_empty());
 }
 
 #[cfg(feature = "etcd-runtime")]
