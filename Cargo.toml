@@ -41,6 +41,11 @@ members = [
 ]
 resolver = "2"
 
+[[example]]
+name = "portable-partition"
+path = "examples/portable-partition.rs"
+required-features = ["etcd-runtime", "zookeeper"]
+
 [features]
 default = ["etcd-runtime"]
 etcd-runtime = ["dep:etcd-client"]
