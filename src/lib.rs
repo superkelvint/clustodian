@@ -15,6 +15,11 @@ pub mod admin;
 mod cluster;
 pub mod controller;
 pub mod coordination;
+#[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
+pub use coordination::descriptor::{
+    DescriptorError, DescriptorFuture, DescriptorRecord, DescriptorScope, DescriptorStore,
+    DescriptorVersion,
+};
 #[cfg(feature = "etcd-runtime")]
 pub mod election;
 pub mod model;
