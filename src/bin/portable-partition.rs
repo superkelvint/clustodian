@@ -5,7 +5,7 @@ use clustodian::coordination::partition::{
 };
 use clustodian::model::{PartitionId, ResourceId};
 use clustodian::{
-    InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster, ResourceSpec,
+    ClusterPorts, InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster, ResourceSpec,
     ThrottleSpec,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +39,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let cluster = PortableCluster::connect(config).await?;
+    run_portable_workflow(&cluster).await
+}
+
+async fn run_portable_workflow(cluster: &dyn ClusterPorts) -> Result<(), Box<dyn std::error::Error>> {
     cluster.admin().ensure_cluster("portable-example".to_owned()).await?;
     cluster
         .admin()
