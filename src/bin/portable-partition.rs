@@ -200,8 +200,12 @@ async fn run_portable_workflow(
     {
         return Err("elected participant was not visible as ready".into());
     }
+    elections.withdraw(&member).await?;
+    if elections.observe(&scope).await?.ready_owner().is_some() {
+        return Err("withdrawn participant remained visible as ready".into());
+    }
     println!(
-        "{} elected for epoch {} and is ready with descriptor version {:?}",
+        "{} completed epoch {} and withdrew with descriptor version {:?}",
         claim.process(),
         claim.epoch(),
         tombstone.version()
