@@ -5,8 +5,9 @@ use super::{
     CoordinationError, EtcdCoordination, Revision,
 };
 use crate::coordination::descriptor::{
-    DescriptorError, DescriptorFuture, DescriptorMutation, DescriptorOutcome, DescriptorPayload,
-    DescriptorRecord, DescriptorScope, DescriptorStore, DescriptorVersion,
+    validate_descriptor_request, DescriptorError, DescriptorFuture, DescriptorMutation,
+    DescriptorOutcome, DescriptorPayload, DescriptorRecord, DescriptorScope, DescriptorStore,
+    DescriptorVersion, MAX_DESCRIPTOR_REQUESTS_PER_SCOPE,
 };
 use crate::model::ResourceId;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
@@ -27,6 +28,15 @@ fn request_key(scope: &DescriptorScope, request_id: &str) -> String {
         encode_segment(scope.resource().as_str()),
         encode_segment(scope.resource_incarnation()),
         encode_segment(request_id),
+    )
+}
+
+fn request_count_key(scope: &DescriptorScope) -> String {
+    format!(
+        "descriptor-request-count-v1/{}/{}/{}",
+        encode_segment(scope.cluster_incarnation()),
+        encode_segment(scope.resource().as_str()),
+        encode_segment(scope.resource_incarnation()),
     )
 }
 
@@ -95,22 +105,43 @@ async fn persist_request(
     payload: DescriptorPayload,
     result_value: Option<Vec<u8>>,
 ) -> Result<DescriptorRecord, DescriptorError> {
-    if request_id.is_empty() {
-        return Err(DescriptorError::InvalidIdentity);
-    }
+    validate_descriptor_request(request_id, match &mutation {
+        DescriptorMutation::Create(value) | DescriptorMutation::Replace { value, .. } => Some(value),
+        DescriptorMutation::Delete { .. } => None,
+    })?;
     if let Some(record) = resolve_request(backend, scope, request_id, &mutation).await? {
         return Ok(record);
     }
+
+    let count_entry = backend
+        .get_metadata(&request_count_key(scope))
+        .await
+        .map_err(read_error)?;
+    let count = match count_entry.as_ref().and_then(|entry| entry.value.as_deref()) {
+        Some(value) => value.parse::<u64>().map_err(|_| DescriptorError::CorruptState)?,
+        None => 0,
+    };
+    if count >= MAX_DESCRIPTOR_REQUESTS_PER_SCOPE {
+        return Err(DescriptorError::CapacityExceeded);
+    }
+    let next_count = count.checked_add(1).ok_or(DescriptorError::CapacityExceeded)?;
 
     let logical_descriptor_key = descriptor_key(scope);
     let logical_request_key = request_key(scope, request_id);
     let descriptor_key = backend.metadata_key(&logical_descriptor_key);
     let request_key = backend.metadata_key(&logical_request_key);
+    let count_key = backend.metadata_key(&request_count_key(scope));
     let mut comparisons = vec![Compare::version(
         request_key.clone(),
         CompareOp::Equal,
         0,
     )];
+    match count_entry.as_ref() {
+        Some(entry) => comparisons.push(Compare::mod_revision(
+            count_key.clone(), CompareOp::Equal, entry.revision.value(),
+        )),
+        None => comparisons.push(Compare::version(count_key.clone(), CompareOp::Equal, 0)),
+    }
     match expected_revision {
         Some(revision) => comparisons.push(Compare::mod_revision(
             descriptor_key.clone(),
@@ -133,6 +164,7 @@ async fn persist_request(
     let mut operations = vec![
         TxnOp::put(descriptor_key, descriptor_value, None),
         TxnOp::put(request_key, request_value, None),
+        TxnOp::put(count_key, next_count.to_string(), None),
     ];
     if is_authoritative_metadata_key(&logical_descriptor_key) {
         operations.push(backend.authoritative_input_marker_operation());
@@ -197,6 +229,7 @@ impl DescriptorStore for EtcdCoordination {
         value: Vec<u8>,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
+            validate_descriptor_request(&request_id, Some(&value))?;
             let mutation = DescriptorMutation::Create(value.clone());
             persist_request(
                 self,
@@ -219,9 +252,7 @@ impl DescriptorStore for EtcdCoordination {
         value: Vec<u8>,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
-            if request_id.is_empty() {
-                return Err(DescriptorError::InvalidIdentity);
-            }
+            validate_descriptor_request(&request_id, Some(&value))?;
             let mutation = DescriptorMutation::Replace {
                 expected: expected.clone(),
                 value: value.clone(),
@@ -258,9 +289,7 @@ impl DescriptorStore for EtcdCoordination {
         request_id: String,
     ) -> DescriptorFuture<'a, DescriptorRecord> {
         Box::pin(async move {
-            if request_id.is_empty() {
-                return Err(DescriptorError::InvalidIdentity);
-            }
+            validate_descriptor_request(&request_id, None)?;
             let mutation = DescriptorMutation::Delete {
                 expected: expected.clone(),
             };
