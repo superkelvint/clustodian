@@ -17,9 +17,8 @@ use super::admin::{
     instance_record, resource_record, validate_throttles, AdminError, AdminFuture, AdminStore,
     InstanceRecord, ThrottleSpec,
 };
-use super::session::{
-    ParticipantSessionGuard, ParticipantSessionInfo, ParticipantSessionStore, SessionFuture,
-};
+use super::session::{ParticipantSessionGuard, ParticipantSessionStore, SessionFuture};
+use super::observer::ParticipantObserver;
 use crate::model::{ResourceId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -1243,38 +1242,6 @@ impl AdminStore for ZookeeperCoordination {
 }
 
 impl ParticipantSessionStore for ZookeeperCoordination {
-    fn live_instances<'a>(&'a self) -> SessionFuture<'a, Vec<ParticipantSessionInfo>> {
-        Box::pin(async move {
-            self.check_connected()?;
-            let path = format!("{}/participants-v1/live", self.root);
-            let children = match self.client.list_children(&path).await {
-                Ok(children) => children,
-                Err(zookeeper_client::Error::NoNode) => return Ok(Vec::new()),
-                Err(error) => return Err(map_read_error(error)),
-            };
-            let mut live = Vec::with_capacity(children.len());
-            for child in children {
-                let instance = crate::model::InstanceId::try_from(decode_segment(&child)?)
-                    .map_err(|_| Error::InvalidIdentity)?;
-                let path = format!("{}/{}", path, child);
-                let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
-                    continue;
-                };
-                if stat.ephemeral_owner == 0 {
-                    continue;
-                }
-                let session_id = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(SessionId::from_wire_value)
-                    .ok_or(Error::Conflict)?;
-                live.push(ParticipantSessionInfo::new(instance, session_id));
-            }
-            live.sort_by(|left, right| left.instance_id().cmp(right.instance_id()));
-            Ok(live)
-        })
-    }
-
     fn register_instance<'a>(
         &'a self,
         instance_id: crate::model::InstanceId,
@@ -1353,6 +1320,40 @@ impl ParticipantSessionStore for ZookeeperCoordination {
                 .await
                 .map_err(|error| map_write_error(error.into()))?;
             Ok(())
+        })
+    }
+}
+
+impl ParticipantObserver for ZookeeperCoordination {
+    fn live_instances<'a>(&'a self) -> SessionFuture<'a, Vec<super::session::ParticipantSessionInfo>> {
+        Box::pin(async move {
+            self.check_connected()?;
+            let parent = format!("{}/participants-v1/live", self.root);
+            let children = match self.client.list_children(&parent).await {
+                Ok(children) => children,
+                Err(zookeeper_client::Error::NoNode) => return Ok(Vec::new()),
+                Err(error) => return Err(map_read_error(error)),
+            };
+            let mut live = Vec::with_capacity(children.len());
+            for child in children {
+                let instance = crate::model::InstanceId::try_from(decode_segment(&child)?)
+                    .map_err(|_| Error::InvalidIdentity)?;
+                let path = format!("{parent}/{child}");
+                let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
+                    continue;
+                };
+                if stat.ephemeral_owner == 0 {
+                    continue;
+                }
+                let session_id = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(SessionId::from_wire_value)
+                    .ok_or(Error::Conflict)?;
+                live.push(super::session::ParticipantSessionInfo::new(instance, session_id));
+            }
+            live.sort_by(|left, right| left.instance_id().cmp(right.instance_id()));
+            Ok(live)
         })
     }
 }
