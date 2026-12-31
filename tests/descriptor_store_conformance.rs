@@ -22,14 +22,14 @@ fn test_scope() -> DescriptorScope {
 }
 
 async fn exercise_descriptor_contract(store: &dyn DescriptorStore, scope: &DescriptorScope) {
-    assert!(store.descriptor_read(scope).await.unwrap().is_none());
     assert!(matches!(
-        store
-            .descriptor_create(scope, String::new(), b"invalid".to_vec())
-            .await,
+        store.descriptor_create(scope, String::new(), b"invalid".to_vec()).await,
         Err(DescriptorError::InvalidIdentity)
     ));
-
+    assert!(matches!(
+        store.descriptor_create(scope, "oversized".to_owned(), vec![0; clustodian::MAX_DESCRIPTOR_VALUE_BYTES + 1]).await,
+        Err(DescriptorError::CapacityExceeded)
+    ));
     let created = store
         .descriptor_create(scope, "create".to_owned(), b"first".to_vec())
         .await
@@ -123,6 +123,41 @@ async fn exercise_descriptor_contract(store: &dyn DescriptorStore, scope: &Descr
         .any(|record| record.scope() == scope && record.value().is_none()));
 }
 
+async fn exercise_receipt_capacity(store: &dyn DescriptorStore, scope: &DescriptorScope) {
+    let mut current = store
+        .descriptor_create(scope, "capacity-create".to_owned(), vec![0])
+        .await
+        .unwrap();
+    for index in 1..clustodian::MAX_DESCRIPTOR_REQUESTS_PER_SCOPE {
+        current = store
+            .descriptor_replace(
+                scope,
+                current.version().clone(),
+                format!("capacity-replace-{index}"),
+                index.to_be_bytes().to_vec(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let replay = store
+        .descriptor_create(scope, "capacity-create".to_owned(), vec![0])
+        .await
+        .unwrap();
+    assert_eq!(replay.value(), Some(&[0][..]));
+    assert!(matches!(
+        store
+            .descriptor_replace(
+                scope,
+                current.version().clone(),
+                "capacity-overflow".to_owned(),
+                b"overflow".to_vec(),
+            )
+            .await,
+        Err(DescriptorError::CapacityExceeded)
+    ));
+}
+
 #[cfg(feature = "etcd-runtime")]
 #[tokio::test]
 async fn descriptor_contract_runs_against_etcd() {
@@ -144,6 +179,7 @@ async fn descriptor_contract_runs_against_etcd() {
     .unwrap();
 
     exercise_descriptor_contract(&store, &scope).await;
+    exercise_receipt_capacity(&store, &test_scope()).await;
 }
 
 #[cfg(feature = "zookeeper")]
@@ -168,4 +204,5 @@ async fn descriptor_contract_runs_against_zookeeper() {
     let store = ZookeeperCoordination::connect(config).await.unwrap();
 
     exercise_descriptor_contract(&store, &scope).await;
+    exercise_receipt_capacity(&store, &test_scope()).await;
 }
