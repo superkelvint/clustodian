@@ -21,6 +21,8 @@ pub use coordination::descriptor::{
     DescriptorVersion, MAX_DESCRIPTOR_REQUESTS_PER_SCOPE, MAX_DESCRIPTOR_REQUEST_ID_BYTES,
     MAX_DESCRIPTOR_VALUE_BYTES,
 };
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub use coordination::portable::{PortableBackendConfig, PortableBackendError, PortableCluster};
 #[cfg(feature = "etcd-runtime")]
 pub mod election;
 pub mod model;
