@@ -1,6 +1,7 @@
 //! Coordination backends used by the control-plane runtimes.
 
 pub(crate) mod session;
+pub mod admin;
 
 #[cfg(feature = "allocation-core")]
 pub mod allocation;
