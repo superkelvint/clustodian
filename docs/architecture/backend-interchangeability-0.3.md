@@ -6,7 +6,7 @@ Proposed release contract. Audit baseline [main dc956738](https://github.com/sup
 
 The first code slices are on this branch. `allocation-core` exposes provider-neutral allocation contracts and validation without enabling etcd. The shared controller allocation worker consumes `AllocationRuntimeAuthority`; the existing etcd authority implements that port, and `controller-assigned` remains the compatibility feature bundle. A shared `DescriptorStore` port now has etcd and ZooKeeper adapters with version-checked writes and persistent tombstones.
 
-`Cluster::descriptors()` and `Cluster::partition_coordination()` expose the provider-neutral ports on the existing facade. `PortableCluster::connect(PortableBackendConfig)` selects etcd or ZooKeeper and exposes those same descriptor and election ports through one application handle. The legacy `Cluster` still connects to etcd only and retains its existing controller, admin, observer and participant APIs.
+`Cluster::descriptors()` and `Cluster::partition_coordination()` expose the provider-neutral ports on the existing facade. `PortableCluster::connect(PortableBackendConfig)` selects etcd or ZooKeeper and exposes provider-neutral admin, participant-session, live-membership, descriptor and partition-election ports through one application handle. The legacy `Cluster` still connects to etcd only and retains its existing controller, admin, observer and participant APIs.
 
 `src/bin/portable-partition.rs` is the first application-shaped usage of that handle. Build it with `cargo run --bin portable-partition --no-default-features --features "etcd-runtime,zookeeper"`, then set `CLUSTODIAN_BACKEND=etcd` or `CLUSTODIAN_BACKEND=zookeeper` to run the same cluster configuration, instance/resource/throttle administration, register, elect, claim and readiness flow against either service. CI is configured to run this exact binary once against each service and to exercise participant session register/keepalive/close in shared conformance tests; it now supports manual dispatch. GitHub currently reports the workflow as `disabled_inactivity`, so checks will need the workflow re-enabled before they can be dispatched.
 
@@ -20,7 +20,7 @@ Provider-neutral descriptor tests now cover payload/tombstone round trips, provi
 
 The etcd adapter now implements the same `PartitionCoordination` port as ZooKeeper with lease-backed registrations, ordered candidacy, fenced epoch claims, readiness publication, invalidation watches and withdrawal. One generic election conformance workflow runs against both adapters, alongside descriptor capacity and CAS coverage. GitHub has not reported a run for either live-provider job yet, so runtime parity remains unverified. Descriptor request IDs have atomic replay receipts on both providers, capped at 1,024 distinct receipts per resource incarnation; new mutations fail at capacity while exact retries remain resolvable.
 
-The application `Cluster`, observer, participant and controller runtime still use etcd types directly. ZooKeeper has no general cluster runtime or allocation authority. No provider-neutral cluster snapshot/commit port or live backend-conformance evidence has been established yet.
+The full application `Cluster`, observer, participant and controller runtime still use etcd types directly; the new `ParticipantObserver` covers live membership only. ZooKeeper has no general cluster runtime or allocation authority. No provider-neutral cluster snapshot/commit port or live backend-conformance evidence has been established yet.
 
 ## Release decision
 
