@@ -66,6 +66,17 @@ async fn exercise_descriptor_contract(store: &dyn DescriptorStore, scope: &Descr
             .descriptor_replace(
                 scope,
                 created.version().clone(),
+                "replace".to_owned(),
+                b"changed".to_vec(),
+            )
+            .await,
+        Err(DescriptorError::Conflict)
+    ));
+    assert!(matches!(
+        store
+            .descriptor_replace(
+                scope,
+                created.version().clone(),
                 "stale-replace".to_owned(),
                 b"third".to_vec(),
             )
@@ -88,6 +99,12 @@ async fn exercise_descriptor_contract(store: &dyn DescriptorStore, scope: &Descr
         .await
         .unwrap();
     assert_eq!(delete_replay.version(), deleted.version());
+    assert!(matches!(
+        store
+            .descriptor_delete(scope, created.version().clone(), "delete".to_owned())
+            .await,
+        Err(DescriptorError::Conflict)
+    ));
 
     let listed = store
         .descriptors(scope.cluster_incarnation())
