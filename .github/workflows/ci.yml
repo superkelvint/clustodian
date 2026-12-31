@@ -98,8 +98,8 @@ jobs:
             exit 1
           fi
 
-  descriptor-conformance:
-    name: Shared descriptor workflow on both providers
+  portable-conformance:
+    name: Shared descriptor and partition workflows on both providers
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -125,11 +125,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
-      - name: Run the same descriptor workflow against both providers
+      - name: Run the same descriptor and partition workflows against both providers
         env:
           CLUSTODIAN_ETCD_TEST_ENDPOINT: http://127.0.0.1:2379
           CLUSTODIAN_ZOOKEEPER_TEST_ENDPOINT: 127.0.0.1:2181
-        run: cargo test -p clustodian --test descriptor_store_conformance --no-default-features --features "etcd-runtime,zookeeper"
+        run: cargo test -p clustodian --test descriptor_store_conformance --test partition_coordination_conformance --no-default-features --features "etcd-runtime,zookeeper"
 
   nightly-stress:
     name: Nightly randomized and chaos coverage
