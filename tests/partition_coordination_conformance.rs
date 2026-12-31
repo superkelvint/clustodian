@@ -76,12 +76,85 @@ async fn exercise_partition_contract(cluster: &dyn ClusterPorts, scope: &Scope) 
     let ready = store.observe(scope).await.unwrap();
     assert_eq!(ready.ready_owner().unwrap().process.as_str(), "replica-a");
 
+    let independent_scope = Scope::new(
+        scope.cluster_incarnation().to_owned(),
+        scope.resource().clone(),
+        scope.resource_incarnation().to_owned(),
+        PartitionId::new("partition-1").unwrap(),
+        scope.placement_digest().to_owned(),
+    )
+    .unwrap();
+    let independent_member = store
+        .register(
+            Slot::new(independent_scope.clone(), 0),
+            ProcessId::new("replica-c").unwrap(),
+        )
+        .await
+        .unwrap();
+    let independent_candidate = store
+        .join(&independent_member, JoinId::new("join-c").unwrap())
+        .await
+        .unwrap();
+    let independent_observation = store.observe(&independent_scope).await.unwrap();
+    let independent_claim = store
+        .acquire(
+            &independent_candidate,
+            &independent_observation,
+            RoundId::new("round-c").unwrap(),
+        )
+        .await
+        .unwrap();
+    store
+        .advertise(
+            &independent_claim,
+            ReadyBinding::new(
+                ActivationId::new("activation-c").unwrap(),
+                "http://replica-c",
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .observe(&independent_scope)
+            .await
+            .unwrap()
+            .ready_owner()
+            .unwrap()
+            .process
+            .as_str(),
+        "replica-c"
+    );
+    assert_eq!(
+        store
+            .observe(scope)
+            .await
+            .unwrap()
+            .ready_owner()
+            .unwrap()
+            .process
+            .as_str(),
+        "replica-a"
+    );
+
     assert!(matches!(
         store.acquire(&first_candidate, &election, RoundId::new("stale-round").unwrap()).await,
         Err(Error::StaleObservation) | Err(Error::Conflict)
     ));
     store.withdraw(&first).await.unwrap();
     assert_eq!(store.registered(scope).await.unwrap().len(), 1);
+    assert_eq!(
+        store
+            .observe(&independent_scope)
+            .await
+            .unwrap()
+            .ready_owner()
+            .unwrap()
+            .process
+            .as_str(),
+        "replica-c"
+    );
 }
 
 async fn exercise_admin_contract(cluster: &dyn ClusterPorts) {
