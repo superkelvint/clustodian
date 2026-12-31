@@ -9,10 +9,31 @@ use std::pin::Pin;
 pub type DescriptorFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, DescriptorError>> + Send + 'a>>;
 
+/// Maximum number of distinct mutation receipts retained for one resource incarnation.
+pub const MAX_DESCRIPTOR_REQUESTS_PER_SCOPE: u64 = 1024;
+/// Maximum UTF-8 request identifier length accepted by descriptor mutations.
+pub const MAX_DESCRIPTOR_REQUEST_ID_BYTES: usize = 256;
+/// Maximum descriptor payload accepted by create and replace operations.
+pub const MAX_DESCRIPTOR_VALUE_BYTES: usize = 64 * 1024;
+
+pub(crate) fn validate_descriptor_request(
+    request_id: &str,
+    value: Option<&[u8]>,
+) -> Result<(), DescriptorError> {
+    if request_id.is_empty() || request_id.len() > MAX_DESCRIPTOR_REQUEST_ID_BYTES {
+        return Err(DescriptorError::InvalidIdentity);
+    }
+    if value.is_some_and(|value| value.len() > MAX_DESCRIPTOR_VALUE_BYTES) {
+        return Err(DescriptorError::CapacityExceeded);
+    }
+    Ok(())
+}
+
 /// Errors callers must distinguish for descriptor operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DescriptorError {
     InvalidIdentity,
+    CapacityExceeded,
     Conflict,
     Disconnected,
     Expired,
@@ -25,6 +46,7 @@ impl std::fmt::Display for DescriptorError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidIdentity => formatter.write_str("descriptor identity is invalid"),
+            Self::CapacityExceeded => formatter.write_str("descriptor request or value capacity is exceeded"),
             Self::Conflict => formatter.write_str("descriptor version conflicts with current state"),
             Self::Disconnected => formatter.write_str("descriptor provider is disconnected"),
             Self::Expired => formatter.write_str("descriptor provider session has expired"),
@@ -217,6 +239,8 @@ impl DescriptorOutcome {
 /// repeated request ID with identical content returns its original result;
 /// reusing an ID for different content conflicts. Listing returns individually
 /// versioned entries and does not promise a cluster-wide atomic snapshot.
+/// Providers retain at most [`MAX_DESCRIPTOR_REQUESTS_PER_SCOPE`] distinct request
+/// receipts per resource incarnation. A receipt replay remains available at capacity.
 pub trait DescriptorStore: Send + Sync {
     fn descriptor_read<'a>(
         &'a self,
@@ -314,6 +338,14 @@ mod tests {
         let tombstone = DescriptorPayload::tombstone();
         let decoded = DescriptorPayload::decode(&tombstone.encode().unwrap()).unwrap();
         assert_eq!(decoded.value(), None);
+    }
+
+    #[test]
+    fn descriptor_mutation_inputs_have_bounded_sizes() {
+        assert!(validate_descriptor_request("request-1", Some(b"value")).is_ok());
+        assert_eq!(validate_descriptor_request("", None), Err(DescriptorError::InvalidIdentity));
+        assert_eq!(validate_descriptor_request(&"x".repeat(MAX_DESCRIPTOR_REQUEST_ID_BYTES + 1), None), Err(DescriptorError::InvalidIdentity));
+        assert_eq!(validate_descriptor_request("request-1", Some(&vec![0; MAX_DESCRIPTOR_VALUE_BYTES + 1])), Err(DescriptorError::CapacityExceeded));
     }
 
     #[test]
