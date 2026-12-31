@@ -1,5 +1,5 @@
-//! Provider-neutral application handle for portable administration, descriptor,
-//! and participant-election coordination ports.
+//! Provider-neutral application handle for portable administration, participant
+//! sessions, descriptors, and partition elections.
 
 use crate::coordination::descriptor::DescriptorStore;
 use crate::coordination::partition::PartitionCoordination;
@@ -138,7 +138,7 @@ impl PortableCluster {
         self.admin.as_ref()
     }
 
-    /// Access provider-neutral participant session liveness operations.
+    /// Access provider-neutral participant session and membership operations.
     pub fn sessions(&self) -> &dyn ParticipantSessionStore {
         match self.backend.as_ref() {
             #[cfg(feature = "etcd-runtime")]
