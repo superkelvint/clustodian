@@ -96,6 +96,15 @@ async fn run_portable_workflow(
         return Err("observer did not see the registered participant session".into());
     }
     cluster.sessions().close(&session).await?;
+    if cluster
+        .observer()
+        .live_instances()
+        .await?
+        .iter()
+        .any(|instance| instance.instance_id() == session.instance_id())
+    {
+        return Err("observer still saw the participant session after close".into());
+    }
     let descriptor_scope = DescriptorScope::new(
         incarnation.clone(),
         ResourceId::new("portable-resource")?,
@@ -148,8 +157,16 @@ async fn run_portable_workflow(
             )?,
         )
         .await?;
+    let readiness = elections.observe(&scope).await?;
+    if readiness
+        .ready_owner()
+        .map(|owner| owner.process.as_str())
+        != Some(claim.process().as_str())
+    {
+        return Err("elected participant was not visible as ready".into());
+    }
     println!(
-        "{} elected for epoch {} with descriptor version {:?}",
+        "{} elected for epoch {} and is ready with descriptor version {:?}",
         claim.process(),
         claim.epoch(),
         descriptor.version()
