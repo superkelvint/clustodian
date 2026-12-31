@@ -5,6 +5,7 @@ use crate::admin::{
     TransitionLimitTarget, TransitionRebalanceType,
 };
 use crate::coordination::etcd::{CoordinationError, EtcdConnectionOptions, EtcdCoordination};
+use crate::coordination::descriptor::DescriptorStore;
 use crate::model::{InstanceId, ResourceId};
 use crate::observability::{RuntimeEvent, RuntimeEventHook};
 use crate::observe::{Observer, WaitError};
@@ -680,6 +681,11 @@ impl Cluster {
         Admin {
             coordination: self.coordination.clone(),
         }
+    }
+
+    /// Access provider-neutral versioned descriptor operations for this cluster.
+    pub fn descriptors(&self) -> &dyn DescriptorStore {
+        &self.coordination
     }
 
     /// Build a controller process for one controller identity.
