@@ -4,7 +4,10 @@ use clustodian::coordination::partition::{
     ActivationId, JoinId, ProcessId, ReadyBinding, RoundId, Scope, Slot,
 };
 use clustodian::model::{PartitionId, ResourceId};
-use clustodian::{PortableBackendConfig, PortableCluster};
+use clustodian::{
+    InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster, ResourceSpec,
+    ThrottleSpec,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::main(flavor = "current_thread")]
@@ -36,6 +39,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let cluster = PortableCluster::connect(config).await?;
+    cluster.admin().ensure_cluster("portable-example".to_owned()).await?;
+    cluster
+        .admin()
+        .put_instance(InstanceSpec {
+            instance_id: "portable-replica".to_owned(),
+            zone: "portable-zone".to_owned(),
+        })
+        .await?;
+    cluster
+        .admin()
+        .put_resource(ResourceSpec {
+            name: "portable-resource".to_owned(),
+            partitions: 1,
+            replicas: 1,
+            state_model: "LeaderStandby".to_owned(),
+            placement: PlacementSpec::Crush,
+        })
+        .await?;
+    cluster
+        .admin()
+        .put_throttles(vec![ThrottleSpec {
+            scope: "CLUSTER".to_owned(),
+            rebalance_type: "ANY".to_owned(),
+            max_in_flight: 1,
+        }])
+        .await?;
     let incarnation = format!(
         "portable-example-{}-{}",
         std::process::id(),
