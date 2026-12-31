@@ -22,6 +22,14 @@ fn test_scope() -> DescriptorScope {
 }
 
 async fn exercise_descriptor_contract(store: &dyn DescriptorStore, scope: &DescriptorScope) {
+    assert!(store.descriptor_read(scope).await.unwrap().is_none());
+    assert!(matches!(
+        store
+            .descriptor_create(scope, String::new(), b"invalid".to_vec())
+            .await,
+        Err(DescriptorError::InvalidIdentity)
+    ));
+
     let created = store
         .descriptor_create(scope, "create".to_owned(), b"first".to_vec())
         .await
