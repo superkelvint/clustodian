@@ -8,9 +8,9 @@ The first code slices are on this branch. `allocation-core` exposes provider-neu
 
 `Cluster::descriptors()` and `Cluster::partition_coordination()` expose the provider-neutral ports on the existing facade. `PortableCluster::connect(PortableBackendConfig)` selects etcd or ZooKeeper and exposes those same descriptor and election ports through one application handle. The legacy `Cluster` still connects to etcd only and retains its existing controller, admin, observer and participant APIs.
 
-`src/bin/portable-partition.rs` is the first application-shaped usage of that handle. Build it with `cargo run --bin portable-partition --no-default-features --features "etcd-runtime,zookeeper"`, then set `CLUSTODIAN_BACKEND=etcd` or `CLUSTODIAN_BACKEND=zookeeper` to run the same register, elect, claim and readiness flow against either service.
+`src/bin/portable-partition.rs` is the first application-shaped usage of that handle. Build it with `cargo run --bin portable-partition --no-default-features --features "etcd-runtime,zookeeper"`, then set `CLUSTODIAN_BACKEND=etcd` or `CLUSTODIAN_BACKEND=zookeeper` to run the same cluster configuration, instance/resource/throttle administration, register, elect, claim and readiness flow against either service. CI runs this exact binary once against each service.
 
-Administrative specification types and the `AdminStore` port now live in shared coordination code. The existing etcd `ClusterAdmin` implements the port without changing its persisted keys or public compatibility API. ZooKeeper admin operations and a provider-neutral authority fence are still outstanding.
+Administrative specification types and the `AdminStore` port now live in shared coordination code. The existing etcd `ClusterAdmin` implements the port without changing its persisted keys or public compatibility API. ZooKeeper implements cluster identity, instance/resource configuration and throttle writes using versioned atomic updates. ZooKeeper instance removal remains unsupported until its provider has a cluster-wide participant liveness index; resource authority transfer and the provider-neutral authority fence are also outstanding.
 
 A portable-feature CI matrix was added for `allocation-core`, ZooKeeper and their combination with default features disabled; it also checks that `etcd-client` is absent from those dependency trees. GitHub has not reported a run for this lane yet, and it does not establish cross-provider workflow parity.
 
@@ -18,7 +18,7 @@ Provider-neutral descriptor tests now cover payload/tombstone round trips, provi
 
 The etcd adapter now implements the same `PartitionCoordination` port as ZooKeeper with lease-backed registrations, ordered candidacy, fenced epoch claims, readiness publication, invalidation watches and withdrawal. One generic election conformance workflow runs against both adapters, alongside descriptor capacity and CAS coverage. GitHub has not reported a run for either live-provider job yet, so runtime parity remains unverified. Descriptor request IDs have atomic replay receipts on both providers, capped at 1,024 distinct receipts per resource incarnation; new mutations fail at capacity while exact retries remain resolvable.
 
-The application `Cluster`, observer, participant and controller runtime still use etcd types directly. Existing admin policy also remains in the etcd facade, and ZooKeeper has no `AdminStore` adapter, general cluster runtime or allocation authority. No provider-neutral cluster snapshot/commit port or live backend-conformance evidence has been established yet.
+The application `Cluster`, observer, participant and controller runtime still use etcd types directly. ZooKeeper has no general cluster runtime or allocation authority. No provider-neutral cluster snapshot/commit port or live backend-conformance evidence has been established yet.
 
 ## Release decision
 
