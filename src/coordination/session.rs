@@ -55,8 +55,6 @@ impl ParticipantSessionInfo {
 /// sessions. It is not a coherent cluster snapshot and must not authorize a
 /// multi-record controller commit by itself.
 pub trait ParticipantSessionStore: Send + Sync {
-    fn live_instances<'a>(&'a self) -> SessionFuture<'a, Vec<ParticipantSessionInfo>>;
-
     fn register_instance<'a>(
         &'a self,
         instance_id: InstanceId,
