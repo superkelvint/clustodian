@@ -1,9 +1,10 @@
 #![cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
 
 use clustodian::coordination::partition::{
-    ActivationId, Error, JoinId, PartitionCoordination, ProcessId, ReadyBinding, RoundId, Scope,
+    ActivationId, Error, JoinId, ProcessId, ReadyBinding, RoundId, Scope,
     Slot,
 };
+use clustodian::{PortableBackendConfig, PortableCluster};
 use clustodian::model::{PartitionId, ResourceId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +27,8 @@ fn scope() -> Scope {
     .unwrap()
 }
 
-async fn exercise_partition_contract(store: &dyn PartitionCoordination, scope: &Scope) {
+async fn exercise_partition_contract(cluster: &PortableCluster, scope: &Scope) {
+    let store = cluster.partition_coordination();
     let first = store
         .register(Slot::new(scope.clone(), 0), ProcessId::new("replica-a").unwrap())
         .await
@@ -78,30 +80,28 @@ async fn exercise_partition_contract(store: &dyn PartitionCoordination, scope: &
 #[cfg(feature = "etcd-runtime")]
 #[tokio::test]
 async fn partition_contract_runs_against_etcd() {
-    use clustodian::coordination::etcd::{EtcdConnectionOptions, EtcdCoordination};
+    use clustodian::coordination::etcd::EtcdConnectionOptions;
 
     let scope = scope();
-    let backend = EtcdCoordination::connect_endpoints_with_options(
-        [std::env::var("CLUSTODIAN_ETCD_TEST_ENDPOINT")
+    let cluster = PortableCluster::connect(PortableBackendConfig::Etcd {
+        endpoints: vec![std::env::var("CLUSTODIAN_ETCD_TEST_ENDPOINT")
             .unwrap_or_else(|_| "http://127.0.0.1:2379".to_owned())],
-        format!("/{}", scope.cluster_incarnation()),
-        "partition-conformance".to_owned(),
-        EtcdConnectionOptions::new(),
-    )
+        prefix: format!("/{}", scope.cluster_incarnation()),
+        cluster: "partition-conformance".to_owned(),
+        options: EtcdConnectionOptions::new(),
+    })
     .await
     .unwrap();
-    exercise_partition_contract(&backend, &scope).await;
+    exercise_partition_contract(&cluster, &scope).await;
 }
 
 #[cfg(feature = "zookeeper")]
 #[tokio::test]
 async fn partition_contract_runs_against_zookeeper() {
-    use clustodian::coordination::zookeeper::{
-        ZookeeperCoordination, ZookeeperCoordinationConfig,
-    };
+    use clustodian::coordination::zookeeper::ZookeeperCoordinationConfig;
 
     let scope = scope();
-    let client = ZookeeperCoordination::connect(
+    let cluster = PortableCluster::connect(PortableBackendConfig::Zookeeper(
         ZookeeperCoordinationConfig::new(
             std::env::var("CLUSTODIAN_ZOOKEEPER_TEST_ENDPOINT")
                 .unwrap_or_else(|_| "127.0.0.1:2181".to_owned()),
@@ -112,8 +112,8 @@ async fn partition_contract_runs_against_zookeeper() {
             Duration::from_secs(5),
         )
         .unwrap(),
-    )
+    ))
     .await
     .unwrap();
-    exercise_partition_contract(&client, &scope).await;
+    exercise_partition_contract(&cluster, &scope).await;
 }
