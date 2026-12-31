@@ -4,6 +4,7 @@
 use crate::coordination::descriptor::DescriptorStore;
 use crate::coordination::partition::PartitionCoordination;
 use crate::coordination::admin::AdminStore;
+use crate::coordination::session::ParticipantSessionStore;
 use std::fmt;
 use std::sync::Arc;
 
@@ -135,5 +136,15 @@ impl PortableCluster {
     /// Access provider-neutral cluster configuration operations.
     pub fn admin(&self) -> &dyn AdminStore {
         self.admin.as_ref()
+    }
+
+    /// Access provider-neutral participant session liveness operations.
+    pub fn sessions(&self) -> &dyn ParticipantSessionStore {
+        match self.backend.as_ref() {
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(backend) => backend,
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(backend) => backend,
+        }
     }
 }
