@@ -35,9 +35,9 @@ impl fmt::Display for PortableBackendError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             #[cfg(feature = "etcd-runtime")]
-            Self::Etcd(error) => error.fmt(formatter),
+            Self::Etcd(error) => fmt::Display::fmt(error, formatter),
             #[cfg(feature = "zookeeper")]
-            Self::Zookeeper(error) => error.fmt(formatter),
+            Self::Zookeeper(error) => fmt::Display::fmt(error, formatter),
         }
     }
 }
