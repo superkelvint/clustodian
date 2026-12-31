@@ -1101,6 +1101,14 @@ mod tests {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn legacy_and_portable_cluster_share_provider_neutral_ports() {
+        fn assert_ports<T: crate::coordination::portable::ClusterPorts>() {}
+
+        assert_ports::<Cluster>();
+        assert_ports::<PortableCluster>();
+    }
+
+    #[test]
     fn configuration_and_application_errors_have_operator_messages() {
         assert_eq!(
             ConfigError::Missing(String::from("CLUSTODIAN_CLUSTER")).to_string(),
