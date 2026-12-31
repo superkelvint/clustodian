@@ -125,6 +125,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
+      - name: Compile the shared portable application
+        run: cargo check -p clustodian --bin portable-partition --no-default-features --features "etcd-runtime,zookeeper"
       - name: Run the same descriptor and partition workflows against both providers
         env:
           CLUSTODIAN_ETCD_TEST_ENDPOINT: http://127.0.0.1:2379
