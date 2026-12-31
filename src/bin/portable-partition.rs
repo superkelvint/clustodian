@@ -65,6 +65,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_in_flight: 1,
         }])
         .await?;
+    let session = cluster
+        .sessions()
+        .register_instance(
+            clustodian::model::InstanceId::new("portable-session")?,
+            std::time::Duration::from_secs(15),
+        )
+        .await?;
+    cluster.sessions().keep_alive(&session).await?;
+    if !cluster.sessions().session_current(&session).await? {
+        return Err("participant session was not current after registration".into());
+    }
+    cluster.sessions().close(&session).await?;
     let incarnation = format!(
         "portable-example-{}-{}",
         std::process::id(),
