@@ -58,6 +58,11 @@ async fn exercise_partition_contract(cluster: &PortableCluster, scope: &Scope) {
         .await
         .unwrap();
     assert_eq!(claim.epoch(), 1);
+    let replay = store
+        .acquire(&first_candidate, &election, RoundId::new("round-a").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(replay, claim);
     store
         .advertise(
             &claim,
