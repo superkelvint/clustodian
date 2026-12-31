@@ -1343,26 +1343,48 @@ impl ParticipantSessionStore for ZookeeperCoordination {
         Box::pin(async move {
             self.check_connected()?;
             let path = participant_session_path(self, &guard.instance_id);
-            let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
-                return Ok(());
-            };
-            let session = std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(SessionId::from_wire_value)
-                .ok_or(Error::Conflict)?;
-            if session != guard.session_id || stat.ephemeral_owner != self.client.session_id().0 {
-                return Err(Error::Conflict);
+            let sequence_path = format!("{}/participants-v1/session-sequence", self.root);
+            for _ in 0..PARTICIPANT_SESSION_CAS_RETRIES {
+                let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
+                    return Ok(());
+                };
+                let session = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(SessionId::from_wire_value)
+                    .ok_or(Error::Conflict)?;
+                if session != guard.session_id || stat.ephemeral_owner != self.client.session_id().0 {
+                    return Err(Error::Conflict);
+                }
+                let (_, sequence_stat) = self.client.get_data(&sequence_path).await.map_err(map_read_error)?;
+                if sequence_stat.ephemeral_owner != 0 {
+                    return Err(Error::Conflict);
+                }
+                let mut multi = self.client.new_multi_writer();
+                multi
+                    .add_check_version(&sequence_path, sequence_stat.version)
+                    .map_err(map_write_error)?;
+                multi
+                    .add_delete(&path, Some(stat.version))
+                    .map_err(map_write_error)?;
+                match multi.commit().await {
+                    Ok(_) => return Ok(()),
+                    Err(error) => match error.into() {
+                        zookeeper_client::Error::BadVersion | zookeeper_client::Error::NoNode => continue,
+                        other => {
+                            match self.get_data_if_present(&path).await? {
+                                None => return Ok(()),
+                                Some((actual, _)) if actual != bytes => {
+                                    return Err(Error::Conflict)
+                                }
+                                Some(_) => {}
+                            }
+                            return Err(map_write_error(other));
+                        }
+                    },
+                }
             }
-            let mut multi = self.client.new_multi_writer();
-            multi
-                .add_delete(&path, Some(stat.version))
-                .map_err(map_write_error)?;
-            multi
-                .commit()
-                .await
-                .map_err(|error| map_write_error(error.into()))?;
-            Ok(())
+            Err(Error::Conflict)
         })
     }
 }
