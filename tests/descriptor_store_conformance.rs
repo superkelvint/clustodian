@@ -1,7 +1,7 @@
 #![cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
 
 use clustodian::coordination::descriptor::{DescriptorError, DescriptorScope};
-use clustodian::{PortableBackendConfig, PortableCluster};
+use clustodian::{ClusterPorts, PortableBackendConfig, PortableCluster};
 use clustodian::model::ResourceId;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +22,7 @@ fn test_scope() -> DescriptorScope {
     .unwrap()
 }
 
-async fn exercise_descriptor_contract(cluster: &PortableCluster, scope: &DescriptorScope) {
+async fn exercise_descriptor_contract(cluster: &dyn ClusterPorts, scope: &DescriptorScope) {
     let store = cluster.descriptors();
     assert!(matches!(
         store.descriptor_create(scope, String::new(), b"invalid".to_vec()).await,
@@ -180,7 +180,7 @@ async fn descriptor_contract_runs_against_etcd() {
     .await
     .unwrap();
     exercise_descriptor_contract(&cluster, &scope).await;
-    exercise_receipt_capacity(&store, &test_scope()).await;
+    exercise_receipt_capacity(cluster.descriptors(), &test_scope()).await;
 }
 
 #[cfg(feature = "zookeeper")]
@@ -204,5 +204,5 @@ async fn descriptor_contract_runs_against_zookeeper() {
         .await
         .unwrap();
     exercise_descriptor_contract(&cluster, &scope).await;
-    exercise_receipt_capacity(&store, &test_scope()).await;
+    exercise_receipt_capacity(cluster.descriptors(), &test_scope()).await;
 }
