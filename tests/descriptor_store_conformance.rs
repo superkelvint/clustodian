@@ -29,7 +29,13 @@ async fn exercise_descriptor_contract(cluster: &dyn ClusterPorts, scope: &Descri
         Err(DescriptorError::InvalidIdentity)
     ));
     assert!(matches!(
-        store.descriptor_create(scope, "oversized".to_owned(), vec![0; clustodian::MAX_DESCRIPTOR_VALUE_BYTES + 1]).await,
+        store
+            .descriptor_create(
+                scope,
+                "oversized".to_owned(),
+                vec![0; clustodian::MAX_DESCRIPTOR_VALUE_BYTES + 1],
+            )
+            .await,
         Err(DescriptorError::CapacityExceeded)
     ));
     let created = store
