@@ -1,6 +1,7 @@
 #![cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
 
-use clustodian::coordination::descriptor::{DescriptorError, DescriptorScope, DescriptorStore};
+use clustodian::coordination::descriptor::{DescriptorError, DescriptorScope};
+use clustodian::{PortableBackendConfig, PortableCluster};
 use clustodian::model::ResourceId;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +22,8 @@ fn test_scope() -> DescriptorScope {
     .unwrap()
 }
 
-async fn exercise_descriptor_contract(store: &dyn DescriptorStore, scope: &DescriptorScope) {
+async fn exercise_descriptor_contract(cluster: &PortableCluster, scope: &DescriptorScope) {
+    let store = cluster.descriptors();
     assert!(matches!(
         store.descriptor_create(scope, String::new(), b"invalid".to_vec()).await,
         Err(DescriptorError::InvalidIdentity)
@@ -161,33 +163,30 @@ async fn exercise_receipt_capacity(store: &dyn DescriptorStore, scope: &Descript
 #[cfg(feature = "etcd-runtime")]
 #[tokio::test]
 async fn descriptor_contract_runs_against_etcd() {
-    use clustodian::coordination::etcd::{EtcdConnectionOptions, EtcdCoordination};
+    use clustodian::coordination::etcd::EtcdConnectionOptions;
 
     let scope = test_scope();
     let prefix = format!(
         "/clustodian-descriptor-conformance-{}",
         scope.cluster_incarnation()
     );
-    let store = EtcdCoordination::connect_endpoints_with_options(
-        [std::env::var("CLUSTODIAN_ETCD_TEST_ENDPOINT")
+    let cluster = PortableCluster::connect(PortableBackendConfig::Etcd {
+        endpoints: vec![std::env::var("CLUSTODIAN_ETCD_TEST_ENDPOINT")
             .unwrap_or_else(|_| "http://127.0.0.1:2379".to_owned())],
         prefix,
-        "descriptor-conformance".to_owned(),
-        EtcdConnectionOptions::new(),
-    )
+        cluster: "descriptor-conformance".to_owned(),
+        options: EtcdConnectionOptions::new(),
+    })
     .await
     .unwrap();
-
-    exercise_descriptor_contract(&store, &scope).await;
+    exercise_descriptor_contract(&cluster, &scope).await;
     exercise_receipt_capacity(&store, &test_scope()).await;
 }
 
 #[cfg(feature = "zookeeper")]
 #[tokio::test]
 async fn descriptor_contract_runs_against_zookeeper() {
-    use clustodian::coordination::zookeeper::{
-        ZookeeperCoordination, ZookeeperCoordinationConfig,
-    };
+    use clustodian::coordination::zookeeper::ZookeeperCoordinationConfig;
 
     let scope = test_scope();
     let root = format!("/clustodian-{}", scope.cluster_incarnation());
@@ -201,8 +200,9 @@ async fn descriptor_contract_runs_against_zookeeper() {
         Duration::from_secs(5),
     )
     .unwrap();
-    let store = ZookeeperCoordination::connect(config).await.unwrap();
-
-    exercise_descriptor_contract(&store, &scope).await;
+    let cluster = PortableCluster::connect(PortableBackendConfig::Zookeeper(config))
+        .await
+        .unwrap();
+    exercise_descriptor_contract(&cluster, &scope).await;
     exercise_receipt_capacity(&store, &test_scope()).await;
 }
