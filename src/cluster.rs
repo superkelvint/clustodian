@@ -7,6 +7,7 @@ use crate::admin::{
 use crate::coordination::etcd::{CoordinationError, EtcdConnectionOptions, EtcdCoordination};
 use crate::coordination::descriptor::DescriptorStore;
 use crate::coordination::partition::PartitionCoordination;
+use crate::coordination::portable::PortableCluster;
 use crate::model::{InstanceId, ResourceId};
 use crate::observability::{RuntimeEvent, RuntimeEventHook};
 use crate::observe::{Observer, WaitError};
@@ -692,6 +693,11 @@ impl Cluster {
     /// Access provider-neutral participant election and readiness operations.
     pub fn partition_coordination(&self) -> &dyn PartitionCoordination {
         &self.coordination
+    }
+
+    /// Create the provider-neutral facade over this existing etcd connection.
+    pub fn portable(&self) -> PortableCluster {
+        PortableCluster::from_etcd(self.coordination.clone())
     }
 
     /// Build a controller process for one controller identity.
