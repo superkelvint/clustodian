@@ -41,9 +41,9 @@ members = [
 ]
 resolver = "2"
 
-[[example]]
+[[bin]]
 name = "portable-partition"
-path = "examples/portable-partition.rs"
+path = "src/bin/portable-partition.rs"
 required-features = ["etcd-runtime", "zookeeper"]
 
 [features]
