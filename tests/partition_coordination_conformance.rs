@@ -4,7 +4,9 @@ use clustodian::coordination::partition::{
     ActivationId, Error, JoinId, ProcessId, ReadyBinding, RoundId, Scope,
     Slot,
 };
-use clustodian::{PortableBackendConfig, PortableCluster};
+use clustodian::{
+    InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster, ResourceSpec, ThrottleSpec,
+};
 use clustodian::model::{PartitionId, ResourceId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -82,6 +84,34 @@ async fn exercise_partition_contract(cluster: &PortableCluster, scope: &Scope) {
     assert_eq!(store.registered(scope).await.unwrap().len(), 1);
 }
 
+async fn exercise_admin_contract(cluster: &PortableCluster) {
+    let admin = cluster.admin();
+    admin.ensure_cluster("partition-conformance".to_owned()).await.unwrap();
+    admin.ensure_cluster("partition-conformance".to_owned()).await.unwrap();
+    let instance = InstanceSpec {
+        instance_id: "replica-admin".to_owned(),
+        zone: "zone-a".to_owned(),
+    };
+    admin.put_instance(instance.clone()).await.unwrap();
+    admin.put_instance(instance).await.unwrap();
+    let resource = ResourceSpec {
+        name: "admin-resource".to_owned(),
+        partitions: 2,
+        replicas: 1,
+        state_model: "LeaderStandby".to_owned(),
+        placement: PlacementSpec::Crush,
+    };
+    admin.put_resource(resource.clone()).await.unwrap();
+    admin.put_resource(resource).await.unwrap();
+    let throttles = vec![ThrottleSpec {
+        scope: "CLUSTER".to_owned(),
+        rebalance_type: "ANY".to_owned(),
+        max_in_flight: 2,
+    }];
+    admin.put_throttles(throttles.clone()).await.unwrap();
+    admin.put_throttles(throttles).await.unwrap();
+}
+
 #[cfg(feature = "etcd-runtime")]
 #[tokio::test]
 async fn partition_contract_runs_against_etcd() {
@@ -97,6 +127,7 @@ async fn partition_contract_runs_against_etcd() {
     })
     .await
     .unwrap();
+    exercise_admin_contract(&cluster).await;
     exercise_partition_contract(&cluster, &scope).await;
 }
 
@@ -120,5 +151,6 @@ async fn partition_contract_runs_against_zookeeper() {
     ))
     .await
     .unwrap();
+    exercise_admin_contract(&cluster).await;
     exercise_partition_contract(&cluster, &scope).await;
 }
