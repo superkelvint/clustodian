@@ -14,8 +14,8 @@ use super::descriptor::{
     DescriptorVersion, MAX_DESCRIPTOR_REQUESTS_PER_SCOPE,
 };
 use super::admin::{
-    instance_record, resource_record, AdminError, AdminFuture, AdminStore, InstanceRecord,
-    ResourceRecord, ThrottleSpec,
+    instance_record, resource_record, validate_throttles, AdminError, AdminFuture, AdminStore,
+    InstanceRecord, ThrottleSpec,
 };
 use crate::model::{ResourceId, SessionId};
 use serde::{Deserialize, Serialize};
@@ -1230,13 +1230,7 @@ impl AdminStore for ZookeeperCoordination {
 
     fn put_throttles<'a>(&'a self, throttles: Vec<ThrottleSpec>) -> AdminFuture<'a> {
         Box::pin(async move {
-            if throttles.iter().any(|throttle| {
-                throttle.scope.trim().is_empty()
-                    || throttle.rebalance_type.trim().is_empty()
-                    || throttle.max_in_flight == 0
-            }) {
-                return Err(AdminError::InvalidValue);
-            }
+            validate_throttles(&throttles)?;
             let value = serde_json::to_vec(&throttles).map_err(|_| AdminError::InvalidValue)?;
             store_admin_value(self, "throttles", &value).await
         })
