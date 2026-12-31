@@ -1,5 +1,12 @@
 //! Administrative writes for controller-consumed cluster metadata.
 
+use crate::coordination::admin::{
+    AdminError, AdminFuture, AdminStore, TransitionLimitSpec, TransitionLimitTarget,
+    TransitionRebalanceType,
+};
+pub use crate::coordination::admin::{
+    CrushTopologySpec, InstanceSpec, PlacementSpec, ResourceAuthority, ResourceSpec, ThrottleSpec,
+};
 use crate::coordination::etcd::{CoordinationError, EtcdCoordination};
 use crate::election::ControllerAuthority;
 use crate::model::{InstanceId, PartitionId, ResourceId};
@@ -11,102 +18,6 @@ const ADMIN_CAS_RETRIES: usize = 32;
 const INSTANCE_CONFIGS_KEY: &str = "controller/instance-configs";
 const THROTTLES_KEY: &str = "controller/throttles";
 const RESOURCE_AUTHORITY_PREFIX: &str = "controller/resource-authority/";
-
-/// An instance configuration supplied to the controller.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InstanceSpec {
-    pub instance_id: String,
-    pub zone: String,
-}
-
-/// A controller transition throttle configuration.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ThrottleSpec {
-    pub scope: String,
-    pub rebalance_type: String,
-    pub max_in_flight: usize,
-}
-
-/// A typed transition limit supplied by the application facade.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct TransitionLimitSpec {
-    pub(crate) target: TransitionLimitTarget,
-    pub(crate) rebalance_type: TransitionRebalanceType,
-    pub(crate) max_in_flight: usize,
-}
-
-/// The target of a typed transition limit.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum TransitionLimitTarget {
-    Cluster,
-    Resource(ResourceId),
-    Instance(InstanceId),
-}
-
-/// The class of transitions counted by a typed transition limit.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum TransitionRebalanceType {
-    Any,
-    RecoveryBalance,
-    LoadBalance,
-}
-
-/// The placement strategy for a resource.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PlacementSpec {
-    Crush,
-    /// CRUSH placement using an explicit topology and fault-domain policy.
-    CrushWithTopology {
-        topology: CrushTopologySpec,
-    },
-    SemiAuto {
-        preference_lists: BTreeMap<String, Vec<String>>,
-    },
-}
-
-/// The topology used by a topology-aware CRUSH resource.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CrushTopologySpec {
-    pub path: String,
-    pub fault_zone_type: String,
-    pub end_node_type: String,
-}
-
-impl CrushTopologySpec {
-    /// Construct a topology specification. Structural validation happens when
-    /// the controller builds the rebalance topology.
-    pub fn new(
-        path: impl Into<String>,
-        fault_zone_type: impl Into<String>,
-        end_node_type: impl Into<String>,
-    ) -> Self {
-        Self {
-            path: path.into(),
-            fault_zone_type: fault_zone_type.into(),
-            end_node_type: end_node_type.into(),
-        }
-    }
-}
-
-/// A resource configuration supplied to the controller.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ResourceSpec {
-    pub name: String,
-    pub partitions: usize,
-    pub replicas: usize,
-    pub state_model: String,
-    pub placement: PlacementSpec,
-}
-
-/// The control plane that owns placement and transition publication for a resource.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResourceAuthority {
-    /// The existing M10 planner owns placement and transition publication.
-    Planner,
-    /// The allocation coordinator owns placement and transition publication.
-    ControllerAssigned,
-}
 
 /// Writes normal controller metadata into a coordination namespace.
 #[derive(Clone)]
@@ -386,6 +297,65 @@ impl ClusterAdmin {
             .put_metadata(THROTTLES_KEY, &value)
             .await?;
         Ok(())
+    }
+}
+
+impl AdminStore for ClusterAdmin {
+    fn ensure_cluster<'a>(&'a self, cluster: String) -> AdminFuture<'a> {
+        Box::pin(async move {
+            ClusterAdmin::ensure_cluster(self, &cluster)
+                .await
+                .map_err(admin_error)
+        })
+    }
+
+    fn put_instance<'a>(&'a self, spec: InstanceSpec) -> AdminFuture<'a> {
+        Box::pin(async move {
+            ClusterAdmin::put_instance(self, spec)
+                .await
+                .map_err(admin_error)
+        })
+    }
+
+    fn remove_instance<'a>(&'a self, instance_id: String) -> AdminFuture<'a> {
+        Box::pin(async move {
+            ClusterAdmin::remove_instance(self, &instance_id)
+                .await
+                .map_err(admin_error)
+        })
+    }
+
+    fn put_resource<'a>(&'a self, spec: ResourceSpec) -> AdminFuture<'a> {
+        Box::pin(async move {
+            ClusterAdmin::put_resource(self, spec)
+                .await
+                .map_err(admin_error)
+        })
+    }
+
+    fn put_throttles<'a>(&'a self, throttles: Vec<ThrottleSpec>) -> AdminFuture<'a> {
+        Box::pin(async move {
+            ClusterAdmin::put_throttles(self, throttles)
+                .await
+                .map_err(admin_error)
+        })
+    }
+}
+
+fn admin_error(error: CoordinationError) -> AdminError {
+    match error {
+        CoordinationError::InvalidKey | CoordinationError::InvalidCluster => {
+            AdminError::InvalidIdentity
+        }
+        CoordinationError::InvalidValue | CoordinationError::InvalidLeaseTtl => {
+            AdminError::InvalidValue
+        }
+        CoordinationError::Contention | CoordinationError::RegistrationLost => {
+            AdminError::Conflict
+        }
+        CoordinationError::InstanceStillLive(_) => AdminError::InstanceStillLive,
+        CoordinationError::ResourceDeletionDisabled => AdminError::Unsupported,
+        _ => AdminError::Unavailable,
     }
 }
 
