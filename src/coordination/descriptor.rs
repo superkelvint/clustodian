@@ -300,3 +300,50 @@ impl From<crate::coordination::partition::Error> for DescriptorError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_payload_roundtrips_live_values_and_tombstones() {
+        let live = DescriptorPayload::live(vec![0, 1, 255]);
+        let decoded = DescriptorPayload::decode(&live.encode().unwrap()).unwrap();
+        assert_eq!(decoded.value(), Some(vec![0, 1, 255]));
+
+        let tombstone = DescriptorPayload::tombstone();
+        let decoded = DescriptorPayload::decode(&tombstone.encode().unwrap()).unwrap();
+        assert_eq!(decoded.value(), None);
+    }
+
+    #[test]
+    fn descriptor_receipt_binds_request_and_retains_original_result() {
+        let expected = DescriptorVersion::zookeeper(7);
+        let mutation = DescriptorMutation::Replace {
+            expected: expected.clone(),
+            value: b"new descriptor".to_vec(),
+        };
+        let receipt = DescriptorOutcome::new(
+            mutation.clone(),
+            Some(b"new descriptor".to_vec()),
+            Some(8),
+        );
+        let decoded = DescriptorOutcome::decode(&receipt.encode().unwrap()).unwrap();
+
+        assert!(decoded.matches(&mutation));
+        assert!(!decoded.matches(&DescriptorMutation::Delete { expected }));
+        assert_eq!(decoded.result_value().as_deref(), Some(b"new descriptor".as_slice()));
+        assert_eq!(decoded.zookeeper_version(), Some(8));
+    }
+
+    #[test]
+    fn descriptor_versions_are_provider_tagged() {
+        let etcd = DescriptorVersion::etcd(11);
+        let zookeeper = DescriptorVersion::zookeeper(11);
+
+        assert_eq!(etcd.etcd_value(), Some(11));
+        assert_eq!(etcd.zookeeper_value(), None);
+        assert_eq!(zookeeper.etcd_value(), None);
+        assert_eq!(zookeeper.zookeeper_value(), Some(11));
+    }
+}
