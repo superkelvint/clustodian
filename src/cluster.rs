@@ -6,6 +6,7 @@ use crate::admin::{
 };
 use crate::coordination::etcd::{CoordinationError, EtcdConnectionOptions, EtcdCoordination};
 use crate::coordination::descriptor::DescriptorStore;
+use crate::coordination::partition::PartitionCoordination;
 use crate::model::{InstanceId, ResourceId};
 use crate::observability::{RuntimeEvent, RuntimeEventHook};
 use crate::observe::{Observer, WaitError};
@@ -685,6 +686,11 @@ impl Cluster {
 
     /// Access provider-neutral versioned descriptor operations for this cluster.
     pub fn descriptors(&self) -> &dyn DescriptorStore {
+        &self.coordination
+    }
+
+    /// Access provider-neutral participant election and readiness operations.
+    pub fn partition_coordination(&self) -> &dyn PartitionCoordination {
         &self.coordination
     }
 
