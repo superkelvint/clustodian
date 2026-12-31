@@ -1,5 +1,5 @@
-Warning: truncated output (original token count: 26123)
-Total output lines: 2548
+Warning: truncated output (original token count: 28165)
+Total output lines: 2754
 
 //! ZooKeeper-backed participant election for partition authority.
 //!
@@ -16,6 +16,10 @@ use super::descriptor::{
     DescriptorOutcome, DescriptorPayload, DescriptorRecord, DescriptorScope, DescriptorStore,
     DescriptorVersion, MAX_DESCRIPTOR_REQUESTS_PER_SCOPE,
 };
+use super::admin::{
+    instance_record, resource_record, AdminError, AdminFuture, AdminStore, InstanceRecord,
+    ResourceRecord, ThrottleSpec,
+};
 use crate::model::{ResourceId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -25,6 +29,7 @@ use std::time::Duration;
 use zookeeper_client::{Acls, Client, CreateMode, SessionState, Stat};
 
 const ROOT_MARKER: &[u8] = b"clustodian-coordination-v1";
+const ADMIN_CAS_RETRIES: usize = 32;
 
 /// ZooKeeper connection and private namespace settings.
 #[derive(Clone)]
@@ -646,11 +651,7 @@ impl ZookeeperCoordination {
             ),
             epoch: format!("{base}/epoch"),
             slots: format!("{base}/slots"),
-            witnesses: format!("{base}/witnesses"),
-            joins: format!("{base}/joins"),
-            candidates: format!("{base}/candidates"),
-            claims: format!("{base}/claims"),
-            rounds…14123 tokens truncated…          if existing == bytes
+            witnesses: format…16165 tokens truncated…          if existing == bytes
                             && stat.ephemeral_owner == self.client.session_id().0 =>
                     {
                         Ok(())
