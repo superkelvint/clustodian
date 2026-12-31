@@ -275,7 +275,12 @@ impl crate::coordination::session::ParticipantSessionStore for EtcdCoordination 
             if lease_id == 0 {
                 return Err(crate::coordination::partition::Error::Expired);
             }
-            let (mut keeper, mut responses) = self.client().lease_client().keep_alive(lease_id).await.map_err(map_session_error)?;
+            let client = self.client();
+            let (mut keeper, mut responses) = client
+                .lease_client()
+                .keep_alive(lease_id)
+                .await
+                .map_err(map_session_error)?;
             keeper.keep_alive().await.map_err(map_session_error)?;
             responses
                 .message()
