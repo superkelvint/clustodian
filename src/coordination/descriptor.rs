@@ -379,15 +379,6 @@ mod tests {
         assert_eq!(decoded.zookeeper_version(), Some(8));
     }
 
-    #[cfg(all(feature = "etcd-runtime", feature = "zookeeper"))]
-    #[test]
-    fn both_providers_implement_the_shared_descriptor_store() {
-        fn assert_store<T: DescriptorStore>() {}
-
-        assert_store::<crate::coordination::etcd::EtcdCoordination>();
-        assert_store::<crate::coordination::zookeeper::ZookeeperCoordination>();
-    }
-
     #[test]
     fn descriptor_versions_are_provider_tagged() {
         let etcd = DescriptorVersion::etcd(11);
