@@ -4,10 +4,13 @@ use crate::admin::{
     ClusterAdmin, CrushTopologySpec, PlacementSpec as LowLevelPlacementSpec, TransitionLimitSpec,
     TransitionLimitTarget, TransitionRebalanceType,
 };
-use crate::coordination::etcd::{CoordinationError, EtcdConnectionOptions, EtcdCoordination};
+use crate::coordination::admin::AdminStore;
 use crate::coordination::descriptor::DescriptorStore;
+use crate::coordination::etcd::{CoordinationError, EtcdConnectionOptions, EtcdCoordination};
+use crate::coordination::observer::ParticipantObserver;
 use crate::coordination::partition::PartitionCoordination;
 use crate::coordination::portable::PortableCluster;
+use crate::coordination::session::ParticipantSessionStore;
 use crate::model::{InstanceId, ResourceId};
 use crate::observability::{RuntimeEvent, RuntimeEventHook};
 use crate::observe::{Observer, WaitError};
@@ -659,6 +662,7 @@ impl ClusterSpec {
 #[derive(Clone)]
 pub struct Cluster {
     coordination: EtcdCoordination,
+    portable: PortableCluster,
 }
 
 impl Cluster {
@@ -675,7 +679,11 @@ impl Cluster {
         ClusterAdmin::new(coordination.clone())
             .ensure_cluster(coordination.cluster())
             .await?;
-        Ok(Self { coordination })
+        let portable = PortableCluster::from_etcd(coordination.clone());
+        Ok(Self {
+            coordination,
+            portable,
+        })
     }
 
     /// Return an application administrator.
@@ -697,7 +705,7 @@ impl Cluster {
 
     /// Create the provider-neutral facade over this existing etcd connection.
     pub fn portable(&self) -> PortableCluster {
-        PortableCluster::from_etcd(self.coordination.clone())
+        self.portable.clone()
     }
 
     /// Build a controller process for one controller identity.
@@ -726,6 +734,28 @@ impl Cluster {
     /// Return a read-only observer.
     pub fn observer(&self) -> Observer {
         Observer::new(self.coordination.clone())
+    }
+}
+
+impl crate::coordination::portable::ClusterPorts for Cluster {
+    fn admin(&self) -> &dyn AdminStore {
+        self.portable.admin()
+    }
+
+    fn sessions(&self) -> &dyn ParticipantSessionStore {
+        &self.coordination
+    }
+
+    fn observer(&self) -> &dyn ParticipantObserver {
+        &self.coordination
+    }
+
+    fn descriptors(&self) -> &dyn DescriptorStore {
+        &self.coordination
+    }
+
+    fn partition_coordination(&self) -> &dyn PartitionCoordination {
+        &self.coordination
     }
 }
 
