@@ -5,7 +5,7 @@ use clustodian::coordination::partition::{
     Slot,
 };
 use clustodian::{
-    InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster, ResourceSpec,
+    ClusterPorts, InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster, ResourceSpec,
     ThrottleSpec,
 };
 use clustodian::model::{PartitionId, ResourceId};
@@ -30,7 +30,7 @@ fn scope() -> Scope {
     .unwrap()
 }
 
-async fn exercise_partition_contract(cluster: &PortableCluster, scope: &Scope) {
+async fn exercise_partition_contract(cluster: &dyn ClusterPorts, scope: &Scope) {
     let store = cluster.partition_coordination();
     let first = store
         .register(Slot::new(scope.clone(), 0), ProcessId::new("replica-a").unwrap())
@@ -85,7 +85,7 @@ async fn exercise_partition_contract(cluster: &PortableCluster, scope: &Scope) {
     assert_eq!(store.registered(scope).await.unwrap().len(), 1);
 }
 
-async fn exercise_admin_contract(cluster: &PortableCluster) {
+async fn exercise_admin_contract(cluster: &dyn ClusterPorts) {
     let admin = cluster.admin();
     admin.ensure_cluster("partition-conformance".to_owned()).await.unwrap();
     admin.ensure_cluster("partition-conformance".to_owned()).await.unwrap();
@@ -113,7 +113,7 @@ async fn exercise_admin_contract(cluster: &PortableCluster) {
     admin.put_throttles(throttles).await.unwrap();
 }
 
-async fn exercise_session_contract(cluster: &PortableCluster) {
+async fn exercise_session_contract(cluster: &dyn ClusterPorts) {
     let instance = clustodian::model::InstanceId::new("presence-node").unwrap();
     assert!(cluster.observer().live_instances().await.unwrap().is_empty());
     let guard = cluster
