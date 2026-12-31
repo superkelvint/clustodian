@@ -5,6 +5,7 @@ use crate::coordination::descriptor::DescriptorStore;
 use crate::coordination::partition::PartitionCoordination;
 use crate::coordination::admin::AdminStore;
 use crate::coordination::session::ParticipantSessionStore;
+use crate::coordination::observer::ParticipantObserver;
 use std::fmt;
 use std::sync::Arc;
 
@@ -140,6 +141,16 @@ impl PortableCluster {
 
     /// Access provider-neutral participant session and membership operations.
     pub fn sessions(&self) -> &dyn ParticipantSessionStore {
+        match self.backend.as_ref() {
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(backend) => backend,
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(backend) => backend,
+        }
+    }
+
+    /// Access read-only participant membership without session write methods.
+    pub fn observer(&self) -> &dyn ParticipantObserver {
         match self.backend.as_ref() {
             #[cfg(feature = "etcd-runtime")]
             PortableStore::Etcd(backend) => backend,
