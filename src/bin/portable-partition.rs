@@ -1,5 +1,6 @@
 //! Run one partition election workflow against either supported provider.
 
+use clustodian::coordination::descriptor::DescriptorScope;
 use clustodian::coordination::partition::{
     ActivationId, JoinId, ProcessId, ReadyBinding, RoundId, Scope, Slot,
 };
@@ -71,6 +72,11 @@ async fn run_portable_workflow(
             max_in_flight: 1,
         }])
         .await?;
+    let incarnation = format!(
+        "portable-example-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
     let session = cluster
         .sessions()
         .register_instance(
@@ -82,12 +88,36 @@ async fn run_portable_workflow(
     if !cluster.sessions().session_current(&session).await? {
         return Err("participant session was not current after registration".into());
     }
+    let live_instances = cluster.observer().live_instances().await?;
+    if !live_instances.iter().any(|instance| {
+        instance.instance_id() == session.instance_id()
+            && instance.session_id() == session.session_id()
+    }) {
+        return Err("observer did not see the registered participant session".into());
+    }
     cluster.sessions().close(&session).await?;
-    let incarnation = format!(
-        "portable-example-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    );
+    let descriptor_scope = DescriptorScope::new(
+        incarnation.clone(),
+        ResourceId::new("portable-resource")?,
+        "portable-resource-v1",
+    )?;
+    let descriptor = cluster
+        .descriptors()
+        .descriptor_create(
+            &descriptor_scope,
+            "portable-descriptor-create".to_owned(),
+            b"portable-descriptor".to_vec(),
+        )
+        .await?;
+    let observed_descriptor = cluster
+        .descriptors()
+        .descriptor_read(&descriptor_scope)
+        .await?;
+    if observed_descriptor.as_ref().and_then(|record| record.value())
+        != Some(&b"portable-descriptor"[..])
+    {
+        return Err("descriptor read did not return the created value".into());
+    }
     let scope = Scope::new(
         incarnation.clone(),
         ResourceId::new("portable-resource")?,
@@ -118,6 +148,11 @@ async fn run_portable_workflow(
             )?,
         )
         .await?;
-    println!("{} elected for epoch {}", claim.process(), claim.epoch());
+    println!(
+        "{} elected for epoch {} with descriptor version {:?}",
+        claim.process(),
+        claim.epoch(),
+        descriptor.version()
+    );
     Ok(())
 }
