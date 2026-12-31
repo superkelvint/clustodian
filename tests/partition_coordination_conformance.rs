@@ -1,0 +1,119 @@
+#![cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+
+use clustodian::coordination::partition::{
+    ActivationId, Error, JoinId, PartitionCoordination, ProcessId, ReadyBinding, RoundId, Scope,
+    Slot,
+};
+use clustodian::model::{PartitionId, ResourceId};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn scope() -> Scope {
+    let id = format!(
+        "partition-conformance-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time is after the Unix epoch")
+            .as_nanos()
+    );
+    Scope::new(
+        id.clone(),
+        ResourceId::new("portable-resource").unwrap(),
+        "resource-incarnation-a",
+        PartitionId::new("partition-0").unwrap(),
+        "sha256:portable-fixture",
+    )
+    .unwrap()
+}
+
+async fn exercise_partition_contract(store: &dyn PartitionCoordination, scope: &Scope) {
+    let first = store
+        .register(Slot::new(scope.clone(), 0), ProcessId::new("replica-a").unwrap())
+        .await
+        .unwrap();
+    let second = store
+        .register(Slot::new(scope.clone(), 1), ProcessId::new("replica-b").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(store.registered(scope).await.unwrap().len(), 2);
+
+    let first_candidate = store
+        .join(&first, JoinId::new("join-a").unwrap())
+        .await
+        .unwrap();
+    let before_second_join = store.observe(scope).await.unwrap();
+    store
+        .join(&second, JoinId::new("join-b").unwrap())
+        .await
+        .unwrap();
+    store.changed(&before_second_join).await.unwrap();
+
+    let election = store.observe(scope).await.unwrap();
+    assert_eq!(election.election_order().len(), 2);
+    assert_eq!(election.election_order()[0].process.as_str(), "replica-a");
+    let claim = store
+        .acquire(&first_candidate, &election, RoundId::new("round-a").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(claim.epoch(), 1);
+    store
+        .advertise(
+            &claim,
+            ReadyBinding::new(ActivationId::new("activation-a").unwrap(), "http://replica-a")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ready = store.observe(scope).await.unwrap();
+    assert_eq!(ready.ready_owner().unwrap().process.as_str(), "replica-a");
+
+    assert!(matches!(
+        store.acquire(&first_candidate, &election, RoundId::new("stale-round").unwrap()).await,
+        Err(Error::StaleObservation) | Err(Error::Conflict)
+    ));
+    store.withdraw(&first).await.unwrap();
+    assert_eq!(store.registered(scope).await.unwrap().len(), 1);
+}
+
+#[cfg(feature = "etcd-runtime")]
+#[tokio::test]
+async fn partition_contract_runs_against_etcd() {
+    use clustodian::coordination::etcd::{EtcdConnectionOptions, EtcdCoordination};
+
+    let scope = scope();
+    let backend = EtcdCoordination::connect_endpoints_with_options(
+        [std::env::var("CLUSTODIAN_ETCD_TEST_ENDPOINT")
+            .unwrap_or_else(|_| "http://127.0.0.1:2379".to_owned())],
+        format!("/{}", scope.cluster_incarnation()),
+        "partition-conformance".to_owned(),
+        EtcdConnectionOptions::new(),
+    )
+    .await
+    .unwrap();
+    exercise_partition_contract(&backend, &scope).await;
+}
+
+#[cfg(feature = "zookeeper")]
+#[tokio::test]
+async fn partition_contract_runs_against_zookeeper() {
+    use clustodian::coordination::zookeeper::{
+        ZookeeperCoordination, ZookeeperCoordinationConfig,
+    };
+
+    let scope = scope();
+    let client = ZookeeperCoordination::connect(
+        ZookeeperCoordinationConfig::new(
+            std::env::var("CLUSTODIAN_ZOOKEEPER_TEST_ENDPOINT")
+                .unwrap_or_else(|_| "127.0.0.1:2181".to_owned()),
+            format!("/{}", scope.cluster_incarnation()),
+            "digest",
+            b"clustodian:clustodian".to_vec(),
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    exercise_partition_contract(&client, &scope).await;
+}
