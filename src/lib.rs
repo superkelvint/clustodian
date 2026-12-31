@@ -18,7 +18,8 @@ pub mod coordination;
 #[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
 pub use coordination::descriptor::{
     DescriptorError, DescriptorFuture, DescriptorRecord, DescriptorScope, DescriptorStore,
-    DescriptorVersion,
+    DescriptorVersion, MAX_DESCRIPTOR_REQUESTS_PER_SCOPE, MAX_DESCRIPTOR_REQUEST_ID_BYTES,
+    MAX_DESCRIPTOR_VALUE_BYTES,
 };
 #[cfg(feature = "etcd-runtime")]
 pub mod election;
