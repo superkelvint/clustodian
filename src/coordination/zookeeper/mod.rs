@@ -29,6 +29,7 @@ use zookeeper_client::{Acls, Client, CreateMode, SessionState, Stat};
 
 const ROOT_MARKER: &[u8] = b"clustodian-coordination-v1";
 const ADMIN_CAS_RETRIES: usize = 32;
+const PARTICIPANT_SESSION_CAS_RETRIES: usize = 32;
 
 /// ZooKeeper connection and private namespace settings.
 #[derive(Clone)]
@@ -1255,21 +1256,63 @@ impl ParticipantSessionStore for ZookeeperCoordination {
             let path = participant_session_path(self, &instance_id);
             let parent = path.rsplit_once('/').expect("participant session path has parent").0;
             self.ensure_directory(parent).await?;
-            let session_id = SessionId::from_wire_value(self.client.session_id().0 as u64);
-            let value = session_id.wire_value().to_string();
+            let sequence_path = format!("{}/participants-v1/session-sequence", self.root);
             match self
                 .client
                 .create(
-                    &path,
-                    value.as_bytes(),
-                    &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                    &sequence_path,
+                    b"0",
+                    &CreateMode::Persistent.with_acls(Acls::creator_all()),
                 )
                 .await
             {
-                Ok(_) => Ok(ParticipantSessionGuard { instance_id, session_id }),
-                Err(zookeeper_client::Error::NodeExists) => Err(Error::Conflict),
-                Err(error) => Err(map_write_error(error)),
+                Ok(_) | Err(zookeeper_client::Error::NodeExists) => {}
+                Err(error) => return Err(map_write_error(error)),
             }
+            for _ in 0..PARTICIPANT_SESSION_CAS_RETRIES {
+                let (bytes, stat) = self.client.get_data(&sequence_path).await.map_err(map_read_error)?;
+                if stat.ephemeral_owner != 0 {
+                    return Err(Error::Conflict);
+                }
+                let current = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or(Error::Conflict)?;
+                let next = current.checked_add(1).ok_or(Error::Unavailable)?;
+                let session_id = SessionId::from_wire_value(next);
+                let value = next.to_string();
+                let mut multi = self.client.new_multi_writer();
+                multi
+                    .add_set_data(&sequence_path, value.as_bytes(), Some(stat.version))
+                    .map_err(map_write_error)?;
+                multi
+                    .add_create(
+                        &path,
+                        value.as_bytes(),
+                        &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                    )
+                    .map_err(map_write_error)?;
+                match multi.commit().await {
+                    Ok(_) => return Ok(ParticipantSessionGuard { instance_id, session_id }),
+                    Err(error) => match error.into() {
+                        zookeeper_client::Error::NodeExists => return Err(Error::Conflict),
+                        zookeeper_client::Error::BadVersion => continue,
+                        other => {
+                            if let Some((actual, observed_stat)) =
+                                self.get_data_if_present(&path).await?
+                            {
+                                if actual == value.as_bytes()
+                                    && observed_stat.ephemeral_owner == self.client.session_id().0
+                                {
+                                    return Ok(ParticipantSessionGuard { instance_id, session_id });
+                                }
+                            }
+                            return Err(map_write_error(other));
+                        }
+                    },
+                }
+            }
+            Err(Error::Conflict)
         })
     }
 
