@@ -2,6 +2,7 @@
 
 use crate::coordination::descriptor::DescriptorStore;
 use crate::coordination::partition::PartitionCoordination;
+use crate::coordination::admin::AdminStore;
 use std::fmt;
 use std::sync::Arc;
 
@@ -43,9 +44,9 @@ impl std::error::Error for PortableBackendError {}
 
 enum PortableStore {
     #[cfg(feature = "etcd-runtime")]
-    Etcd(crate::coordination::etcd::EtcdCoordination),
+    Etcd(Arc<crate::coordination::etcd::EtcdCoordination>),
     #[cfg(feature = "zookeeper")]
-    Zookeeper(crate::coordination::zookeeper::ZookeeperCoordination),
+    Zookeeper(Arc<crate::coordination::zookeeper::ZookeeperCoordination>),
 }
 
 /// Provider-neutral handle for descriptor and participant election workflows.
@@ -56,6 +57,7 @@ enum PortableStore {
 #[derive(Clone)]
 pub struct PortableCluster {
     backend: Arc<PortableStore>,
+    admin: Arc<dyn AdminStore>,
 }
 
 impl fmt::Debug for PortableCluster {
@@ -97,12 +99,16 @@ impl PortableCluster {
 
     #[cfg(feature = "etcd-runtime")]
     pub fn from_etcd(backend: crate::coordination::etcd::EtcdCoordination) -> Self {
-        Self { backend: Arc::new(PortableStore::Etcd(backend)) }
+        let backend = Arc::new(backend);
+        let admin = Arc::new(crate::admin::ClusterAdmin::new((*backend).clone()));
+        Self { backend: Arc::new(PortableStore::Etcd(backend)), admin }
     }
 
     #[cfg(feature = "zookeeper")]
     pub fn from_zookeeper(backend: crate::coordination::zookeeper::ZookeeperCoordination) -> Self {
-        Self { backend: Arc::new(PortableStore::Zookeeper(backend)) }
+        let backend = Arc::new(backend);
+        let admin: Arc<dyn AdminStore> = backend.clone();
+        Self { backend: Arc::new(PortableStore::Zookeeper(backend)), admin }
     }
 
     /// Access provider-neutral versioned descriptor operations.
@@ -123,5 +129,10 @@ impl PortableCluster {
             #[cfg(feature = "zookeeper")]
             PortableStore::Zookeeper(backend) => backend,
         }
+    }
+
+    /// Access provider-neutral cluster configuration operations.
+    pub fn admin(&self) -> &dyn AdminStore {
+        self.admin.as_ref()
     }
 }
