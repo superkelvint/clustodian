@@ -46,8 +46,12 @@ impl std::fmt::Display for DescriptorError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidIdentity => formatter.write_str("descriptor identity is invalid"),
-            Self::CapacityExceeded => formatter.write_str("descriptor request or value capacity is exceeded"),
-            Self::Conflict => formatter.write_str("descriptor version conflicts with current state"),
+            Self::CapacityExceeded => {
+                formatter.write_str("descriptor request or value capacity is exceeded")
+            }
+            Self::Conflict => {
+                formatter.write_str("descriptor version conflicts with current state")
+            }
             Self::Disconnected => formatter.write_str("descriptor provider is disconnected"),
             Self::Expired => formatter.write_str("descriptor provider session has expired"),
             Self::UnknownCompletion => formatter.write_str("descriptor completion is unknown"),
@@ -343,9 +347,21 @@ mod tests {
     #[test]
     fn descriptor_mutation_inputs_have_bounded_sizes() {
         assert!(validate_descriptor_request("request-1", Some(b"value")).is_ok());
-        assert_eq!(validate_descriptor_request("", None), Err(DescriptorError::InvalidIdentity));
-        assert_eq!(validate_descriptor_request(&"x".repeat(MAX_DESCRIPTOR_REQUEST_ID_BYTES + 1), None), Err(DescriptorError::InvalidIdentity));
-        assert_eq!(validate_descriptor_request("request-1", Some(&vec![0; MAX_DESCRIPTOR_VALUE_BYTES + 1])), Err(DescriptorError::CapacityExceeded));
+        assert_eq!(
+            validate_descriptor_request("", None),
+            Err(DescriptorError::InvalidIdentity)
+        );
+        assert_eq!(
+            validate_descriptor_request(&"x".repeat(MAX_DESCRIPTOR_REQUEST_ID_BYTES + 1), None),
+            Err(DescriptorError::InvalidIdentity)
+        );
+        assert_eq!(
+            validate_descriptor_request(
+                "request-1",
+                Some(&vec![0; MAX_DESCRIPTOR_VALUE_BYTES + 1])
+            ),
+            Err(DescriptorError::CapacityExceeded)
+        );
     }
 
     #[test]
