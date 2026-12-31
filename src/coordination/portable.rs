@@ -1,4 +1,5 @@
-//! Provider-neutral application handle for the portable coordination ports.
+//! Provider-neutral application handle for portable administration, descriptor,
+//! and participant-election coordination ports.
 
 use crate::coordination::descriptor::DescriptorStore;
 use crate::coordination::partition::PartitionCoordination;
@@ -6,7 +7,7 @@ use crate::coordination::admin::AdminStore;
 use std::fmt;
 use std::sync::Arc;
 
-/// Connection choice for the backend-neutral descriptor and partition APIs.
+/// Connection choice for the backend-neutral admin, descriptor, and partition APIs.
 #[derive(Clone, Debug)]
 pub enum PortableBackendConfig {
     #[cfg(feature = "etcd-runtime")]
@@ -49,7 +50,7 @@ enum PortableStore {
     Zookeeper(Arc<crate::coordination::zookeeper::ZookeeperCoordination>),
 }
 
-/// Provider-neutral handle for descriptor and participant election workflows.
+/// Provider-neutral handle for administrative and participant election workflows.
 ///
 /// This handle deliberately exposes only ports implemented by both supported
 /// providers. The existing [`crate::Cluster`] remains the compatibility facade
