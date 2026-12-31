@@ -1,0 +1,127 @@
+//! Provider-neutral application handle for the portable coordination ports.
+
+use crate::coordination::descriptor::DescriptorStore;
+use crate::coordination::partition::PartitionCoordination;
+use std::fmt;
+use std::sync::Arc;
+
+/// Connection choice for the backend-neutral descriptor and partition APIs.
+#[derive(Clone, Debug)]
+pub enum PortableBackendConfig {
+    #[cfg(feature = "etcd-runtime")]
+    Etcd {
+        endpoints: Vec<String>,
+        prefix: String,
+        cluster: String,
+        options: crate::coordination::etcd::EtcdConnectionOptions,
+    },
+    #[cfg(feature = "zookeeper")]
+    Zookeeper(crate::coordination::zookeeper::ZookeeperCoordinationConfig),
+}
+
+/// Errors returned while connecting a portable coordination handle.
+#[derive(Debug)]
+pub enum PortableBackendError {
+    #[cfg(feature = "etcd-runtime")]
+    Etcd(crate::coordination::etcd::CoordinationError),
+    #[cfg(feature = "zookeeper")]
+    Zookeeper(crate::coordination::partition::Error),
+}
+
+impl fmt::Display for PortableBackendError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(feature = "etcd-runtime")]
+            Self::Etcd(error) => error.fmt(formatter),
+            #[cfg(feature = "zookeeper")]
+            Self::Zookeeper(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for PortableBackendError {}
+
+enum PortableStore {
+    #[cfg(feature = "etcd-runtime")]
+    Etcd(crate::coordination::etcd::EtcdCoordination),
+    #[cfg(feature = "zookeeper")]
+    Zookeeper(crate::coordination::zookeeper::ZookeeperCoordination),
+}
+
+/// Provider-neutral handle for descriptor and participant election workflows.
+///
+/// This handle deliberately exposes only ports implemented by both supported
+/// providers. The existing [`crate::Cluster`] remains the compatibility facade
+/// for the full etcd controller and participant runtime.
+#[derive(Clone)]
+pub struct PortableCluster {
+    backend: Arc<PortableStore>,
+}
+
+impl fmt::Debug for PortableCluster {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PortableCluster { provider_ports: ready }")
+    }
+}
+
+impl PortableCluster {
+    /// Connect using the selected provider and expose its shared ports.
+    pub async fn connect(config: PortableBackendConfig) -> Result<Self, PortableBackendError> {
+        match config {
+            #[cfg(feature = "etcd-runtime")]
+            PortableBackendConfig::Etcd {
+                endpoints,
+                prefix,
+                cluster,
+                options,
+            } => {
+                let backend = crate::coordination::etcd::EtcdCoordination::connect_endpoints_with_options(
+                    endpoints,
+                    prefix,
+                    cluster,
+                    options,
+                )
+                .await
+                .map_err(PortableBackendError::Etcd)?;
+                Ok(Self::from_etcd(backend))
+            }
+            #[cfg(feature = "zookeeper")]
+            PortableBackendConfig::Zookeeper(config) => {
+                let backend = crate::coordination::zookeeper::ZookeeperCoordination::connect(config)
+                    .await
+                    .map_err(PortableBackendError::Zookeeper)?;
+                Ok(Self::from_zookeeper(backend))
+            }
+        }
+    }
+
+    #[cfg(feature = "etcd-runtime")]
+    pub fn from_etcd(backend: crate::coordination::etcd::EtcdCoordination) -> Self {
+        Self { backend: Arc::new(PortableStore::Etcd(backend)) }
+    }
+
+    #[cfg(feature = "zookeeper")]
+    pub fn from_zookeeper(backend: crate::coordination::zookeeper::ZookeeperCoordination) -> Self {
+        Self { backend: Arc::new(PortableStore::Zookeeper(backend)) }
+    }
+
+    /// Access provider-neutral versioned descriptor operations.
+    pub fn descriptors(&self) -> &dyn DescriptorStore {
+        match self.backend.as_ref() {
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(backend) => backend,
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(backend) => backend,
+        }
+    }
+
+    /// Access provider-neutral participant election and readiness operations.
+    pub fn partition_coordination(&self) -> &dyn PartitionCoordination {
+        match self.backend.as_ref() {
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(backend) => backend,
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(backend) => backend,
+        }
+    }
+}
