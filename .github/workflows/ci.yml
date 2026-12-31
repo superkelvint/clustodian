@@ -93,7 +93,7 @@ jobs:
           if for source in src/controller/allocation.rs src/controller/intermediate_state.rs \
             src/controller/message_generation.rs src/controller/message_throttle.rs \
             src/coordination/admin.rs src/coordination/allocation.rs src/coordination/descriptor.rs \
-            src/coordination/session.rs \
+            src/coordination/session.rs src/coordination/observer.rs \
             src/coordination/partition.rs; do
               awk '/^#\[cfg\(.*test/ { exit } { print }' "$source"
             done | grep -nE 'EtcdCoordination|ZookeeperCoordination|EtcdAllocationAuthority|coordination::(etcd|zookeeper)'; then
@@ -102,7 +102,7 @@ jobs:
           fi
 
   portable-conformance:
-    name: Shared admin, session, descriptor and election workflows on both providers
+    name: Shared admin, session, observer, descriptor and election workflows on both providers
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -141,7 +141,7 @@ jobs:
           CLUSTODIAN_ZOOKEEPER_ENDPOINT: 127.0.0.1:2181
           CLUSTODIAN_ZOOKEEPER_AUTH: clustodian:clustodian
         run: cargo run -p clustodian --bin portable-partition --no-default-features --features "etcd-runtime,zookeeper"
-      - name: Run shared admin, session, descriptor and election conformance tests
+      - name: Run admin, session, observer, descriptor and election conformance tests
         env:
           CLUSTODIAN_ETCD_TEST_ENDPOINT: http://127.0.0.1:2379
           CLUSTODIAN_ZOOKEEPER_TEST_ENDPOINT: 127.0.0.1:2181
