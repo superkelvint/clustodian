@@ -1266,18 +1266,7 @@ impl ParticipantSessionStore for ZookeeperCoordination {
                 .await
             {
                 Ok(_) => Ok(ParticipantSessionGuard { instance_id, session_id }),
-                Err(zookeeper_client::Error::NodeExists) => {
-                    let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
-                        return Err(Error::Conflict);
-                    };
-                    if stat.ephemeral_owner == self.client.session_id().0
-                        && bytes == value.as_bytes()
-                    {
-                        Ok(ParticipantSessionGuard { instance_id, session_id })
-                    } else {
-                        Err(Error::Conflict)
-                    }
-                }
+                Err(zookeeper_client::Error::NodeExists) => Err(Error::Conflict),
                 Err(error) => Err(map_write_error(error)),
             }
         })
