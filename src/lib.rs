@@ -15,6 +15,10 @@ pub mod admin;
 mod cluster;
 pub mod controller;
 pub mod coordination;
+pub use coordination::admin::{
+    AdminError, AdminFuture, AdminStore, CrushTopologySpec, InstanceSpec, PlacementSpec,
+    ResourceAuthority, ResourceSpec, ThrottleSpec,
+};
 #[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
 pub use coordination::descriptor::{
     DescriptorError, DescriptorFuture, DescriptorRecord, DescriptorScope, DescriptorStore,
@@ -40,7 +44,7 @@ pub mod transition;
 #[cfg(feature = "etcd-runtime")]
 pub use cluster::{
     Admin, ApplicationError, Cluster, ClusterConfig, ClusterSpec, ConfigError, ControllerBuilder,
-    InstanceSpec, ParticipantBuilder, Placement, PlacementBuilder, ResourceSpec, StateModel,
+    ParticipantBuilder, Placement, PlacementBuilder, StateModel,
     Topology, TransitionLimit, TransitionType,
 };
 #[cfg(feature = "etcd-runtime")]
