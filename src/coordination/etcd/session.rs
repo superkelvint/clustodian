@@ -233,6 +233,24 @@ pub(crate) async fn live_session(
 }
 
 impl crate::coordination::session::ParticipantSessionStore for EtcdCoordination {
+    fn live_instances<'a>(
+        &'a self,
+    ) -> crate::coordination::session::SessionFuture<'a, Vec<crate::coordination::session::ParticipantSessionInfo>> {
+        Box::pin(async move {
+            let snapshot = self.participant_snapshot().await.map_err(map_session_error)?;
+            Ok(snapshot
+                .live_instances()
+                .iter()
+                .map(|(instance, live)| {
+                    crate::coordination::session::ParticipantSessionInfo::new(
+                        instance.clone(),
+                        live.session_id(),
+                    )
+                })
+                .collect())
+        })
+    }
+
     fn register_instance<'a>(
         &'a self,
         instance_id: InstanceId,
