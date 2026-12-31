@@ -25,7 +25,9 @@ impl std::fmt::Display for AdminError {
         match self {
             Self::InvalidIdentity => formatter.write_str("administrative identity is invalid"),
             Self::InvalidValue => formatter.write_str("administrative value is invalid"),
-            Self::Conflict => formatter.write_str("administrative update conflicts with current state"),
+            Self::Conflict => {
+                formatter.write_str("administrative update conflicts with current state")
+            }
             Self::InstanceStillLive => formatter.write_str("instance still has a live session"),
             Self::Unsupported => formatter.write_str("administrative operation is unsupported"),
             Self::Unavailable => formatter.write_str("administrative provider is unavailable"),
