@@ -5,7 +5,8 @@ use clustodian::coordination::partition::{
     Slot,
 };
 use clustodian::{
-    InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster, ResourceSpec, ThrottleSpec,
+    InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster, ResourceSpec,
+    ThrottleSpec,
 };
 use clustodian::model::{PartitionId, ResourceId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -112,6 +113,19 @@ async fn exercise_admin_contract(cluster: &PortableCluster) {
     admin.put_throttles(throttles).await.unwrap();
 }
 
+async fn exercise_session_contract(cluster: &PortableCluster) {
+    let instance = clustodian::model::InstanceId::new("presence-node").unwrap();
+    let guard = cluster
+        .sessions()
+        .register_instance(instance, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert!(cluster.sessions().session_current(&guard).await.unwrap());
+    cluster.sessions().keep_alive(&guard).await.unwrap();
+    cluster.sessions().close(&guard).await.unwrap();
+    assert!(!cluster.sessions().session_current(&guard).await.unwrap());
+}
+
 #[cfg(feature = "etcd-runtime")]
 #[tokio::test]
 async fn partition_contract_runs_against_etcd() {
@@ -128,6 +142,7 @@ async fn partition_contract_runs_against_etcd() {
     .await
     .unwrap();
     exercise_admin_contract(&cluster).await;
+    exercise_session_contract(&cluster).await;
     exercise_partition_contract(&cluster, &scope).await;
 }
 
@@ -152,5 +167,6 @@ async fn partition_contract_runs_against_zookeeper() {
     .await
     .unwrap();
     exercise_admin_contract(&cluster).await;
+    exercise_session_contract(&cluster).await;
     exercise_partition_contract(&cluster, &scope).await;
 }
