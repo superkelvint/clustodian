@@ -1,8 +1,9 @@
 //! Administrative writes for controller-consumed cluster metadata.
 
 use crate::coordination::admin::{
-    instance_record, resource_record, AdminError, AdminFuture, AdminStore, InstanceRecord,
-    TransitionLimitRecord, TransitionLimitSpec, TransitionLimitTarget, TransitionRebalanceType,
+    instance_record, resource_record, validate_throttles, AdminError, AdminFuture, AdminStore,
+    InstanceRecord, TransitionLimitRecord, TransitionLimitSpec, TransitionLimitTarget,
+    TransitionRebalanceType,
 };
 pub use crate::coordination::admin::{
     CrushTopologySpec, InstanceSpec, PlacementSpec, ResourceAuthority, ResourceSpec, ThrottleSpec,
@@ -203,12 +204,7 @@ impl ClusterAdmin {
         &self,
         throttles: Vec<ThrottleSpec>,
     ) -> Result<(), CoordinationError> {
-        if throttles
-            .iter()
-            .any(|throttle| throttle.max_in_flight == 0 || throttle.scope.trim().is_empty())
-        {
-            return Err(CoordinationError::InvalidValue);
-        }
+        validate_throttles(&throttles).map_err(validation_error)?;
         let value =
             serde_json::to_string(&throttles).map_err(|_| CoordinationError::InvalidValue)?;
         self.coordination
