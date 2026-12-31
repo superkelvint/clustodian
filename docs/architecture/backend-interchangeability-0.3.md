@@ -12,7 +12,9 @@ A portable-feature CI matrix was added for `allocation-core`, ZooKeeper and thei
 
 Provider-neutral descriptor tests now cover payload/tombstone round trips, provider-tagged versions and request receipt binding. The combined-feature test also asserts both provider types implement `DescriptorStore`. These are codec and compile-time conformance checks only; they do not replace the live two-provider fault-conformance suite.
 
-These slices do not establish backend parity. Descriptor request IDs have atomic replay receipts on both providers, with a per-resource-incarnation cap of 1,024 distinct receipts. New mutations fail at capacity; exact retries remain resolvable. The live descriptor conformance workflow covers both providers, including capacity and input limits, but has not yet reported a run. The cluster, admin, observer, participant and controller runtime still use etcd types directly. ZooKeeper still has no general cluster runtime. No shared cluster snapshot/commit port or live backend-conformance evidence has been implemented yet.
+The etcd adapter now implements the same `PartitionCoordination` port as ZooKeeper with lease-backed registrations, ordered candidacy, fenced epoch claims, readiness publication, invalidation watches and withdrawal. One generic election conformance workflow runs against both adapters, alongside descriptor capacity and CAS coverage. GitHub has not reported a run for either live-provider job yet, so runtime parity remains unverified. Descriptor request IDs have atomic replay receipts on both providers, capped at 1,024 distinct receipts per resource incarnation; new mutations fail at capacity while exact retries remain resolvable.
+
+The application `Cluster`, admin, observer, participant and controller runtime still use etcd types directly. ZooKeeper still has no general cluster runtime or allocation authority. No provider-neutral cluster snapshot/commit port or live backend-conformance evidence has been established yet.
 
 ## Release decision
 
