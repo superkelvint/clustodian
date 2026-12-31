@@ -385,6 +385,7 @@ impl PartitionCoordination for EtcdCoordination {
                 if registration.lease_id != lease_id
                     || registration.process != member.process.as_str()
                     || registration.generation != member.connection_generation
+                    || receipt.generation != member.connection_generation
                     || get_key(self, &candidate.candidate_path).await?.is_none() {
                     return Err(Error::Expired);
                 }
@@ -398,6 +399,9 @@ impl PartitionCoordination for EtcdCoordination {
             if seen.scope() != candidate.registration().slot().scope()
                 || current.election_order().first().map(|c| &c.candidate_path) != Some(&candidate.candidate_path)
                 || current.election_order() != seen.election_order()
+                || current.claim() != seen.claim()
+                || current.ready_owner() != seen.ready_owner()
+                || current.session_generation != seen.session_generation
                 || current.observed_epoch != seen.observed_epoch
             { return Err(Error::StaleObservation); }
             let epoch_key = format!("{root}/epoch");
