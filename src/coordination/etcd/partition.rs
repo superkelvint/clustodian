@@ -378,6 +378,16 @@ impl PartitionCoordination for EtcdCoordination {
                     || receipt.candidate_path != candidate.candidate_path {
                     return Err(Error::Conflict);
                 }
+                let Some((registration_bytes, _)) = get_key(self, &member.witness).await? else {
+                    return Err(Error::Expired);
+                };
+                let registration: RegistrationRecord = decode(&registration_bytes)?;
+                if registration.lease_id != lease_id
+                    || registration.process != member.process.as_str()
+                    || registration.generation != member.connection_generation
+                    || get_key(self, &candidate.candidate_path).await?.is_none() {
+                    return Err(Error::Expired);
+                }
                 return Ok(EpochClaim::observed(
                     member.slot.scope().clone(), receipt.epoch, member.process.clone(),
                     member.session_identity.clone(), receipt.generation, round,
@@ -399,10 +409,8 @@ impl PartitionCoordination for EtcdCoordination {
             if epoch.epoch != seen.observed_epoch {
                 return Err(Error::StaleObservation);
             }
-            if epoch.round.as_deref() == Some(round.as_str()) && epoch.process.as_deref() == Some(member.process.as_str()) {
-                return Ok(EpochClaim::observed(member.slot.scope().clone(), epoch.epoch,
-                    member.process.clone(), member.session_identity.clone(), member.connection_generation,
-                    round, epoch.witness.unwrap_or_default()));
+            if epoch.round.as_deref() == Some(round.as_str()) {
+                return Err(Error::Conflict);
             }
             epoch.epoch = epoch.epoch.checked_add(1).ok_or(Error::Unavailable)?;
             epoch.process = Some(member.process.as_str().to_owned());
