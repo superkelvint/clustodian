@@ -130,6 +130,18 @@ async fn exercise_session_contract(cluster: &PortableCluster) {
     cluster.sessions().close(&guard).await.unwrap();
     assert!(!cluster.sessions().session_current(&guard).await.unwrap());
     assert!(cluster.observer().live_instances().await.unwrap().is_empty());
+    let replacement = cluster
+        .sessions()
+        .register_instance(instance, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_ne!(guard.session_id(), replacement.session_id());
+    assert!(matches!(
+        cluster.sessions().close(&guard).await,
+        Err(clustodian::coordination::partition::Error::Conflict)
+    ));
+    assert!(cluster.sessions().session_current(&replacement).await.unwrap());
+    cluster.sessions().close(&replacement).await.unwrap();
 }
 
 #[cfg(feature = "etcd-runtime")]
