@@ -73,6 +73,16 @@ pub struct ThrottleSpec {
     pub max_in_flight: usize,
 }
 
+pub(crate) fn validate_throttles(throttles: &[ThrottleSpec]) -> Result<(), AdminError> {
+    if throttles
+        .iter()
+        .any(|throttle| throttle.max_in_flight == 0 || throttle.scope.trim().is_empty())
+    {
+        return Err(AdminError::InvalidValue);
+    }
+    Ok(())
+}
+
 /// A typed transition limit supplied by the application facade.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct TransitionLimitSpec {
