@@ -20,7 +20,9 @@ pub use coordination::admin::{
     ResourceAuthority, ResourceSpec, ThrottleSpec,
 };
 #[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
-pub use coordination::session::{ParticipantSessionGuard, ParticipantSessionStore, SessionFuture};
+pub use coordination::session::{
+    ParticipantSessionGuard, ParticipantSessionInfo, ParticipantSessionStore, SessionFuture,
+};
 #[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
 pub use coordination::descriptor::{
     DescriptorError, DescriptorFuture, DescriptorRecord, DescriptorScope, DescriptorStore,
