@@ -332,7 +332,10 @@ mod tests {
 
         assert!(decoded.matches(&mutation));
         assert!(!decoded.matches(&DescriptorMutation::Delete { expected }));
-        assert_eq!(decoded.result_value().as_deref(), Some(b"new descriptor".as_slice()));
+        assert_eq!(
+            decoded.result_value().as_deref(),
+            Some(&b"new descriptor"[..])
+        );
         assert_eq!(decoded.zookeeper_version(), Some(8));
     }
 
