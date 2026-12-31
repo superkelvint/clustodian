@@ -90,8 +90,10 @@ jobs:
         shell: bash
         run: |
           if grep -nE 'EtcdCoordination|ZookeeperCoordination|EtcdAllocationAuthority|coordination::(etcd|zookeeper)' \
-            src/controller/allocation.rs src/coordination/allocation.rs \
-            src/coordination/descriptor.rs src/coordination/partition.rs; then
+            src/controller/allocation.rs src/controller/intermediate_state.rs \
+            src/controller/message_generation.rs src/controller/message_throttle.rs \
+            src/coordination/allocation.rs src/coordination/descriptor.rs \
+            src/coordination/partition.rs; then
             echo "shared policy or port source imports a provider implementation"
             exit 1
           fi
