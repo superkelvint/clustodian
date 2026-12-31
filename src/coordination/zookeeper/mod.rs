@@ -17,6 +17,7 @@ use super::admin::{
     instance_record, resource_record, validate_throttles, AdminError, AdminFuture, AdminStore,
     InstanceRecord, ThrottleSpec,
 };
+use super::session::{ParticipantSessionGuard, ParticipantSessionStore, SessionFuture};
 use crate::model::{ResourceId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -88,6 +89,7 @@ impl ZookeeperCoordinationConfig {
 pub struct ZookeeperCoordination {
     client: Client,
     root: String,
+    session_timeout: Duration,
     #[cfg(test)]
     lose_replies: AtomicU64,
     registration_attempt: AtomicU64,
@@ -318,6 +320,7 @@ impl ZookeeperCoordination {
         Ok(Self {
             client,
             root: config.root,
+            session_timeout: config.session_timeout,
             #[cfg(test)]
             lose_replies: AtomicU64::new(0),
             registration_attempt: AtomicU64::new(0),
@@ -1235,6 +1238,132 @@ impl AdminStore for ZookeeperCoordination {
             store_admin_value(self, "throttles", &value).await
         })
     }
+}
+
+impl ParticipantSessionStore for ZookeeperCoordination {
+    fn register_instance<'a>(
+        &'a self,
+        instance_id: crate::model::InstanceId,
+        lease_ttl: Duration,
+    ) -> SessionFuture<'a, ParticipantSessionGuard> {
+        Box::pin(async move {
+            if lease_ttl != self.session_timeout {
+                return Err(Error::UnsupportedConfiguration);
+            }
+            self.check_connected()?;
+            let path = participant_session_path(self, &instance_id);
+            let parent = path.rsplit_once('/').expect("participant session path has parent").0;
+            self.ensure_directory(parent).await?;
+            let session_id = SessionId::from_wire_value(self.client.session_id().0 as u64);
+            let value = session_id.wire_value().to_string();
+            match self
+                .client
+                .create(
+                    &path,
+                    value.as_bytes(),
+                    &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                )
+                .await
+            {
+                Ok(_) => Ok(ParticipantSessionGuard { instance_id, session_id }),
+                Err(zookeeper_client::Error::NodeExists) => {
+                    let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
+                        return Err(Error::Conflict);
+                    };
+                    if stat.ephemeral_owner == self.client.session_id().0
+                        && bytes == value.as_bytes()
+                    {
+                        Ok(ParticipantSessionGuard { instance_id, session_id })
+                    } else {
+                        Err(Error::Conflict)
+                    }
+                }
+                Err(error) => Err(map_write_error(error)),
+            }
+        })
+    }
+
+    fn session_current<'a>(
+        &'a self,
+        guard: &'a ParticipantSessionGuard,
+    ) -> SessionFuture<'a, bool> {
+        Box::pin(async move {
+            self.check_connected()?;
+            Ok(self.validate_participant_guard(guard).await?.is_some())
+        })
+    }
+
+    fn keep_alive<'a>(
+        &'a self,
+        guard: &'a ParticipantSessionGuard,
+    ) -> SessionFuture<'a, ()> {
+        Box::pin(async move {
+            self.check_connected()?;
+            self.validate_participant_guard(guard)
+                .await?
+                .map(|_| ())
+                .ok_or(Error::Expired)
+        })
+    }
+
+    fn close<'a>(&'a self, guard: &'a ParticipantSessionGuard) -> SessionFuture<'a, ()> {
+        Box::pin(async move {
+            self.check_connected()?;
+            let path = participant_session_path(self, &guard.instance_id);
+            let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
+                return Ok(());
+            };
+            let session = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(SessionId::from_wire_value)
+                .ok_or(Error::Conflict)?;
+            if session != guard.session_id || stat.ephemeral_owner != self.client.session_id().0 {
+                return Err(Error::Conflict);
+            }
+            let mut multi = self.client.new_multi_writer();
+            multi
+                .add_delete(&path, Some(stat.version))
+                .map_err(map_write_error)?;
+            multi
+                .commit()
+                .await
+                .map_err(|error| map_write_error(error.into()))?;
+            Ok(())
+        })
+    }
+}
+
+impl ZookeeperCoordination {
+    async fn validate_participant_guard(
+        &self,
+        guard: &ParticipantSessionGuard,
+    ) -> Result<Option<Stat>, Error> {
+        let path = participant_session_path(self, &guard.instance_id);
+        let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
+            return Ok(None);
+        };
+        let session = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(SessionId::from_wire_value)
+            .ok_or(Error::Conflict)?;
+        if session != guard.session_id || stat.ephemeral_owner != self.client.session_id().0 {
+            return Ok(None);
+        }
+        Ok(Some(stat))
+    }
+}
+
+fn participant_session_path(
+    coordination: &ZookeeperCoordination,
+    instance_id: &crate::model::InstanceId,
+) -> String {
+    format!(
+        "{}/participants-v1/live/{}",
+        coordination.root,
+        encode_segment(instance_id.as_str())
+    )
 }
 
 async fn get_admin_value(
