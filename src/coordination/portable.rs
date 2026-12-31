@@ -1,15 +1,15 @@
 //! Provider-neutral application handle for portable administration, participant
 //! sessions, descriptors, and partition elections.
 
-use crate::coordination::descriptor::DescriptorStore;
-use crate::coordination::partition::PartitionCoordination;
 use crate::coordination::admin::AdminStore;
-use crate::coordination::session::ParticipantSessionStore;
+use crate::coordination::descriptor::DescriptorStore;
 use crate::coordination::observer::ParticipantObserver;
+use crate::coordination::partition::PartitionCoordination;
+use crate::coordination::session::ParticipantSessionStore;
 use std::fmt;
 use std::sync::Arc;
 
-/// Connection choice for the backend-neutral admin, descriptor, and partition APIs.
+/// Connection choice for all currently portable coordination APIs.
 #[derive(Clone, Debug)]
 pub enum PortableBackendConfig {
     #[cfg(feature = "etcd-runtime")]
@@ -52,7 +52,7 @@ enum PortableStore {
     Zookeeper(Arc<crate::coordination::zookeeper::ZookeeperCoordination>),
 }
 
-/// Provider-neutral handle for administrative and participant election workflows.
+/// Provider-neutral handle for portable cluster coordination workflows.
 ///
 /// This handle deliberately exposes only ports implemented by both supported
 /// providers. The existing [`crate::Cluster`] remains the compatibility facade
@@ -157,5 +157,41 @@ impl PortableCluster {
             #[cfg(feature = "zookeeper")]
             PortableStore::Zookeeper(backend) => backend,
         }
+    }
+}
+
+/// Application-facing bundle of provider-neutral cluster ports.
+///
+/// Application policy can accept this interface instead of depending on the
+/// concrete startup-selected handle. The legacy [`crate::Cluster`] remains an
+/// etcd compatibility facade until its controller and participant workflows
+/// have also moved behind shared ports.
+pub trait ClusterPorts: Send + Sync {
+    fn admin(&self) -> &dyn AdminStore;
+    fn sessions(&self) -> &dyn ParticipantSessionStore;
+    fn observer(&self) -> &dyn ParticipantObserver;
+    fn descriptors(&self) -> &dyn DescriptorStore;
+    fn partition_coordination(&self) -> &dyn PartitionCoordination;
+}
+
+impl ClusterPorts for PortableCluster {
+    fn admin(&self) -> &dyn AdminStore {
+        PortableCluster::admin(self)
+    }
+
+    fn sessions(&self) -> &dyn ParticipantSessionStore {
+        PortableCluster::sessions(self)
+    }
+
+    fn observer(&self) -> &dyn ParticipantObserver {
+        PortableCluster::observer(self)
+    }
+
+    fn descriptors(&self) -> &dyn DescriptorStore {
+        PortableCluster::descriptors(self)
+    }
+
+    fn partition_coordination(&self) -> &dyn PartitionCoordination {
+        PortableCluster::partition_coordination(self)
     }
 }
