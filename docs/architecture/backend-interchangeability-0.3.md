@@ -10,6 +10,8 @@ The first code slices are on this branch. `allocation-core` exposes provider-neu
 
 A portable-feature CI matrix was added for `allocation-core`, ZooKeeper and their combination with default features disabled; it also checks that `etcd-client` is absent from those dependency trees. GitHub has not reported a run for this lane yet, and it does not establish cross-provider workflow parity.
 
+Provider-neutral descriptor tests now cover payload/tombstone round trips, provider-tagged versions and request receipt binding. These are codec tests only; they do not replace the live two-provider fault-conformance suite.
+
 These slices do not establish backend parity. Descriptor request IDs now have atomic replay receipts on both providers. Bounded receipt retention, capacity refusal and the full descriptor fault-conformance suite remain unimplemented. The cluster, admin, observer, participant and controller runtime still use etcd types directly. ZooKeeper still has no general cluster runtime. No shared cluster snapshot/commit port or live backend-conformance evidence has been implemented yet.
 
 ## Release decision
