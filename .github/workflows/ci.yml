@@ -62,6 +62,31 @@ jobs:
       - run: cargo package --allow-dirty
       - run: cargo publish --dry-run --allow-dirty
 
+  portable-features:
+    name: Portable features (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - allocation-core
+          - zookeeper
+          - "allocation-core,zookeeper"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check portable build
+        run: cargo check -p clustodian --no-default-features --features "${{ matrix.features }}"
+      - name: Test portable library
+        run: cargo test -p clustodian --lib --no-default-features --features "${{ matrix.features }}"
+      - name: Ensure portable build excludes etcd client
+        shell: bash
+        run: |
+          if cargo tree --locked -p clustodian --no-default-features --features "${{ matrix.features }}" | grep -q 'etcd-client v'; then
+            echo "portable feature set unexpectedly depends on etcd-client"
+            exit 1
+          fi
+
   nightly-stress:
     name: Nightly randomized and chaos coverage
     if: github.event_name == 'schedule'
