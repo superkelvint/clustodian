@@ -339,7 +339,6 @@ mod tests {
         assert_eq!(decoded.zookeeper_version(), Some(8));
     }
 
-
     #[cfg(all(feature = "etcd-runtime", feature = "zookeeper"))]
     #[test]
     fn both_providers_implement_the_shared_descriptor_store() {
