@@ -28,8 +28,35 @@ impl ParticipantSessionGuard {
     }
 }
 
-/// Backend-independent participant liveness operations.
+/// Read-only description of one participant session visible to observers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParticipantSessionInfo {
+    instance_id: InstanceId,
+    session_id: SessionId,
+}
+
+impl ParticipantSessionInfo {
+    pub(crate) fn new(instance_id: InstanceId, session_id: SessionId) -> Self {
+        Self { instance_id, session_id }
+    }
+
+    pub fn instance_id(&self) -> &InstanceId {
+        &self.instance_id
+    }
+
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+}
+
+/// Backend-independent participant liveness and membership operations.
+///
+/// `live_instances` is a point-in-time listing of provider-visible live
+/// sessions. It is not a coherent cluster snapshot and must not authorize a
+/// multi-record controller commit by itself.
 pub trait ParticipantSessionStore: Send + Sync {
+    fn live_instances<'a>(&'a self) -> SessionFuture<'a, Vec<ParticipantSessionInfo>>;
+
     fn register_instance<'a>(
         &'a self,
         instance_id: InstanceId,
