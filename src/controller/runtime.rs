@@ -485,6 +485,123 @@ impl ControllerReconciler {
     }
 }
 
+/// Controller loop driven only by the shared snapshot, publication and
+/// leadership ports. The legacy etcd reconciler above retains its MVCC watch
+/// recovery path; portable applications use this loop for either provider.
+pub struct PortableControllerReconciler<'a> {
+    snapshots: &'a dyn crate::coordination::controller_snapshot::ControllerSnapshotStore,
+    outputs: &'a dyn ControllerOutputStore,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortableControllerRunExit {
+    LeadershipLost,
+    Shutdown,
+}
+
+impl<'a> PortableControllerReconciler<'a> {
+    pub fn new(
+        snapshots: &'a dyn crate::coordination::controller_snapshot::ControllerSnapshotStore,
+        outputs: &'a dyn ControllerOutputStore,
+    ) -> Self {
+        Self { snapshots, outputs }
+    }
+
+    /// Reconcile until shutdown or loss of the provider-issued leadership proof.
+    pub async fn run_until<F>(
+        &self,
+        leadership: &dyn crate::coordination::controller_snapshot::ControllerLeadership,
+        mut shutdown: Pin<&mut F>,
+    ) -> Result<PortableControllerRunExit, ControllerRuntimeError>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        let mut mode = ReconcileMode::Startup;
+        let mut known_sessions = BTreeMap::new();
+        loop {
+            let snapshot = tokio::select! {
+                () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                result = self.snapshots.snapshot() => result.map_err(|error| ControllerRuntimeError {
+                    message: error.to_string(),
+                    transient: matches!(error, crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable),
+                })?,
+            };
+            if !known_sessions.is_empty() && session_replaced(&known_sessions, &snapshot) {
+                mode = ReconcileMode::SessionReplacement;
+            }
+            self.reconcile(&snapshot, leadership, mode).await?;
+            known_sessions = live_sessions(&snapshot);
+            mode = ReconcileMode::Normal;
+            tokio::select! {
+                () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                result = self.snapshots.changed(snapshot.version()) => {
+                    result.map_err(|error| ControllerRuntimeError {
+                        message: error.to_string(),
+                        transient: matches!(error, crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable),
+                    })?;
+                }
+            }
+        }
+    }
+
+    async fn reconcile(
+        &self,
+        mut snapshot: crate::coordination::controller_snapshot::ControllerInputSnapshot,
+        leadership: &dyn crate::coordination::controller_snapshot::ControllerLeadership,
+        mode: ReconcileMode,
+    ) -> Result<(), ControllerRuntimeError> {
+        let mut pending = read_pending(&snapshot)?;
+        loop {
+            let (external, next_pending) = compute_outputs_with_pending_policy(&snapshot, &pending, mode)?;
+            let external_json = external_view_json(&external)?;
+            let pending_json = serde_json::to_string(&next_pending)
+                .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
+            if outputs_match(&snapshot, &external_json, &pending_json) {
+                return Ok(());
+            }
+            let update = ControllerOutputUpdate::new(
+                leadership.publication_fence(),
+                &snapshot,
+                external_json,
+                pending_json,
+            )
+            .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
+            match self.outputs.publish(&update).await {
+                Ok(_) => {}
+                Err(ControllerPublicationError::StaleInput) => {
+                    snapshot = self.snapshots.snapshot().await.map_err(|error| ControllerRuntimeError {
+                        message: error.to_string(),
+                        transient: matches!(error, crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable),
+                    })?;
+                    pending = read_pending(&snapshot)?;
+                    continue;
+                }
+                Err(ControllerPublicationError::StaleAuthority) => {
+                    return Err(ControllerRuntimeError::message("controller leadership is no longer current"));
+                }
+                Err(error) => {
+                    return Err(ControllerRuntimeError {
+                        message: error.to_string(),
+                        transient: matches!(error, ControllerPublicationError::Unavailable),
+                    });
+                }
+            }
+            let current = self.snapshots.snapshot().await.map_err(|error| ControllerRuntimeError {
+                message: error.to_string(),
+                transient: matches!(error, crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable),
+            })?;
+            if current.authoritative_version().is_after(snapshot.authoritative_version()) == Some(true) {
+                snapshot = current;
+                pending = read_pending(&snapshot)?;
+                continue;
+            }
+            return Ok(());
+        }
+    }
+}
+
 fn outputs_match<S: ControllerSnapshotView + ?Sized>(
     snapshot: &S,
     external_view: &str,
