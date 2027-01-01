@@ -31,6 +31,11 @@ pub use coordination::participant::{
     ParticipantTransitionFuture, ParticipantTransitionSnapshot, ParticipantTransitionStore,
     TransitionQueueVersion,
 };
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub use coordination::participant_runtime::{
+    PortableHandlerError, PortableHandlerFuture, PortableParticipantError,
+    PortableParticipantRuntime, PortableTransitionHandler,
+};
 #[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
 pub use coordination::descriptor::{
     DescriptorError, DescriptorFuture, DescriptorRecord, DescriptorScope, DescriptorStore,
