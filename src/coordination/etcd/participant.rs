@@ -17,6 +17,12 @@ fn version(revision: Revision) -> TransitionQueueVersion {
 }
 
 impl ParticipantTransitionStore for EtcdCoordination {
+    fn enqueue<'a>(&'a self, message: &'a TransitionMessage) -> ParticipantTransitionFuture<'a, TransitionQueueVersion> {
+        Box::pin(async move {
+            self.inject_pending_transition(message).await.map(version).map_err(error)
+        })
+    }
+
     fn snapshot<'a>(&'a self) -> ParticipantTransitionFuture<'a, ParticipantTransitionSnapshot> {
         Box::pin(async move {
             let (messages, revision, _) = self.snapshot_and_watch_pending_transitions().await.map_err(error)?;
