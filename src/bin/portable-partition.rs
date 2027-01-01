@@ -78,18 +78,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "allocation-core")]
     let leadership = {
         use clustodian::coordination::portable::PortableControllerElectionConfig;
+        let controller_run = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        );
         match cluster.backend_kind() {
             clustodian::BackendKind::Etcd => PortableControllerElectionConfig::Etcd(
                 clustodian::election::ControllerElectionConfig {
                     cluster: "portable-example".to_owned(),
-                    controller_id: format!("portable-controller-{}", std::process::id()),
+                    controller_id: format!("portable-controller-{controller_run}"),
                     lease_ttl_ms: 5_000,
                 },
             ),
             clustodian::BackendKind::Zookeeper => PortableControllerElectionConfig::Zookeeper {
                 slot: Slot::new(
                     Scope::new(
-                        "portable-example",
+                        format!("portable-example-{controller_run}"),
                         ResourceId::new("portable-controller")?,
                         "portable-controller-v1",
                         PartitionId::new("controller")?,
@@ -97,9 +102,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )?,
                     0,
                 ),
-                process: ProcessId::new(format!("portable-controller-{}", std::process::id()))?,
-                join_id: JoinId::new(format!("portable-controller-join-{}", std::process::id()))?,
-                round: RoundId::new(format!("portable-controller-round-{}", std::process::id()))?,
+                process: ProcessId::new(format!("portable-controller-{controller_run}"))?,
+                join_id: JoinId::new(format!("portable-controller-join-{controller_run}"))?,
+                round: RoundId::new(format!("portable-controller-round-{controller_run}"))?,
             },
         }
     };
