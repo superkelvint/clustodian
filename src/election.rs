@@ -142,6 +142,8 @@ impl Leadership {
         if let Some(task) = self.keepalive.take() {
             task.abort();
         }
+        self.authority.lost.store(true, Ordering::Release);
+        self.lost.notify_waiters();
 
         // etcd may acknowledge a lease revoke before the lease-attached keys
         // have been removed from the visible keyspace. Delete our election
