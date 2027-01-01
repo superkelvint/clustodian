@@ -137,12 +137,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             let _ = controller_task.0.send(());
             let controller_result = controller_task.1.await;
+            let mut leadership = Arc::try_unwrap(leadership)
+                .map_err(|_| "portable controller leadership is still in use")?;
             let relinquish_result = leadership.relinquish().await;
             controller_result??;
             relinquish_result?;
         }
         #[cfg(not(feature = "etcd-runtime"))]
         {
+            let mut leadership = Arc::try_unwrap(leadership)
+                .map_err(|_| "portable controller leadership is still in use")?;
             leadership.relinquish().await?;
         }
         result
