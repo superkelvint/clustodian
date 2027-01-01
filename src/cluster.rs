@@ -766,6 +766,40 @@ impl crate::coordination::portable::ClusterPorts for Cluster {
     fn allocation_reader(&self) -> &dyn crate::coordination::allocation::AllocationReader {
         &self.coordination
     }
+
+    #[cfg(feature = "allocation-core")]
+    fn assign_resource_authority<'a>(
+        &'a self,
+        leadership: &'a crate::coordination::portable::AllocationLeadership,
+        resource: &'a str,
+    ) -> crate::coordination::admin::AdminFuture<'a> {
+        self.portable
+            .assign_resource_authority(leadership, resource)
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn allocation_authority(
+        &self,
+        leadership: crate::coordination::portable::AllocationLeadership,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        self.portable.allocation_authority(leadership)
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn allocation_runtime_authority(
+        &self,
+        leadership: crate::coordination::portable::AllocationLeadership,
+        verifier: std::sync::Arc<dyn crate::coordination::allocation::TrustedEvidenceVerifier>,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationRuntimeAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        self.portable
+            .allocation_runtime_authority(leadership, verifier)
+    }
 }
 
 /// Application-facing administration facade.
