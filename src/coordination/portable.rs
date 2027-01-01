@@ -305,7 +305,7 @@ impl PortableCluster {
                     let is_head = observation
                         .election_order()
                         .first()
-                        .is_some_and(|head| head.join_id == *candidate.join_id());
+                        .is_some_and(|head| &head.join_id == candidate.join_id());
                     let same_round_is_current = observation.claim().is_some_and(|current| {
                         current.process() == candidate.registration().process()
                             && current.session_identity() == candidate.registration().session_identity()
