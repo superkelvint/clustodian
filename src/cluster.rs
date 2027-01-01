@@ -754,6 +754,10 @@ impl crate::coordination::portable::ClusterPorts for Cluster {
         self.portable.participant_transitions()
     }
 
+    fn controller_snapshots(&self) -> &dyn crate::coordination::controller_snapshot::ControllerSnapshotStore {
+        self.portable.controller_snapshots()
+    }
+
     fn participant_runtime(
         &self,
         instance: InstanceId,
