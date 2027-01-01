@@ -10,7 +10,7 @@ use crate::coordination::allocation::{
     Resolution, Scope, StoreBinding,
 };
 use crate::coordination::partition::EpochClaim;
-use crate::model::{InstanceId, SessionId};
+use crate::model::{InstanceId, ResourceId, SessionId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -20,6 +20,7 @@ const ALLOCATION_ROOT: &str = "allocation-v1";
 const CHANGE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 const OUTCOME_WINDOW: u64 = 32;
+const CONTROLLER_ASSIGNED_VALUE: &[u8] = br#""controller_assigned""#;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 struct OutcomeWatermark {
@@ -223,6 +224,91 @@ impl ZookeeperAllocationAuthority {
     ) -> Result<Self, AuthorityError> {
         let fence = ZookeeperAllocationFence::new(&coordination, claim)?;
         Ok(Self { coordination, fence })
+    }
+
+    /// Permanently transfer one configured ZooKeeper resource to allocation
+    /// authority. The configuration version is checked and advanced in the
+    /// same transaction as the controller marker so stale planner writes fail.
+    pub async fn assign_resource_to_controller(
+        &self,
+        resource: &str,
+    ) -> Result<(), AuthorityError> {
+        let resource = ResourceId::new(resource.to_owned())
+            .map_err(|_| AuthorityError::InvalidTransition(String::from("invalid resource")))?;
+        if resource.as_str().is_empty() {
+            return Err(AuthorityError::InvalidTransition(String::from("invalid resource")));
+        }
+        let config_path = super::admin_path(
+            &self.coordination,
+            &format!("resources/{}", resource.as_str()),
+        );
+        let authority_path = super::admin_path(
+            &self.coordination,
+            &format!("controller/resource-authority/{}", resource.as_str()),
+        );
+        let config = self
+            .coordination
+            .get_data_if_present(&config_path)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?
+            .ok_or_else(|| AuthorityError::InvalidTransition(String::from("resource is not configured")))?;
+        if config.1.ephemeral_owner != 0 {
+            return Err(AuthorityError::Conflict);
+        }
+        if let Some((value, stat)) = self
+            .coordination
+            .get_data_if_present(&authority_path)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?
+        {
+            return if stat.ephemeral_owner == 0 && value == CONTROLLER_ASSIGNED_VALUE {
+                Ok(())
+            } else {
+                Err(AuthorityError::Conflict)
+            };
+        }
+        self.coordination
+            .ensure_directory(parent_path(&authority_path))
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?;
+        let checks = self.fence.check_versions(&self.coordination).await?;
+        let mut multi = self.coordination.client.new_multi_writer();
+        for (path, version) in checks {
+            multi
+                .add_check_version(&path, version)
+                .map_err(|_| AuthorityError::Unavailable)?;
+        }
+        multi
+            .add_set_data(&config_path, &config.0, Some(config.1.version))
+            .map_err(|_| AuthorityError::Unavailable)?;
+        multi
+            .add_create(
+                &authority_path,
+                CONTROLLER_ASSIGNED_VALUE,
+                &super::CreateMode::Persistent.with_acls(super::Acls::creator_all()),
+            )
+            .map_err(|_| AuthorityError::Unavailable)?;
+        match multi.commit().await {
+            Ok(_) => Ok(()),
+            Err(error) => match error.into() {
+                zookeeper_client::Error::BadVersion => Err(AuthorityError::StaleExpected),
+                zookeeper_client::Error::NodeExists => match self
+                    .coordination
+                    .get_data_if_present(&authority_path)
+                    .await
+                    .map_err(|_| AuthorityError::Unavailable)?
+                {
+                    Some((value, stat))
+                        if stat.ephemeral_owner == 0 && value == CONTROLLER_ASSIGNED_VALUE =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(AuthorityError::Conflict),
+                },
+                zookeeper_client::Error::NoNode => Err(AuthorityError::StaleExpected),
+                _ => Err(AuthorityError::Unavailable),
+            },
+        }
     }
 
     fn request_digest(
@@ -597,6 +683,44 @@ impl AllocationAuthority for ZookeeperAllocationAuthority {
                 return Err(AuthorityError::Conflict);
             }
 
+            let config_path = super::admin_path(
+                &self.coordination,
+                &format!("resources/{}", expected.scope.resource().as_str()),
+            );
+            let authority_path = super::admin_path(
+                &self.coordination,
+                &format!(
+                    "controller/resource-authority/{}",
+                    expected.scope.resource().as_str()
+                ),
+            );
+            let config_entry = self
+                .coordination
+                .get_data_if_present(&config_path)
+                .await
+                .map_err(|_| AuthorityError::Unavailable)?
+                .ok_or_else(|| {
+                    AuthorityError::InvalidTransition(String::from(
+                        "allocation resource must be configured",
+                    ))
+                })?;
+            let authority_entry = self
+                .coordination
+                .get_data_if_present(&authority_path)
+                .await
+                .map_err(|_| AuthorityError::Unavailable)?
+                .ok_or_else(|| {
+                    AuthorityError::InvalidTransition(String::from(
+                        "resource is not assigned to allocation authority",
+                    ))
+                })?;
+            if config_entry.1.ephemeral_owner != 0
+                || authority_entry.1.ephemeral_owner != 0
+                || authority_entry.0 != CONTROLLER_ASSIGNED_VALUE
+            {
+                return Err(AuthorityError::Conflict);
+            }
+
             let watermark_entry = self
                 .coordination
                 .get_data_if_present(&watermark_path)
@@ -679,6 +803,12 @@ impl AllocationAuthority for ZookeeperAllocationAuthority {
                     .add_check_version(path, *version)
                     .map_err(|_| AuthorityError::Unavailable)?;
             }
+            multi
+                .add_check_version(&config_path, config_entry.1.version)
+                .map_err(|_| AuthorityError::Unavailable)?;
+            multi
+                .add_check_version(&authority_path, authority_entry.1.version)
+                .map_err(|_| AuthorityError::Unavailable)?;
             match &state_entry {
                 Some((_, stat)) => multi
                     .add_set_data(&state_path, &state_bytes, Some(stat.version))
