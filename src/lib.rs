@@ -22,7 +22,8 @@ pub use coordination::admin::{
 #[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
 pub use coordination::controller_snapshot::{
     ControllerInputSnapshot, ControllerInputValue, ControllerSnapshotError, ControllerLeadership,
-    ControllerLeadershipLostFuture,
+    ControllerLeadershipLostFuture, ControllerLeadershipReleaseError,
+    ControllerLeadershipReleaseFuture,
     ControllerOutputStore, ControllerOutputUpdate, ControllerPublicationError,
     ControllerPublicationFence, ControllerPublicationReceipt, ControllerPublishFuture,
     ControllerSnapshotFuture, ControllerSnapshotStore, ControllerSnapshotView, ControllerVersion,
