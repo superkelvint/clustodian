@@ -38,6 +38,7 @@ impl fmt::Display for BackendKind {
 /// Provider-issued leadership capability supplied by the application
 /// composition root before building a shared allocation worker.
 #[cfg(feature = "allocation-core")]
+#[derive(Clone)]
 pub enum AllocationLeadership {
     #[cfg(all(feature = "allocation-core", feature = "etcd-runtime"))]
     Etcd(crate::election::ControllerAuthority),
@@ -131,6 +132,28 @@ impl PortableCluster {
                     .map_err(PortableBackendError::Zookeeper)?;
                 Ok(Self::from_zookeeper(backend))
             }
+        }
+    }
+
+    /// Campaign for etcd controller leadership for portable controller work.
+    /// ZooKeeper controller authority comes from `PartitionCoordination` and
+    /// therefore returns `None` here.
+    #[cfg(feature = "etcd-runtime")]
+    pub async fn acquire_etcd_leadership(
+        &self,
+        config: crate::election::ControllerElectionConfig,
+    ) -> Result<Option<crate::election::Leadership>, crate::election::ElectionError> {
+        match self.backend.as_ref() {
+            PortableStore::Etcd(backend) => {
+                let election = crate::election::ControllerElection::new(
+                    backend.as_ref().clone(),
+                    config,
+                )
+                .await?;
+                Ok(Some(election.acquire().await?))
+            }
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(_) => Ok(None),
         }
     }
 
@@ -345,6 +368,77 @@ impl PortableCluster {
             }
             #[cfg(all(feature = "allocation-core", feature = "etcd-runtime", feature = "zookeeper"))]
             _ => Err(crate::coordination::allocation::AuthorityError::Unavailable),
+        }
+    }
+
+    /// Build a provider-neutral allocation writer from native leadership.
+    #[cfg(all(
+        feature = "allocation-core",
+        any(feature = "etcd-runtime", feature = "zookeeper")
+    ))]
+    pub fn allocation_authority(
+        &self,
+        leadership: AllocationLeadership,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        match (self.backend.as_ref(), leadership) {
+            #[cfg(all(feature = "allocation-core", feature = "etcd-runtime"))]
+            (PortableStore::Etcd(backend), AllocationLeadership::Etcd(authority)) => {
+                let authority = crate::coordination::etcd::EtcdAllocationAuthority::new(
+                    backend.as_ref().clone(),
+                    authority,
+                )?;
+                Ok(Box::new(authority))
+            }
+            #[cfg(all(feature = "allocation-core", feature = "zookeeper"))]
+            (PortableStore::Zookeeper(backend), AllocationLeadership::Zookeeper(claim)) => {
+                Ok(Box::new(
+                    crate::coordination::zookeeper::ZookeeperAllocationAuthority::new(
+                        Arc::clone(backend),
+                        claim,
+                    )?,
+                ))
+            }
+            #[cfg(all(feature = "allocation-core", feature = "etcd-runtime", feature = "zookeeper"))]
+            _ => Err(crate::coordination::allocation::AuthorityError::Unavailable),
+        }
+    }
+
+    /// Transfer one configured resource to allocation ownership under the
+    /// provider-native controller leadership token.
+    #[cfg(all(
+        feature = "allocation-core",
+        any(feature = "etcd-runtime", feature = "zookeeper")
+    ))]
+    pub async fn assign_resource_authority(
+        &self,
+        leadership: &AllocationLeadership,
+        resource: &str,
+    ) -> Result<(), crate::coordination::admin::AdminError> {
+        match (self.backend.as_ref(), leadership) {
+            #[cfg(all(feature = "allocation-core", feature = "etcd-runtime"))]
+            (PortableStore::Etcd(backend), AllocationLeadership::Etcd(authority)) => {
+                crate::admin::ClusterAdmin::new(backend.as_ref().clone())
+                    .assign_resource_to_controller(authority, resource)
+                    .await
+                    .map_err(|_| crate::coordination::admin::AdminError::Unavailable)
+            }
+            #[cfg(all(feature = "allocation-core", feature = "zookeeper"))]
+            (PortableStore::Zookeeper(backend), AllocationLeadership::Zookeeper(claim)) => {
+                let authority = crate::coordination::zookeeper::ZookeeperAllocationAuthority::new(
+                    Arc::clone(backend),
+                    claim.clone(),
+                )
+                .map_err(|_| crate::coordination::admin::AdminError::Conflict)?;
+                authority
+                    .assign_resource_to_controller(resource)
+                    .await
+                    .map_err(|_| crate::coordination::admin::AdminError::Conflict)
+            }
+            #[cfg(all(feature = "allocation-core", feature = "etcd-runtime", feature = "zookeeper"))]
+            _ => Err(crate::coordination::admin::AdminError::Unsupported),
         }
     }
 }
