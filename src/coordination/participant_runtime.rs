@@ -10,8 +10,12 @@ use crate::model::{InstanceId, State, StateModelDefinition};
 use crate::transition::TransitionMessage;
 use std::future::Future;
 use std::pin::Pin;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::JoinSet;
+
+const MAX_PORTABLE_IN_FLIGHT: usize = 32;
 
 pub type PortableHandlerFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), PortableHandlerError>> + Send + 'a>>;
@@ -67,6 +71,7 @@ impl PortableParticipantError {
 }
 
 /// Shared session and transition loop for either coordination provider.
+#[derive(Clone)]
 pub struct PortableParticipantRuntime {
     sessions: Arc<dyn ParticipantSessionStore>,
     observer: Arc<dyn ParticipantObserver>,
@@ -120,18 +125,19 @@ impl PortableParticipantRuntime {
     where
         F: Future<Output = ()> + Send,
     {
+        let runtime = Arc::new(self);
         tokio::pin!(shutdown);
         loop {
             let session = 'registration: loop {
                 tokio::select! {
                     () = shutdown.as_mut() => return Ok(()),
-                    result = self.sessions.register_instance(self.instance.clone(), self.lease_ttl) => {
+                    result = runtime.sessions.register_instance(runtime.instance.clone(), runtime.lease_ttl) => {
                         match result {
                             Ok(session) => break session,
                             Err(super::partition::Error::Conflict) => {
                                 let current = tokio::select! {
                                     () = shutdown.as_mut() => return Ok(()),
-                                    result = self.observer.live_instances() => result,
+                                    result = runtime.observer.live_instances() => result,
                                 };
                                 let current = match current {
                                     Ok(current) => current,
@@ -147,7 +153,7 @@ impl PortableParticipantRuntime {
                                         }
                                     Err(error) => return Err(PortableParticipantError::Session(error)),
                                 };
-                                if !current.iter().any(|entry| entry.instance_id() == &self.instance) {
+                                if !current.iter().any(|entry| entry.instance_id() == &runtime.instance) {
                                     return Err(PortableParticipantError::Session(super::partition::Error::Conflict));
                                 }
                             }
@@ -163,8 +169,8 @@ impl PortableParticipantRuntime {
                     }
                 }
             };
-            let result = self.run_registered(&session, &mut shutdown).await;
-            let close = self.sessions.close(&session).await.map_err(PortableParticipantError::Session);
+            let result = runtime.run_registered(&session, &mut shutdown).await;
+            let close = runtime.sessions.close(&session).await.map_err(PortableParticipantError::Session);
             if result.is_ok() {
                 return close;
             }
@@ -178,7 +184,7 @@ impl PortableParticipantRuntime {
     }
 
     async fn run_registered<F>(
-        &self,
+        self: &Arc<Self>,
         session: &ParticipantSessionGuard,
         shutdown: &mut std::pin::Pin<&mut F>,
     ) -> Result<(), PortableParticipantError>
@@ -187,27 +193,101 @@ impl PortableParticipantRuntime {
     {
         let mut snapshot = self.transitions.snapshot().await.map_err(transition_error)?;
         let mut keepalive = tokio::time::interval(Duration::from_millis(250));
+        let mut workers: JoinSet<(String, Result<ParticipantTransitionCompletion, PortableParticipantError>)> = JoinSet::new();
+        let mut in_flight = BTreeSet::new();
         loop {
-            while let Some(message) = snapshot.messages.iter().find(|message| {
-                message.instance == self.instance.as_str() && !message.message_id.is_empty()
-            }).cloned() {
-                let outcome = self.process(session, &snapshot.version, &message).await?;
-                if matches!(outcome, ParticipantTransitionCompletion::SessionLost) {
-                    return Err(PortableParticipantError::Session(super::partition::Error::Expired));
+            for message in &snapshot.messages {
+                if in_flight.len() >= MAX_PORTABLE_IN_FLIGHT { break; }
+                if message.instance != self.instance.as_str() || message.message_id.is_empty() {
+                    continue;
                 }
-                snapshot = self.transitions.snapshot().await.map_err(transition_error)?;
+                let key = format!("{}/{}", message.resource, message.partition);
+                if !in_flight.insert(key.clone()) { continue; }
+                let runtime = Arc::clone(self);
+                let session = session.clone();
+                let message = message.clone();
+                let version = snapshot.version.clone();
+                workers.spawn(async move {
+                    let result = runtime.process(&session, &version, &message).await;
+                    (key, result)
+                });
             }
             let seen = snapshot.version.clone();
             tokio::select! {
-                () = shutdown.as_mut() => return Ok(()),
+                () = shutdown.as_mut() => {
+                    self.drain_workers(session, &mut workers, &mut in_flight, &mut keepalive).await?;
+                    return Ok(());
+                },
                 changed = self.transitions.changed(&seen) => {
-                    snapshot = changed.map_err(transition_error)?;
+                    match changed {
+                        Ok(next) => snapshot = next,
+                        Err(error) => {
+                            self.drain_workers(session, &mut workers, &mut in_flight, &mut keepalive).await?;
+                            return Err(transition_error(error));
+                        }
+                    }
                 }
                 _ = keepalive.tick() => {
-                    self.sessions.keep_alive(session).await.map_err(PortableParticipantError::Session)?;
+                    if let Err(error) = self.sessions.keep_alive(session).await {
+                        self.drain_workers(session, &mut workers, &mut in_flight, &mut keepalive).await?;
+                        return Err(PortableParticipantError::Session(error));
+                    }
+                }
+                joined = workers.join_next(), if !workers.is_empty() => {
+                    match joined {
+                        Some(Ok((key, Ok(ParticipantTransitionCompletion::SessionLost)))) => {
+                            in_flight.remove(&key);
+                            self.drain_workers(session, &mut workers, &mut in_flight, &mut keepalive).await?;
+                            return Err(PortableParticipantError::Session(super::partition::Error::Expired));
+                        }
+                        Some(Ok((key, Ok(_)))) => {
+                            in_flight.remove(&key);
+                            snapshot = self.transitions.snapshot().await.map_err(transition_error)?;
+                        }
+                        Some(Ok((key, Err(error)))) => {
+                            in_flight.remove(&key);
+                            self.drain_workers(session, &mut workers, &mut in_flight, &mut keepalive).await?;
+                            return Err(error);
+                        }
+                        Some(Err(error)) => {
+                            self.drain_workers(session, &mut workers, &mut in_flight, &mut keepalive).await?;
+                            return Err(PortableParticipantError::Handler(error.to_string()));
+                        }
+                        None => {}
+                    }
                 }
             }
         }
+    }
+
+    async fn drain_workers(
+        &self,
+        session: &ParticipantSessionGuard,
+        workers: &mut JoinSet<(String, Result<ParticipantTransitionCompletion, PortableParticipantError>)>,
+        in_flight: &mut BTreeSet<String>,
+        keepalive: &mut tokio::time::Interval,
+    ) -> Result<(), PortableParticipantError> {
+        let mut failure = None;
+        while !workers.is_empty() {
+            tokio::select! {
+                joined = workers.join_next() => match joined {
+                    Some(Ok((key, Ok(ParticipantTransitionCompletion::SessionLost)))) => {
+                        in_flight.remove(&key);
+                        failure.get_or_insert(PortableParticipantError::Session(super::partition::Error::Expired));
+                    }
+                    Some(Ok((key, Ok(_)))) => { in_flight.remove(&key); }
+                    Some(Ok((key, Err(error)))) => { in_flight.remove(&key); failure.get_or_insert(error); }
+                    Some(Err(error)) => { failure.get_or_insert(PortableParticipantError::Handler(error.to_string())); }
+                    None => break,
+                },
+                _ = keepalive.tick() => {
+                    if let Err(error) = self.sessions.keep_alive(session).await {
+                        failure.get_or_insert(PortableParticipantError::Session(error));
+                    }
+                }
+            }
+        }
+        match failure { Some(error) => Err(error), None => Ok(()) }
     }
 
     async fn process(
