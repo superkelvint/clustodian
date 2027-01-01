@@ -31,6 +31,7 @@ pub enum PortableControllerLeadership {
     Zookeeper {
         cluster: PortableCluster,
         scope: crate::coordination::partition::Scope,
+        registration: crate::coordination::partition::Registration,
         claim: crate::coordination::partition::EpochClaim,
     },
 }
@@ -64,7 +65,7 @@ impl crate::coordination::controller_snapshot::ControllerLeadership for Portable
                 #[cfg(feature = "etcd-runtime")]
                 Self::Etcd(leadership) => leadership.lost().await,
                 #[cfg(feature = "zookeeper")]
-                Self::Zookeeper { cluster, scope, claim } => loop {
+                Self::Zookeeper { cluster, scope, claim, .. } => loop {
                     match cluster.partition_coordination().observe(scope).await {
                         Ok(observation) if observation.claim() == Some(claim) => {
                             let _ = cluster.partition_coordination().changed(&observation).await;
@@ -74,6 +75,23 @@ impl crate::coordination::controller_snapshot::ControllerLeadership for Portable
                 },
             }
         })
+    }
+}
+
+impl PortableControllerLeadership {
+    /// Withdraw the ZooKeeper controller registration. etcd releases its
+    /// controller lease when the native leadership handle is dropped.
+    pub async fn relinquish(&self) -> Result<(), PortableControllerLeadershipError> {
+        match self {
+            #[cfg(feature = "etcd-runtime")]
+            Self::Etcd(_) => Ok(()),
+            #[cfg(feature = "zookeeper")]
+            Self::Zookeeper { cluster, registration, .. } => cluster
+                .partition_coordination()
+                .withdraw(registration)
+                .await
+                .map_err(PortableControllerLeadershipError::Zookeeper),
+        }
     }
 }
 
@@ -249,7 +267,7 @@ impl PortableCluster {
                 let candidate = partitions.join(&registration, join_id).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
                 let observation = partitions.observe(&scope).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
                 let claim = partitions.acquire(&candidate, &observation, round).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
-                Ok(PortableControllerLeadership::Zookeeper { cluster: self.clone(), scope, claim })
+                Ok(PortableControllerLeadership::Zookeeper { cluster: self.clone(), scope, registration, claim })
             }
             _ => Err(PortableControllerLeadershipError::BackendMismatch),
         }
