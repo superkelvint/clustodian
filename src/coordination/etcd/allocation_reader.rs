@@ -5,7 +5,6 @@ use crate::coordination::allocation::{
     AllocationFuture, AllocationReader, AllocationState, AuthorityError, ChangeId, CommittedChange,
     Invalidation, RecordRevision, Resolution, Scope,
 };
-use etcd_client::GetOptions;
 use serde::Deserialize;
 
 #[derive(Default, Deserialize)]
@@ -76,7 +75,7 @@ impl EtcdCoordination {
         &self,
         scope: &Scope,
     ) -> Result<AllocationState, AuthorityError> {
-        let client = self.kv_client();
+        let mut client = self.kv_client();
         let key = self.allocation_state_key(scope);
         let response = client
             .get(key, None)
