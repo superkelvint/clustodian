@@ -4,7 +4,7 @@ Proposed release contract. Audit baseline [main dc956738](https://github.com/sup
 
 ## Implementation checkpoint
 
-The first code slices are on this branch. `allocation-core` exposes provider-neutral allocation contracts and validation without enabling etcd. The shared controller allocation worker consumes `AllocationRuntimeAuthority`; the existing etcd authority implements that port, and `controller-assigned` remains the compatibility feature bundle. A shared `DescriptorStore` port now has etcd and ZooKeeper adapters with version-checked writes and persistent tombstones.
+The first code slices are on this branch. `allocation-core` exposes provider-neutral allocation contracts and validation without enabling etcd. `AllocationReader` separates observer access from controller mutations; etcd implements the full authority while ZooKeeper currently provides the read boundary only. The shared controller allocation worker consumes `AllocationRuntimeAuthority`; the existing etcd authority implements that port, and `controller-assigned` remains the compatibility feature bundle. A shared `DescriptorStore` port now has etcd and ZooKeeper adapters with version-checked writes and persistent tombstones.
 
 `Cluster::descriptors()` and `Cluster::partition_coordination()` expose the provider-neutral ports on the existing facade. `PortableCluster::connect(PortableBackendConfig)` selects etcd or ZooKeeper and exposes provider-neutral admin, participant-session, live-membership, descriptor and partition-election ports through one application handle. The legacy `Cluster` still connects to etcd only and retains its existing controller, admin, observer and participant APIs.
 
