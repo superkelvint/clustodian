@@ -31,7 +31,6 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-#[cfg(feature = "etcd-runtime")]
 use std::time::Duration;
 
 const INSTANCE_CONFIGS_KEY: &str = "controller/instance-configs";
@@ -537,25 +536,49 @@ impl<'a> PortableControllerReconciler<'a> {
             let snapshot = tokio::select! {
                 () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
                 () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
-                result = self.snapshots.snapshot() => result.map_err(|error| ControllerRuntimeError {
-                    message: error.to_string(),
-                    transient: matches!(error, crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable),
-                })?,
+                result = self.snapshots.snapshot() => match result {
+                    Ok(snapshot) => snapshot,
+                    Err(crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable) => {
+                        tokio::select! {
+                            () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                            () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                            () = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                        }
+                    }
+                    Err(error) => return Err(ControllerRuntimeError::message(error.to_string())),
+                },
             };
             if !known_sessions.is_empty() && session_replaced(&known_sessions, &snapshot) {
                 mode = ReconcileMode::SessionReplacement;
             }
-            self.reconcile(&snapshot, leadership, mode, &known_sessions).await?;
+            match self.reconcile(&snapshot, leadership, mode, &known_sessions).await {
+                Ok(()) => {}
+                Err(error) if error.transient => {
+                    tokio::select! {
+                        () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                        () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                        () = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                    }
+                }
+                Err(error) => return Err(error),
+            }
             known_sessions = live_sessions(&snapshot);
             mode = ReconcileMode::Normal;
             tokio::select! {
                 () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
                 () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
                 result = self.snapshots.changed(snapshot.version()) => {
-                    result.map_err(|error| ControllerRuntimeError {
-                        message: error.to_string(),
-                        transient: matches!(error, crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable),
-                    })?;
+                    match result {
+                        Ok(_) => {}
+                        Err(crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable) => {
+                            tokio::select! {
+                                () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                                () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            }
+                        }
+                        Err(error) => return Err(ControllerRuntimeError::message(error.to_string())),
+                    }
                 }
             }
         }
