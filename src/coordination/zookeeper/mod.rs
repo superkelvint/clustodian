@@ -1,5 +1,5 @@
-Warning: truncated output (original token count: 33324)
-Total output lines: 3255
+Warning: truncated output (original token count: 34520)
+Total output lines: 3353
 
 //! ZooKeeper-backed participant election for partition authority.
 //!
@@ -905,8 +905,106 @@ impl ZookeeperCoordination {
         }
     }
 
+    pub(super) async fn controller_output_marker(&self) -> Result<(String, u64, Stat), Error> {
+        let parent = format!("{}/controller-v1", self.root);
+        self.ensure_directory(&parent).await?;
+        let path = format!("{parent}/output-version");
+        loop {
+            if let Some((bytes, stat)) = self.get_data_if_present(&path).await? {
+                if stat.ephemeral_owner != 0 {
+                    return Err(Error::Conflict);
+                }
+                let version = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or(Error::Conflict)?;
+                return Ok((path, version, stat));
+            }
+            match self.client.create(
+                &path,
+                b"0",
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            ).await {
+                Ok(_) | Err(zookeeper_client::Error::NodeExists) => continue,
+                Err(error) => return Err(map_write_error(error)),
+            }
+        }
+    }
+
     pub(super) fn next_controller_input_version(version: u64) -> Result<Vec<u8>, Error> {
         version.checked_add(1).map(|next| next.to_string().into_bytes()).ok_or(Error::Unavailable)
+    }
+
+    pub(super) async fn controller_claim_versions(
+        &self,
+        claim: &EpochClaim,
+    ) -> Result<Vec<(String, i32)>, Error> {
+        let generation = self.check_connected()?;
+        if claim.session_generation != generation
+            || claim.session_identity() != self.client.session_id().0.to_string()
+        {
+            return Err(Error::StaleObservation);
+        }
+        let paths = self.ensure_scope(claim.scope()).await?;
+        let (_, guard_stat) = self.guard(&paths, claim.scope()).await?;
+        let (epoch_bytes, epoch_stat) = self.client.get_data(&paths.epoch).await.map_err(map_read_error)?;
+        let epoch: EpochRecord = decode(&epoch_bytes)?;
+        if epoch.epoch != claim.epoch()
+            || epoch.owner.as_deref() != Some(claim.process().as_str())
+            || epoch.connection_generation != generation
+            || epoch.claim_witness.as_deref() != Some(claim.claim_witness.as_str())
+        {
+            return Err(Error::StaleObservation);
+        }
+        let (claim_bytes, claim_stat) = self.client.get_data(&claim.claim_witness).await.map_err(map_read_error)?;
+        let witness: ClaimWitness = decode(&claim_bytes)?;
+        if witness.epoch != claim.epoch()
+            || witness.process != claim.process().as_str()
+            || witness.round != claim.round().as_str()
+            || witness.session_identity != claim.session_identity()
+            || claim_stat.ephemeral_owner != self.client.session_id().0
+        {
+            return Err(Error::Expired);
+        }
+        let candidate_path = epoch.candidate_path.ok_or(Error::Conflict)?;
+        let (candidate_bytes, candidate_stat) = self.client.get_data(&candidate_path).await.map_err(map_read_error)?;
+        let candidate: CandidateRecord = decode(&candidate_bytes)?;
+        if candidate.process != claim.process().as_str()
+            || candidate.session_identity != claim.session_identity()
+            || candidate.connection_generation != generation
+            || candidate_stat.ephemeral_owner != self.client.session_id().0
+            || witness.candidate_path != candidate_path
+        {
+            return Err(Error::StaleObservation);
+        }
+        let (registration_bytes, registration_stat) = self.client.get_data(&candidate.witness).await.map_err(map_read_error)?;
+        let registration: WitnessRecord = decode(&registration_bytes)?;
+        if registration.process != candidate.process
+            || registration.session_identity != candidate.session_identity
+            || registration.connection_generation != candidate.connection_generation
+            || registration_stat.ephemeral_owner != self.client.session_id().0
+        {
+            return Err(Error::Expired);
+        }
+        let slot_path = Self::slot_path(&paths, candidate.slot_rank);
+        let (slot_bytes, slot_stat) = self.client.get_data(&slot_path).await.map_err(map_read_error)?;
+        let slot: RegistrationRecord = decode(&slot_bytes)?;
+        if slot.process != candidate.process
+            || slot.session_identity != candidate.session_identity
+            || slot.connection_generation != candidate.connection_generation
+            || slot.witness != candidate.witness
+            || slot_stat.ephemeral_owner != self.client.session_id().0
+        {
+            return Err(Error::StaleObservation);
+        }
+        Ok(vec![
+            (paths.guard, guard_stat.version),
+            (paths.epoch, epoch_stat.version),
+            (candidate_path, candidate_stat.version),
+            (slot_path, slot_stat.version),
+            (candidate.witness, registration_stat.version),
+            (claim.claim_witness.clone(), claim_stat.version),
+        ])
     }
 
     async fn guard(&self, paths: &ScopePaths, scope: &Scope) -> Result<(GuardRecord, Stat), Error> {
@@ -1434,116 +1532,7 @@ impl ParticipantSessionStore for ZookeeperCoordination {
                 let session_id = SessionId::from_wire_value(next);
                 let value = next.to_string();
                 let (marker_path, marker_version, marker_stat) =
-                    self.controller_input_marker().await?;
-                let mut multi = self.client.new_multi_writer();
-                multi
-                    .add_set_data(
-                        &gate_path,
-                        PARTICIPANT_GATE_ENABLED,
-                        Some(gate_stat.version),
-                    )
-                    .map_err(map_write_error)?;
-                multi
-                    .add_set_data(&sequence_path, value.as_bytes(), Some(stat.version))
-                    .map_err(map_write_error)?;
-                multi
-                    .add_create(
-                        &path,
-                        value.as_bytes(),
-                        &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
-                    )
-                    .map_err(map_write_error)?;
-                multi
-                    .add_set_data(
-                        &marker_path,
-                        &Self::next_controller_input_version(marker_version)?,
-                        Some(marker_stat.version),
-                    )
-                    .map_err(map_write_error)?;
-                match multi.commit().await {
-                    Ok(_) => return Ok(ParticipantSessionGuard { instance_id, session_id }),
-                    Err(error) => match error.into() {
-                        zookeeper_client::Error::NodeExists => return Err(Error::Conflict),
-                        zookeeper_client::Error::BadVersion => continue,
-                        other => {
-                            if let Some((actual, observed_stat)) =
-                                self.get_data_if_present(&path).await?
-                            {
-                                if actual == value.as_bytes()
-                                    && observed_stat.ephemeral_owner == self.client.session_id().0
-                                {
-                                    return Ok(ParticipantSessionGuard { instance_id, session_id });
-                                }
-                            }
-                            return Err(map_write_error(other));
-                        }
-                    },
-                }
-            }
-            Err(Error::Conflict)
-        })
-    }
-
-    fn session_current<'a>(
-        &'a self,
-        guard: &'a ParticipantSessionGuard,
-    ) -> SessionFuture<'a, bool> {
-        Box::pin(async move {
-            self.check_connected()?;
-            Ok(self.validate_participant_guard(guard).await?.is_some())
-        })
-    }
-
-    fn keep_alive<'a>(
-        &'a self,
-        guard: &'a ParticipantSessionGuard,
-    ) -> SessionFuture<'a, ()> {
-        Box::pin(async move {
-            self.check_connected()?;
-            self.validate_participant_guard(guard)
-                .await?
-                .map(|_| ())
-                .ok_or(Error::Expired)
-        })
-    }
-
-    fn close<'a>(&'a self, guard: &'a ParticipantSessionGuard) -> SessionFuture<'a, ()> {
-        Box::pin(async move {
-            self.check_connected()?;
-            let path = participant_session_path(self, &guard.instance_id);
-            let sequence_path = format!("{}/participants-v1/session-sequence", self.root);
-            for _ in 0..PARTICIPANT_SESSION_CAS_RETRIES {
-                let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
-                    return Ok(());
-                };
-                let session = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(SessionId::from_wire_value)
-                    .ok_or(Error::Conflict)?;
-                if session != guard.session_id || stat.ephemeral_owner != self.client.session_id().0 {
-                    return Err(Error::Conflict);
-                }
-                let (_, sequence_stat) = self.client.get_data(&sequence_path).await.map_err(map_read_error)?;
-                if sequence_stat.ephemeral_owner != 0 {
-                    return Err(Error::Conflict);
-                }
-                let (marker_path, marker_version, marker_stat) = self.controller_input_marker().await?;
-                let mut multi = self.client.new_multi_writer();
-                multi
-                    .add_check_version(&sequence_path, sequence_stat.version)
-                    .map_err(map_write_error)?;
-                multi
-                    .add_delete(&path, Some(stat.version))
-                    .map_err(map_write_error)?;
-                multi
-                    .add_set_data(
-                        &marker_path,
-                        &Self::next_controller_input_version(marker_version)?,
-                        Some(marker_stat.version),
-                    )
-                    .map_err(map_write_error)?;
-           …3324 tokens truncated…(&paths.guard, guard_stat.version)
+  …4520 tokens truncated…(&paths.guard, guard_stat.version)
                 .map_err(map_write_error)?;
             match existing {
                 Ok((data, stat)) => {
