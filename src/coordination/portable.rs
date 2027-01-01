@@ -216,6 +216,16 @@ impl PortableCluster {
         }
     }
 
+    /// Access provider-neutral transition queue operations for a participant.
+    pub fn participant_transitions(&self) -> &dyn crate::coordination::participant::ParticipantTransitionStore {
+        match self.backend.as_ref() {
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(backend) => backend,
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(backend) => backend,
+        }
+    }
+
     /// Access provider-neutral allocation state reads when allocation support
     /// is enabled for both the selected backend and the crate build.
     #[cfg(feature = "allocation-core")]
@@ -453,6 +463,7 @@ pub trait ClusterPorts: Send + Sync {
     fn backend_kind(&self) -> BackendKind;
     fn admin(&self) -> &dyn AdminStore;
     fn sessions(&self) -> &dyn ParticipantSessionStore;
+    fn participant_transitions(&self) -> &dyn crate::coordination::participant::ParticipantTransitionStore;
     fn observer(&self) -> &dyn ParticipantObserver;
     fn descriptors(&self) -> &dyn DescriptorStore;
     fn partition_coordination(&self) -> &dyn PartitionCoordination;
@@ -498,6 +509,10 @@ impl ClusterPorts for PortableCluster {
 
     fn observer(&self) -> &dyn ParticipantObserver {
         PortableCluster::observer(self)
+    }
+
+    fn participant_transitions(&self) -> &dyn crate::coordination::participant::ParticipantTransitionStore {
+        PortableCluster::participant_transitions(self)
     }
 
     fn descriptors(&self) -> &dyn DescriptorStore {
