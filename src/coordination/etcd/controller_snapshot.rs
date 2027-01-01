@@ -1,11 +1,11 @@
 use super::{CoordinationError, EtcdCoordination, WatchError};
 use crate::coordination::controller_snapshot::{
     ControllerInputSnapshot, ControllerInputValue, ControllerSnapshotError, ControllerSnapshotFuture,
-    ControllerSnapshotStore, ControllerVersion,
+    ControllerSnapshotStore, ControllerSnapshotView, ControllerVersion,
 };
 use std::collections::BTreeMap;
 
-fn convert(snapshot: super::CoordinationSnapshot) -> ControllerInputSnapshot {
+pub(crate) fn convert(snapshot: super::CoordinationSnapshot) -> ControllerInputSnapshot {
     let version = ControllerVersion::new("etcd", snapshot.revision().value() as u64);
     let authoritative = ControllerVersion::new(
         "etcd",
@@ -25,6 +25,15 @@ fn convert(snapshot: super::CoordinationSnapshot) -> ControllerInputSnapshot {
         })
         .collect::<BTreeMap<_, _>>();
     ControllerInputSnapshot::new(version, authoritative, metadata, snapshot.participants().clone())
+}
+
+impl ControllerSnapshotView for super::CoordinationSnapshot {
+    fn revision_token(&self) -> u64 { self.revision().value() as u64 }
+    fn authoritative_revision_token(&self) -> u64 { self.authoritative_revision().value() as u64 }
+    fn metadata_entries(&self) -> Vec<(&str, Option<&str>)> {
+        self.metadata().iter().map(|(key, entry)| (key.as_str(), entry.value())).collect()
+    }
+    fn participants(&self) -> &crate::model::ParticipantSessionSnapshot { super::CoordinationSnapshot::participants(self) }
 }
 
 impl ControllerSnapshotStore for EtcdCoordination {
