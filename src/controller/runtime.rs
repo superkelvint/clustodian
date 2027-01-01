@@ -551,7 +551,12 @@ impl<'a> PortableControllerReconciler<'a> {
             if !known_sessions.is_empty() && session_replaced(&known_sessions, &snapshot) {
                 mode = ReconcileMode::SessionReplacement;
             }
-            match self.reconcile(&snapshot, leadership, mode, &known_sessions).await {
+            let reconcile = tokio::select! {
+                () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                result = self.reconcile(&snapshot, leadership, mode, &known_sessions) => result,
+            };
+            match reconcile {
                 Ok(()) => {}
                 Err(error) if error.transient => {
                     tokio::select! {
