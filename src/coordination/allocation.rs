@@ -505,6 +505,75 @@ pub struct CommittedChange {
     pub evidence_record: Option<String>,
 }
 
+/// Provider-neutral result of validating a controller allocation mutation.
+/// Providers persist `next` and `receipt` atomically under their own fence.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AllocationCommitPlan {
+    pub next: AllocationState,
+    pub receipt: CommittedChange,
+}
+
+impl AllocationCommitPlan {
+    /// Build the state and receipt payload shared by all allocation providers.
+    pub fn prepare(
+        state: &AllocationState,
+        expected: &Expected,
+        change: &Change,
+        request_digest: impl Into<String>,
+    ) -> Result<Self, AuthorityError> {
+        let (_, outcome_counter) = expected
+            .change
+            .sequence()
+            .ok_or(AuthorityError::InvalidChangeId)?;
+        let mut next = validate_transition(state, expected, change).map_err(|error| match error {
+            Error::StaleExpected => AuthorityError::StaleExpected,
+            error => AuthorityError::InvalidTransition(error.to_string()),
+        })?.next;
+        let allocated = if matches!(change, Change::AllocateRecovering { .. }) {
+            next.copies
+                .keys()
+                .find(|allocation| !state.copies.contains_key(*allocation))
+                .cloned()
+        } else {
+            None
+        };
+        // The provider replaces this placeholder with its committed storage
+        // revision after the atomic transaction succeeds.
+        next.revision = state.revision;
+        let evidence_record = match change {
+            Change::Bootstrap { evidence, .. }
+            | Change::Exclude { evidence, .. }
+            | Change::Admit { evidence, .. }
+            | Change::Activate { evidence, .. }
+            | Change::RevisePreparing { evidence, .. } => Some(evidence.record().to_owned()),
+            Change::Assign { proof, .. } => {
+                Some(proof.evidence().record().to_owned())
+            }
+            Change::AddRecovering(_)
+            | Change::AllocateRecovering { .. }
+            | Change::BeginRecovery(_)
+            | Change::Rebind(_)
+            | Change::MarkUnavailable { .. }
+            | Change::Retire(_) => None,
+        };
+        let receipt = CommittedChange {
+            scope: expected.scope.clone(),
+            change: expected.change.clone(),
+            request_digest: request_digest.into(),
+            old_generation: state.generation,
+            generation: next.generation,
+            term: next.term,
+            revision: state.revision,
+            primary: next.primary.clone(),
+            protected: next.protected.clone(),
+            allocated,
+            outcome_counter,
+            evidence_record,
+        };
+        Ok(Self { next, receipt })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[allow(clippy::large_enum_variant)] // Keep the public Applied(receipt) contract direct.
 pub enum Resolution {
