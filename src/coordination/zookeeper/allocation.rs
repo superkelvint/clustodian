@@ -610,6 +610,11 @@ impl ZookeeperAllocationAuthority {
             .ensure_directory(parent_path(&authority_path))
             .await
             .map_err(|_| AuthorityError::Unavailable)?;
+        let (marker_path, marker_version, marker_stat) = self
+            .coordination
+            .controller_input_marker()
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?;
         let checks = self.fence.check_versions(&self.coordination).await?;
         let mut multi = self.coordination.client.new_multi_writer();
         for (path, version) in checks {
@@ -625,6 +630,14 @@ impl ZookeeperAllocationAuthority {
                 &authority_path,
                 CONTROLLER_ASSIGNED_VALUE,
                 &super::CreateMode::Persistent.with_acls(super::Acls::creator_all()),
+            )
+            .map_err(|_| AuthorityError::Unavailable)?;
+        multi
+            .add_set_data(
+                &marker_path,
+                &ZookeeperCoordination::next_controller_input_version(marker_version)
+                    .map_err(|_| AuthorityError::Unavailable)?,
+                Some(marker_stat.version),
             )
             .map_err(|_| AuthorityError::Unavailable)?;
         match multi.commit().await {
