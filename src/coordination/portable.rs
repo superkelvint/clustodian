@@ -142,6 +142,43 @@ impl std::error::Error for PortableControllerLeadershipError {}
 
 pub type ControllerLeadershipAcquireFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<PortableControllerLeadership, PortableControllerLeadershipError>> + Send + 'a>>;
 
+#[cfg(feature = "zookeeper")]
+struct PendingControllerRegistration {
+    cluster: PortableCluster,
+    registration: Option<crate::coordination::partition::Registration>,
+}
+
+#[cfg(feature = "zookeeper")]
+impl PendingControllerRegistration {
+    fn new(
+        cluster: PortableCluster,
+        registration: crate::coordination::partition::Registration,
+    ) -> Self {
+        Self { cluster, registration: Some(registration) }
+    }
+
+    fn registration(&self) -> &crate::coordination::partition::Registration {
+        self.registration.as_ref().expect("pending registration is present")
+    }
+
+    fn finish(mut self) -> crate::coordination::partition::Registration {
+        self.registration.take().expect("pending registration is present")
+    }
+}
+
+#[cfg(feature = "zookeeper")]
+impl Drop for PendingControllerRegistration {
+    fn drop(&mut self) {
+        let Some(registration) = self.registration.take() else { return };
+        let cluster = self.cluster.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = cluster.partition_coordination().withdraw(&registration).await;
+            });
+        }
+    }
+}
+
 /// Provider selected when a portable cluster connection was created.
 ///
 /// Applications can include this value in diagnostics without depending on a
@@ -287,19 +324,15 @@ impl PortableCluster {
                 let scope = slot.scope().clone();
                 let partitions = self.partition_coordination();
                 let registration = partitions.register(slot, process).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
-                let candidate = match partitions.join(&registration, join_id).await {
+                let cleanup = PendingControllerRegistration::new(self.clone(), registration);
+                let registration = cleanup.registration();
+                let candidate = match partitions.join(registration, join_id).await {
                     Ok(candidate) => candidate,
-                    Err(error) => {
-                        let _ = partitions.withdraw(&registration).await;
-                        return Err(PortableControllerLeadershipError::Zookeeper(error));
-                    }
+                    Err(error) => return Err(PortableControllerLeadershipError::Zookeeper(error)),
                 };
                 let mut observation = match partitions.observe(&scope).await {
                     Ok(observation) => observation,
-                    Err(error) => {
-                        let _ = partitions.withdraw(&registration).await;
-                        return Err(PortableControllerLeadershipError::Zookeeper(error));
-                    }
+                    Err(error) => return Err(PortableControllerLeadershipError::Zookeeper(error)),
                 };
                 let claim = loop {
                     let is_head = observation
@@ -315,15 +348,9 @@ impl PortableCluster {
                         observation = match partitions.changed(&observation).await {
                             Ok(_) => match partitions.observe(&scope).await {
                                 Ok(observation) => observation,
-                                Err(error) => {
-                                    let _ = partitions.withdraw(&registration).await;
-                                    return Err(PortableControllerLeadershipError::Zookeeper(error));
-                                }
+                                Err(error) => return Err(PortableControllerLeadershipError::Zookeeper(error)),
                             },
-                            Err(error) => {
-                                let _ = partitions.withdraw(&registration).await;
-                                return Err(PortableControllerLeadershipError::Zookeeper(error));
-                            }
+                            Err(error) => return Err(PortableControllerLeadershipError::Zookeeper(error)),
                         };
                         continue;
                     }
@@ -333,18 +360,13 @@ impl PortableCluster {
                         | Err(crate::coordination::partition::Error::StaleObservation) => {
                             observation = match partitions.observe(&scope).await {
                                 Ok(observation) => observation,
-                                Err(error) => {
-                                    let _ = partitions.withdraw(&registration).await;
-                                    return Err(PortableControllerLeadershipError::Zookeeper(error));
-                                }
+                                Err(error) => return Err(PortableControllerLeadershipError::Zookeeper(error)),
                             };
                         }
-                        Err(error) => {
-                            let _ = partitions.withdraw(&registration).await;
-                            return Err(PortableControllerLeadershipError::Zookeeper(error));
-                        }
+                        Err(error) => return Err(PortableControllerLeadershipError::Zookeeper(error)),
                     }
                 };
+                let registration = cleanup.finish();
                 Ok(PortableControllerLeadership::Zookeeper { cluster: self.clone(), scope, registration, claim })
             }
             _ => Err(PortableControllerLeadershipError::BackendMismatch),
