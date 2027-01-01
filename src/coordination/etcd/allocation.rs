@@ -2,7 +2,7 @@
 
 use super::{encode_segment, EtcdCoordination};
 use crate::coordination::allocation::{
-    validate_transition, AllocationAuthority, AllocationFuture, AllocationReader,
+    AllocationAuthority, AllocationCommitPlan, AllocationFuture, AllocationReader,
     AllocationRuntimeAuthority,
     AllocationState, AssignmentProof, AuthorityError, Change, ChangeId, CommittedChange, EvidenceChange, EvidenceDecision,
     EvidenceEnvelope, EvidenceRef, Expected, Invalidation, RecordRevision, Resolution, Scope,
@@ -768,42 +768,14 @@ impl EtcdAllocationAuthority {
         }
 
         let (state, current_mod_revision) = self.read_raw(&expected.scope).await?;
-        let validated =
-            validate_transition(&state, &expected, &change).map_err(|error| match error {
-                crate::coordination::allocation::Error::StaleExpected => {
-                    AuthorityError::StaleExpected
-                }
-                error => AuthorityError::InvalidTransition(error.to_string()),
-            })?;
+        let plan = AllocationCommitPlan::prepare(&state, &expected, &change, digest.clone())?;
         let key = self.state_key(&expected.scope);
         let genesis_guard_key = self.genesis_guard_key(&expected.scope);
         let outcome_key = self.outcome_key(&expected.scope, &expected.change);
-        let mut next = validated.next;
-        let allocated = if matches!(&change, Change::AllocateRecovering { .. }) {
-            next.copies
-                .keys()
-                .find(|allocation| !state.copies.contains_key(*allocation))
-                .cloned()
-        } else {
-            None
-        };
+        let next = plan.next;
         // The committed etcd revision is returned by the transaction. Never
         // predict or persist it as though a process-local increment were it.
-        next.revision = state.revision;
-        let receipt = CommittedChange {
-            scope: expected.scope.clone(),
-            change: expected.change.clone(),
-            request_digest: digest.clone(),
-            old_generation: state.generation,
-            generation: next.generation,
-            term: next.term,
-            revision: state.revision,
-            primary: next.primary.clone(),
-            protected: next.protected.clone(),
-            allocated: allocated.clone(),
-            outcome_counter: counter,
-            evidence_record: Self::evidence(&change).map(|evidence| evidence.record().to_owned()),
-        };
+        let receipt = plan.receipt;
         let state_bytes = serde_json::to_vec(&next)
             .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
         let receipt_bytes = serde_json::to_vec(&receipt)
