@@ -639,7 +639,7 @@ The goals are:
 - storage-agnostic;
 - application-RPC-agnostic.
 
-The default controller runtime uses etcd. The optional ZooKeeper provider supports participant elections within individual partitions.
+The default compatibility controller runtime uses etcd. A combined `etcd-runtime,zookeeper` build exposes the same portable controller reconciliation, participant, admin, descriptor, allocation, observer, and partition-election workflow over either provider through `PortableCluster`.
 
 The goal is **semantic portability**, not ZooKeeper API compatibility.
 
