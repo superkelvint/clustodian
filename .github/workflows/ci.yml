@@ -102,7 +102,7 @@ jobs:
           fi
 
   portable-conformance:
-    name: Portable controller, admin, participant and election workflows on both providers
+    name: Shared admin, session, observer, descriptor and election workflows on both providers
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -128,6 +128,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
+      - name: Wait for coordination services
+        run: |
+          python3 - <<'PY'
+          import socket
+          import time
+
+          services = [("etcd", 2379), ("ZooKeeper", 2181)]
+          deadline = time.monotonic() + 120
+          pending = set(services)
+          while pending and time.monotonic() < deadline:
+              for service in tuple(pending):
+                  try:
+                      with socket.create_connection(("127.0.0.1", service[1]), timeout=1):
+                          pending.remove(service)
+                  except OSError:
+                      pass
+              if pending:
+                  time.sleep(1)
+          if pending:
+              raise SystemExit("coordination services did not open their ports: " + str(sorted(pending)))
+          PY
       - name: Compile the shared portable application
         run: cargo check -p clustodian --bin portable-partition --no-default-features --features "allocation-core,etcd-runtime,zookeeper"
       - name: Run the same portable application against etcd
