@@ -120,7 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let ports: &dyn ClusterPorts = task_cluster.as_ref();
-            let reconciler = ports.controller_reconciler();
+            let mut reconciler = ports.controller_reconciler();
             let mut shutdown = Box::pin(async move { let _ = stopped.await; });
             reconciler.run_until(task_leadership.as_ref(), shutdown.as_mut()).await
         });
