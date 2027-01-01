@@ -33,7 +33,7 @@ pub use coordination::descriptor::{
 };
 #[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
 pub use coordination::portable::{
-    ClusterPorts, PortableBackendConfig, PortableBackendError, PortableCluster,
+    BackendKind, ClusterPorts, PortableBackendConfig, PortableBackendError, PortableCluster,
 };
 #[cfg(feature = "etcd-runtime")]
 pub mod election;
