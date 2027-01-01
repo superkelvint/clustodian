@@ -25,7 +25,7 @@ impl std::error::Error for ControllerLeadershipReleaseError {}
 pub trait ControllerLeadership: Send + Sync {
     fn publication_fence(&self) -> ControllerPublicationFence;
     fn lost<'a>(&'a self) -> ControllerLeadershipLostFuture<'a>;
-    fn relinquish<'a>(&'a self) -> ControllerLeadershipReleaseFuture<'a>;
+    fn relinquish<'a>(&'a mut self) -> ControllerLeadershipReleaseFuture<'a>;
 }
 
 pub type ControllerSnapshotFuture<'a> =
