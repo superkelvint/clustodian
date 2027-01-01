@@ -29,6 +29,7 @@ use zookeeper_client::{Acls, Client, CreateMode, SessionState, Stat};
 
 #[cfg(feature = "allocation-core")]
 mod allocation;
+mod participant;
 #[cfg(feature = "allocation-core")]
 pub use allocation::{ZookeeperAllocationAuthority, ZookeeperAllocationFence};
 
