@@ -122,7 +122,7 @@ impl PortableParticipantRuntime {
     {
         tokio::pin!(shutdown);
         loop {
-            let session = loop {
+            let session = 'registration: loop {
                 tokio::select! {
                     () = shutdown.as_mut() => return Ok(()),
                     result = self.sessions.register_instance(self.instance.clone(), self.lease_ttl) => {
@@ -131,7 +131,21 @@ impl PortableParticipantRuntime {
                             Err(super::partition::Error::Conflict) => {
                                 let current = tokio::select! {
                                     () = shutdown.as_mut() => return Ok(()),
-                                    result = self.observer.live_instances() => result.map_err(PortableParticipantError::Session)?,
+                                    result = self.observer.live_instances() => result,
+                                };
+                                let current = match current {
+                                    Ok(current) => current,
+                                    Err(super::partition::Error::Disconnected
+                                        | super::partition::Error::Expired
+                                        | super::partition::Error::Unavailable
+                                        | super::partition::Error::UnknownCompletion) => {
+                                            tokio::select! {
+                                                () = shutdown.as_mut() => return Ok(()),
+                                                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                            }
+                                            continue 'registration;
+                                        }
+                                    Err(error) => return Err(PortableParticipantError::Session(error)),
                                 };
                                 if !current.iter().any(|entry| entry.instance_id() == &self.instance) {
                                     return Err(PortableParticipantError::Session(super::partition::Error::Conflict));
