@@ -5,9 +5,11 @@ use super::{
     ZookeeperCoordination,
 };
 use crate::coordination::allocation::{
-    AllocationAuthority, AllocationCommitPlan, AllocationFuture, AllocationReader, AllocationState,
-    AuthorityError, Change, ChangeId, CommittedChange, Expected, Invalidation, RecordRevision,
-    Resolution, Scope, StoreBinding,
+    AllocationAuthority, AllocationCommitPlan, AllocationFuture, AllocationReader,
+    AllocationRuntimeAuthority, AllocationState, AssignmentProof, AuthorityError, Change,
+    ChangeId, CommittedChange, EvidenceChange, EvidenceDecision, EvidenceEnvelope, EvidenceRef,
+    Expected, Invalidation, RecordRevision, Resolution, Scope, StoreBinding,
+    TrustedEvidenceVerifier,
 };
 use crate::coordination::partition::EpochClaim;
 use crate::model::{InstanceId, ResourceId, SessionId};
@@ -21,6 +23,13 @@ const CHANGE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 
 const OUTCOME_WINDOW: u64 = 32;
 const CONTROLLER_ASSIGNED_VALUE: &[u8] = br#""controller_assigned""#;
+
+fn evidence_expired(envelope: &EvidenceEnvelope) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis().min(u64::MAX as u128) as u64);
+    envelope.expires_at_unix_ms() <= now
+}
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 struct OutcomeWatermark {
@@ -55,6 +64,7 @@ fn claim_matches_scope(claim: &EpochClaim, scope: &Scope) -> bool {
 pub struct ZookeeperAllocationAuthority {
     coordination: Arc<ZookeeperCoordination>,
     fence: ZookeeperAllocationFence,
+    evidence_verifier: Option<Arc<dyn TrustedEvidenceVerifier>>,
 }
 
 /// A ZooKeeper controller claim that can be version-checked inside a write
@@ -232,7 +242,260 @@ impl ZookeeperAllocationAuthority {
         claim: EpochClaim,
     ) -> Result<Self, AuthorityError> {
         let fence = ZookeeperAllocationFence::new(&coordination, claim)?;
-        Ok(Self { coordination, fence })
+        Ok(Self {
+            coordination,
+            fence,
+            evidence_verifier: None,
+        })
+    }
+
+    /// Configure the framework verifier for evidence-bearing allocation changes.
+    pub fn with_evidence_verifier(
+        mut self,
+        verifier: Arc<dyn TrustedEvidenceVerifier>,
+    ) -> Result<Self, AuthorityError> {
+        if verifier.issuer().is_empty() {
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        self.evidence_verifier = Some(verifier);
+        Ok(self)
+    }
+
+    fn evidence_path(&self, scope: &Scope, record: &str) -> String {
+        format!(
+            "{}/{}/evidence/{}/{}/{}/{}/{}/{}",
+            self.coordination.root,
+            ALLOCATION_ROOT,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+            encode_segment(scope.partition().as_str()),
+            encode_segment(scope.placement_digest()),
+            encode_segment(record),
+        )
+    }
+
+    async fn persist_evidence(
+        &self,
+        scope: &Scope,
+        envelope: &EvidenceEnvelope,
+    ) -> Result<RecordRevision, AuthorityError> {
+        let path = self.evidence_path(scope, envelope.record());
+        self.coordination
+            .ensure_directory(parent_path(&path))
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?;
+        let bytes = serde_json::to_vec(envelope).map_err(|_| AuthorityError::InvalidEvidence)?;
+        if let Some((existing, stat)) = self
+            .coordination
+            .get_data_if_present(&path)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?
+        {
+            if stat.ephemeral_owner != 0 || existing != bytes {
+                return Err(AuthorityError::Conflict);
+            }
+            return (stat.version as u64)
+                .checked_add(1)
+                .map(RecordRevision::new)
+                .ok_or(AuthorityError::Unavailable);
+        }
+        let claim_checks = self.fence.check_versions(&self.coordination).await?;
+        let mut multi = self.coordination.client.new_multi_writer();
+        for (check_path, version) in claim_checks {
+            multi
+                .add_check_version(&check_path, version)
+                .map_err(|_| AuthorityError::Unavailable)?;
+        }
+        multi
+            .add_create(
+                &path,
+                &bytes,
+                &super::CreateMode::Persistent.with_acls(super::Acls::creator_all()),
+            )
+            .map_err(|_| AuthorityError::Unavailable)?;
+        match multi.commit().await {
+            Ok(_) => Ok(RecordRevision::new(1)),
+            Err(error) => match error.into() {
+                zookeeper_client::Error::NodeExists => {
+                    match self
+                        .coordination
+                        .get_data_if_present(&path)
+                        .await
+                        .map_err(|_| AuthorityError::Unavailable)?
+                    {
+                        Some((existing, stat))
+                            if stat.ephemeral_owner == 0 && existing == bytes =>
+                        {
+                            (stat.version as u64)
+                                .checked_add(1)
+                                .map(RecordRevision::new)
+                                .ok_or(AuthorityError::Unavailable)
+                        }
+                        _ => Err(AuthorityError::Conflict),
+                    }
+                }
+                _ => Err(AuthorityError::Unavailable),
+            },
+        }
+    }
+
+    /// Verify framework evidence and submit the corresponding fenced change.
+    pub async fn submit_verified(
+        &self,
+        expected: Expected,
+        requested: EvidenceChange,
+        envelope: EvidenceEnvelope,
+    ) -> Result<CommittedChange, AuthorityError> {
+        let verifier = self
+            .evidence_verifier
+            .as_ref()
+            .ok_or(AuthorityError::InvalidEvidence)?;
+        if envelope.issuer() != verifier.issuer() {
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        let claims = verifier.verify(&envelope).await?;
+        let (allocation, decision) = match &requested {
+            EvidenceChange::Bootstrap(binding) => {
+                (binding.allocation.clone(), EvidenceDecision::FreshEmptyStore)
+            }
+            EvidenceChange::Admit(allocation) => {
+                (allocation.clone(), EvidenceDecision::CatchUpComplete)
+            }
+            EvidenceChange::Exclude { .. } => {
+                (claims.allocation.clone(), EvidenceDecision::ExclusionApproved)
+            }
+            EvidenceChange::Assign { allocation, .. } => {
+                (allocation.clone(), EvidenceDecision::AssignmentSafe)
+            }
+            EvidenceChange::RevisePreparing { .. } => {
+                (claims.allocation.clone(), EvidenceDecision::AssignmentSafe)
+            }
+            EvidenceChange::Activate(allocation) => {
+                (allocation.clone(), EvidenceDecision::TermInstalled)
+            }
+        };
+        let previous_protected = claims.previous_protected.clone();
+        let resulting_protected = match &requested {
+            EvidenceChange::Bootstrap(binding) => {
+                std::collections::BTreeSet::from([binding.allocation.clone()])
+            }
+            EvidenceChange::Admit(allocation) => {
+                let mut protected = previous_protected.clone();
+                protected.insert(allocation.clone());
+                protected
+            }
+            EvidenceChange::Exclude { remove } => {
+                if remove.is_empty()
+                    || remove.contains(&claims.allocation)
+                    || !remove.is_subset(&previous_protected)
+                    || remove.len() >= previous_protected.len()
+                {
+                    return Err(AuthorityError::InvalidTransition(String::from(
+                        "exclusion must retain a nonempty protected set and preserve its owner",
+                    )));
+                }
+                previous_protected.difference(remove).cloned().collect()
+            }
+            EvidenceChange::Assign { retained, .. }
+            | EvidenceChange::RevisePreparing { retained } => retained.clone(),
+            EvidenceChange::Activate(_) => previous_protected.clone(),
+        };
+        if claims.scope != expected.scope
+            || claims.revision != expected.revision
+            || claims.term != expected.term
+            || claims.generation != expected.generation
+            || claims.allocation != allocation
+            || claims.round.is_empty()
+            || claims.decision != decision
+            || claims.previous_protected != previous_protected
+            || claims.resulting_protected != resulting_protected
+        {
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        if (decision == EvidenceDecision::CatchUpComplete)
+            != (claims.approver.is_some() && claims.approver_session.is_some())
+            || claims.approver.is_some() != claims.approver_session.is_some()
+        {
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        if let EvidenceChange::Bootstrap(binding) = &requested {
+            if claims.store_uuid != binding.store_uuid || claims.session != binding.session {
+                return Err(AuthorityError::InvalidEvidence);
+            }
+        }
+        let expired = evidence_expired(&envelope);
+        if expired {
+            let path = self.evidence_path(&expected.scope, envelope.record());
+            let existing = self
+                .coordination
+                .get_data_if_present(&path)
+                .await
+                .map_err(|_| AuthorityError::Unavailable)?;
+            let bytes = serde_json::to_vec(&envelope)
+                .map_err(|_| AuthorityError::InvalidEvidence)?;
+            if !existing.is_some_and(|(stored, stat)| {
+                stat.ephemeral_owner == 0 && stored == bytes
+            }) {
+                return Err(AuthorityError::InvalidEvidence);
+            }
+        }
+        let record_revision = self.persist_evidence(&expected.scope, &envelope).await?;
+        let evidence = EvidenceRef::verified(
+            claims.scope,
+            claims.revision,
+            claims.term,
+            claims.generation,
+            claims.allocation.clone(),
+            claims.store_uuid,
+            claims.session,
+            claims.round,
+            claims.decision,
+            claims.previous_protected,
+            claims.resulting_protected,
+            claims.approver.clone(),
+            claims.approver_session,
+            envelope.record().to_owned(),
+            record_revision,
+        )
+        .map_err(|_| AuthorityError::InvalidEvidence)?;
+        let change = match requested {
+            EvidenceChange::Bootstrap(binding) => Change::Bootstrap { binding, evidence },
+            EvidenceChange::Exclude { remove } => Change::Exclude {
+                requester: claims.allocation.clone(),
+                session: claims.session,
+                remove,
+                evidence,
+            },
+            EvidenceChange::Admit(allocation) => Change::Admit { allocation, evidence },
+            EvidenceChange::Assign {
+                allocation,
+                retained,
+            } => Change::Assign {
+                allocation,
+                proof: AssignmentProof::verified(retained, evidence),
+            },
+            EvidenceChange::RevisePreparing { retained } => {
+                Change::RevisePreparing { retained, evidence }
+            }
+            EvidenceChange::Activate(allocation) => Change::Activate { allocation, evidence },
+        };
+        if expired {
+            if let Resolution::Applied(receipt) = self
+                .coordination
+                .resolve(&expected.scope, &expected.change)
+                .await?
+            {
+                let digest = Self::request_digest(&expected, &change)?;
+                return if receipt.request_digest == digest {
+                    Ok(receipt)
+                } else {
+                    Err(AuthorityError::Conflict)
+                };
+            }
+            return Err(AuthorityError::InvalidEvidence);
+        }
+        AllocationAuthority::submit(self, expected, change).await
     }
 
     /// Check the exact participant session named by a stored allocation.
@@ -396,6 +659,23 @@ impl ZookeeperAllocationAuthority {
         Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
     }
 
+    fn change_evidence(change: &Change) -> Option<&EvidenceRef> {
+        match change {
+            Change::Bootstrap { evidence, .. }
+            | Change::Exclude { evidence, .. }
+            | Change::Admit { evidence, .. }
+            | Change::Activate { evidence, .. }
+            | Change::RevisePreparing { evidence, .. } => Some(evidence),
+            Change::Assign { proof, .. } => Some(proof.evidence()),
+            Change::AddRecovering(_)
+            | Change::AllocateRecovering { .. }
+            | Change::BeginRecovery(_)
+            | Change::Rebind(_)
+            | Change::MarkUnavailable { .. }
+            | Change::Retire(_) => None,
+        }
+    }
+
     async fn session_fences(
         &self,
         state: &AllocationState,
@@ -423,13 +703,74 @@ impl ZookeeperAllocationAuthority {
                     .ok_or(AuthorityError::StaleExpected)?;
                 bindings.push((binding.node.clone(), *session, true));
             }
+            Change::Bootstrap { binding, evidence } => {
+                if binding.session != evidence.session()
+                    || &binding.allocation != evidence.allocation()
+                {
+                    return Err(AuthorityError::InvalidEvidence);
+                }
+                bindings.push((binding.node.clone(), binding.session, false));
+            }
+            Change::Exclude {
+                requester,
+                session,
+                evidence,
+                ..
+            } => {
+                let binding = state
+                    .copies
+                    .get(requester)
+                    .ok_or(AuthorityError::StaleExpected)?;
+                if binding.session != *session
+                    || evidence.session() != *session
+                    || evidence.allocation() != requester
+                {
+                    return Err(AuthorityError::StaleExpected);
+                }
+                bindings.push((binding.node.clone(), *session, false));
+            }
+            Change::Admit {
+                allocation,
+                evidence,
+            }
+            | Change::Activate {
+                allocation,
+                evidence,
+            } => {
+                let binding = state
+                    .copies
+                    .get(allocation)
+                    .ok_or(AuthorityError::StaleExpected)?;
+                if binding.session != evidence.session()
+                    || &binding.allocation != evidence.allocation()
+                {
+                    return Err(AuthorityError::StaleExpected);
+                }
+                bindings.push((binding.node.clone(), binding.session, false));
+            }
+            Change::Assign { allocation, proof } => {
+                let binding = state
+                    .copies
+                    .get(allocation)
+                    .ok_or(AuthorityError::StaleExpected)?;
+                if binding.session != proof.evidence().session()
+                    || &binding.allocation != proof.evidence().allocation()
+                {
+                    return Err(AuthorityError::StaleExpected);
+                }
+                bindings.push((binding.node.clone(), binding.session, false));
+            }
+            Change::RevisePreparing { evidence, .. } => {
+                let binding = state
+                    .copies
+                    .get(evidence.allocation())
+                    .ok_or(AuthorityError::StaleExpected)?;
+                if binding.session != evidence.session() {
+                    return Err(AuthorityError::StaleExpected);
+                }
+                bindings.push((binding.node.clone(), binding.session, false));
+            }
             Change::Retire(_) => {}
-            Change::Bootstrap { .. }
-            | Change::Exclude { .. }
-            | Change::Admit { .. }
-            | Change::Assign { .. }
-            | Change::Activate { .. }
-            | Change::RevisePreparing { .. } => return Err(AuthorityError::InvalidEvidence),
         }
         bindings.sort_by(|left, right| left.0.cmp(&right.0));
         bindings.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
@@ -844,6 +1185,29 @@ impl AllocationAuthority for ZookeeperAllocationAuthority {
                 .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
             let (live_checks, gates) = self.session_fences(&state, &change).await?;
             let claim_checks = self.fence.check_versions(&self.coordination).await?;
+            let evidence_check = if let Some(evidence) = Self::change_evidence(&change) {
+                let path = self.evidence_path(&expected.scope, evidence.record());
+                let (bytes, stat) = self
+                    .coordination
+                    .get_data_if_present(&path)
+                    .await
+                    .map_err(|_| AuthorityError::Unavailable)?
+                    .ok_or(AuthorityError::InvalidEvidence)?;
+                let stored: EvidenceEnvelope = serde_json::from_slice(&bytes)
+                    .map_err(|_| AuthorityError::Conflict)?;
+                let logical_revision = (stat.version as u64)
+                    .checked_add(1)
+                    .ok_or(AuthorityError::Conflict)?;
+                if stat.ephemeral_owner != 0
+                    || stored.record() != evidence.record()
+                    || logical_revision != evidence.record_revision().value()
+                {
+                    return Err(AuthorityError::Conflict);
+                }
+                Some((path, stat.version))
+            } else {
+                None
+            };
 
             let mut deletions = Vec::new();
             if next_watermark.retired_through > old_watermark.retired_through {
@@ -873,6 +1237,11 @@ impl AllocationAuthority for ZookeeperAllocationAuthority {
 
             let mut multi = self.coordination.client.new_multi_writer();
             for (path, version) in claim_checks.iter().chain(live_checks.iter()) {
+                multi
+                    .add_check_version(path, *version)
+                    .map_err(|_| AuthorityError::Unavailable)?;
+            }
+            if let Some((path, version)) = &evidence_check {
                 multi
                     .add_check_version(path, *version)
                     .map_err(|_| AuthorityError::Unavailable)?;
@@ -964,5 +1333,35 @@ impl AllocationAuthority for ZookeeperAllocationAuthority {
                 }
             }
         })
+    }
+}
+
+impl AllocationRuntimeAuthority for ZookeeperAllocationAuthority {
+    fn submit_verified<'a>(
+        &'a self,
+        expected: Expected,
+        change: EvidenceChange,
+        envelope: EvidenceEnvelope,
+    ) -> AllocationFuture<'a, CommittedChange> {
+        Box::pin(async move {
+            ZookeeperAllocationAuthority::submit_verified(self, expected, change, envelope).await
+        })
+    }
+
+    fn is_live<'a>(&'a self, binding: &'a StoreBinding) -> AllocationFuture<'a, bool> {
+        Box::pin(async move { ZookeeperAllocationAuthority::is_live(self, binding).await })
+    }
+
+    fn next_reconciliation<'a>(
+        &'a self,
+        state: &'a AllocationState,
+    ) -> AllocationFuture<'a, Expected> {
+        Box::pin(async move {
+            ZookeeperAllocationAuthority::next_reconciliation(self, state).await
+        })
+    }
+
+    fn verifier(&self) -> Option<&dyn TrustedEvidenceVerifier> {
+        self.evidence_verifier.as_deref()
     }
 }
