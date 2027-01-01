@@ -762,6 +762,13 @@ impl crate::coordination::portable::ClusterPorts for Cluster {
         self.portable.controller_outputs()
     }
 
+    fn acquire_controller_leadership<'a>(
+        &'a self,
+        config: crate::coordination::portable::PortableControllerElectionConfig,
+    ) -> crate::coordination::portable::ControllerLeadershipAcquireFuture<'a> {
+        Box::pin(self.portable.acquire_controller_leadership(config))
+    }
+
     fn participant_runtime(
         &self,
         instance: InstanceId,
