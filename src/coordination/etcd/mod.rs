@@ -2,6 +2,8 @@
 
 #[cfg(feature = "controller-assigned")]
 mod allocation;
+#[cfg(feature = "allocation-core")]
+mod allocation_reader;
 mod metadata;
 mod descriptor;
 mod partition;
