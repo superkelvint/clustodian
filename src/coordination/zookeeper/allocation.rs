@@ -226,6 +226,72 @@ impl ZookeeperAllocationAuthority {
         Ok(Self { coordination, fence })
     }
 
+    /// Check the exact participant session named by a stored allocation.
+    pub async fn is_live(&self, binding: &StoreBinding) -> Result<bool, AuthorityError> {
+        let (gate, _) = super::ensure_participant_gate(
+            &self.coordination,
+            binding.node.as_str(),
+        )
+        .await
+        .map_err(|_| AuthorityError::Unavailable)?;
+        if gate.as_slice() != super::PARTICIPANT_GATE_ENABLED {
+            return Ok(false);
+        }
+        let path = super::participant_session_path(&self.coordination, &binding.node);
+        let expected = binding.session.wire_value().to_string();
+        Ok(self
+            .coordination
+            .get_data_if_present(&path)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?
+            .is_some_and(|(value, stat)| {
+                stat.ephemeral_owner != 0
+                    && value.as_slice() == expected.as_bytes()
+            }))
+    }
+
+    /// Allocate the next durable reconciliation request for an observed state.
+    pub async fn next_reconciliation(
+        &self,
+        state: &AllocationState,
+    ) -> Result<Expected, AuthorityError> {
+        if state.scope.cluster_incarnation()
+            != self.fence.claim().scope().cluster_incarnation()
+        {
+            return Err(AuthorityError::StaleExpected);
+        }
+        let issuer = "clustodian-reconciler";
+        let watermark_path = self
+            .coordination
+            .allocation_watermark_path(&state.scope, issuer);
+        let watermark = self
+            .coordination
+            .get_data_if_present(&watermark_path)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?
+            .map(|(bytes, stat)| {
+                if stat.ephemeral_owner != 0 {
+                    return Err(AuthorityError::Conflict);
+                }
+                serde_json::from_slice::<OutcomeWatermark>(&bytes)
+                    .map_err(|_| AuthorityError::Conflict)
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let counter = watermark
+            .highest
+            .checked_add(1)
+            .ok_or(AuthorityError::Unavailable)?;
+        Ok(Expected {
+            scope: state.scope.clone(),
+            revision: state.revision,
+            term: state.term,
+            generation: state.generation,
+            change: ChangeId::sequenced(issuer, counter, state.revision.value().to_string())
+                .map_err(|_| AuthorityError::InvalidChangeId)?,
+        })
+    }
+
     /// Permanently transfer one configured ZooKeeper resource to allocation
     /// authority. The configuration version is checked and advanced in the
     /// same transaction as the controller marker so stale planner writes fail.
