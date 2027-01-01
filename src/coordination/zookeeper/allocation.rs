@@ -1,22 +1,50 @@
-//! Read-only ZooKeeper adapter for provider-neutral allocation state.
+//! ZooKeeper adapters for provider-neutral allocation state and commits.
 
 use super::{
     encode_segment, ClaimWitness, EpochRecord, GuardRecord, RegistrationRecord, WitnessRecord,
     ZookeeperCoordination,
 };
 use crate::coordination::allocation::{
-    AllocationFuture, AllocationReader, AllocationState, AuthorityError, ChangeId, CommittedChange,
-    Invalidation, RecordRevision, Resolution, Scope,
+    AllocationAuthority, AllocationCommitPlan, AllocationFuture, AllocationReader, AllocationState,
+    AuthorityError, Change, ChangeId, CommittedChange, Expected, Invalidation, RecordRevision,
+    Resolution, Scope, StoreBinding,
 };
-use serde::Deserialize;
 use crate::coordination::partition::EpochClaim;
+use crate::model::{InstanceId, SessionId};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use super::Stat;
 
 const ALLOCATION_ROOT: &str = "allocation-v1";
 const CHANGE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
-#[derive(Default, Deserialize)]
+const OUTCOME_WINDOW: u64 = 32;
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
 struct OutcomeWatermark {
+    highest: u64,
     retired_through: u64,
+    #[serde(default)]
+    window: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ZooKeeperReceipt {
+    receipt: CommittedChange,
+    state_revision: u64,
+}
+
+fn parent_path(path: &str) -> &str {
+    path.rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or(path)
+}
+
+/// ZooKeeper allocation authority fenced by one participant-election claim.
+pub struct ZookeeperAllocationAuthority {
+    coordination: Arc<ZookeeperCoordination>,
+    fence: ZookeeperAllocationFence,
 }
 
 /// A ZooKeeper controller claim that can be version-checked inside a write
@@ -104,7 +132,8 @@ impl ZookeeperAllocationFence {
             .candidate_path
             .as_deref()
             .ok_or(AuthorityError::StaleExpected)?;
-        if epoch.epoch != self.claim.epoch
+        if epoch_stat.ephemeral_owner != 0
+            || epoch.epoch != self.claim.epoch
             || epoch.owner.as_deref() != Some(self.claim.process.as_str())
             || epoch.session_identity.as_deref() != Some(session)
             || epoch.connection_generation != self.claim.session_generation
@@ -185,7 +214,121 @@ impl ZookeeperAllocationFence {
     }
 }
 
+impl ZookeeperAllocationAuthority {
+    /// Construct an allocation writer from a current controller claim owned by
+    /// the ZooKeeper client session in `coordination`.
+    pub fn new(
+        coordination: Arc<ZookeeperCoordination>,
+        claim: EpochClaim,
+    ) -> Result<Self, AuthorityError> {
+        let fence = ZookeeperAllocationFence::new(&coordination, claim)?;
+        Ok(Self { coordination, fence })
+    }
+
+    fn request_digest(
+        expected: &Expected,
+        change: &Change,
+    ) -> Result<String, AuthorityError> {
+        let bytes = serde_json::to_vec(&(expected, change))
+            .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+        Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
+    }
+
+    async fn session_fences(
+        &self,
+        state: &AllocationState,
+        change: &Change,
+    ) -> Result<(Vec<(String, i32)>, Vec<(String, Stat)>), AuthorityError> {
+        let mut bindings = Vec::<(InstanceId, SessionId, bool)>::new();
+        match change {
+            Change::AddRecovering(binding) | Change::Rebind(binding) => {
+                bindings.push((binding.node.clone(), binding.session, false));
+            }
+            Change::AllocateRecovering { node, session, .. } => {
+                bindings.push((node.clone(), *session, false));
+            }
+            Change::BeginRecovery(allocation) => {
+                let binding = state
+                    .copies
+                    .get(allocation)
+                    .ok_or(AuthorityError::StaleExpected)?;
+                bindings.push((binding.node.clone(), binding.session, false));
+            }
+            Change::MarkUnavailable { owner, session } => {
+                let binding = state
+                    .copies
+                    .get(owner)
+                    .ok_or(AuthorityError::StaleExpected)?;
+                bindings.push((binding.node.clone(), *session, true));
+            }
+            Change::Retire(_) => {}
+            Change::Bootstrap { .. }
+            | Change::Exclude { .. }
+            | Change::Admit { .. }
+            | Change::Assign { .. }
+            | Change::Activate { .. }
+            | Change::RevisePreparing { .. } => return Err(AuthorityError::InvalidEvidence),
+        }
+        bindings.sort_by(|left, right| left.0.cmp(&right.0));
+        bindings.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
+        let mut checks = Vec::new();
+        let mut gates = Vec::new();
+        for (instance, expected_session, must_be_lost) in bindings {
+            let gate_path = self
+                .coordination
+                .participant_gate_path(instance.as_str());
+            let (gate_value, gate_stat) = super::ensure_participant_gate(
+                &self.coordination,
+                instance.as_str(),
+            )
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?;
+            if gate_value.as_slice() != super::PARTICIPANT_GATE_ENABLED {
+                return Err(AuthorityError::Conflict);
+            }
+            gates.push((gate_path, gate_stat));
+            let live_path = super::participant_session_path(&self.coordination, &instance);
+            let current = self
+                .coordination
+                .get_data_if_present(&live_path)
+                .await
+                .map_err(|_| AuthorityError::Unavailable)?;
+            let expected_value = expected_session.wire_value().to_string();
+            match (must_be_lost, current) {
+                (false, Some((bytes, stat)))
+                    if stat.ephemeral_owner != 0
+                        && bytes.as_slice() == expected_value.as_bytes() =>
+                {
+                    checks.push((live_path, stat.version));
+                }
+                (true, Some((bytes, stat))) if stat.ephemeral_owner != 0 => {
+                    if bytes.as_slice() == expected_value.as_bytes() {
+                        return Err(AuthorityError::StaleExpected);
+                    }
+                    checks.push((live_path, stat.version));
+                }
+                (true, None) => {}
+                _ => return Err(AuthorityError::StaleExpected),
+            }
+        }
+        Ok((checks, gates))
+    }
+}
+
 impl ZookeeperCoordination {
+    fn allocation_guard_path(&self, scope: &Scope) -> String {
+        format!(
+            "{}/{}/guards/{}/{}/{}/{}/{}",
+            self.root,
+            ALLOCATION_ROOT,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+            encode_segment(scope.partition().as_str()),
+            encode_segment(scope.placement_digest()),
+        )
+    }
+
     fn allocation_state_path(&self, scope: &Scope) -> String {
         format!(
             "{}/{}/{}/{}/{}/{}/{}",
@@ -216,6 +359,20 @@ impl ZookeeperCoordination {
         }
     }
 
+    fn allocation_issuer_outcomes_path(&self, scope: &Scope, issuer: &str) -> String {
+        format!(
+            "{}/{}/outcomes/{}/{}/{}/{}/{}/{}",
+            self.root,
+            ALLOCATION_ROOT,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+            encode_segment(scope.partition().as_str()),
+            encode_segment(scope.placement_digest()),
+            encode_segment(issuer),
+        )
+    }
+
     fn allocation_watermark_path(&self, scope: &Scope, issuer: &str) -> String {
         format!(
             "{}/{}/watermarks/{}/{}/{}/{}/{}/{}",
@@ -237,11 +394,20 @@ impl ZookeeperCoordination {
         self.check_connected()
             .map_err(|_| AuthorityError::Unavailable)?;
         let path = self.allocation_state_path(scope);
+        let guard_path = self.allocation_guard_path(scope);
         let Some((bytes, stat)) = self
             .get_data_if_present(&path)
             .await
             .map_err(|_| AuthorityError::Unavailable)?
         else {
+            if self
+                .get_data_if_present(&guard_path)
+                .await
+                .map_err(|_| AuthorityError::Unavailable)?
+                .is_some()
+            {
+                return Err(AuthorityError::Conflict);
+            }
             return Ok(AllocationState::unassigned(scope.clone()));
         };
         if stat.ephemeral_owner != 0 || stat.version < 0 {
@@ -250,6 +416,16 @@ impl ZookeeperCoordination {
         let mut state: AllocationState = serde_json::from_slice(&bytes)
             .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
         if &state.scope != scope {
+            return Err(AuthorityError::Conflict);
+        }
+        let Some((guard, guard_stat)) = self
+            .get_data_if_present(&guard_path)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?
+        else {
+            return Err(AuthorityError::Conflict);
+        };
+        if guard_stat.ephemeral_owner != 0 || guard != serde_json::to_vec(scope).map_err(|_| AuthorityError::Conflict)? {
             return Err(AuthorityError::Conflict);
         }
         let revision = (stat.version as u64)
@@ -280,17 +456,16 @@ impl AllocationReader for ZookeeperCoordination {
                 if stat.ephemeral_owner != 0 {
                     return Err(AuthorityError::Conflict);
                 }
-                let mut receipt: CommittedChange = serde_json::from_slice(&bytes)
+                let mut stored: ZooKeeperReceipt = serde_json::from_slice(&bytes)
                     .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
-                if receipt.scope != *scope || receipt.change != *change {
+                if stored.receipt.scope != *scope || stored.receipt.change != *change {
                     return Err(AuthorityError::Conflict);
                 }
-                receipt.revision = RecordRevision::new(
-                    (stat.version as u64)
-                        .checked_add(1)
-                        .ok_or(AuthorityError::Unavailable)?,
-                );
-                return Ok(Resolution::Applied(receipt));
+                if stat.version < 0 {
+                    return Err(AuthorityError::Conflict);
+                }
+                stored.receipt.revision = RecordRevision::new(stored.state_revision);
+                return Ok(Resolution::Applied(stored.receipt));
             }
             if let Some((issuer, counter)) = change.sequence() {
                 if let Some((bytes, stat)) = self
@@ -322,6 +497,267 @@ impl AllocationReader for ZookeeperCoordination {
                     });
                 }
                 tokio::time::sleep(CHANGE_POLL_INTERVAL).await;
+            }
+        })
+    }
+}
+
+impl AllocationReader for ZookeeperAllocationAuthority {
+    fn read<'a>(&'a self, scope: &'a Scope) -> AllocationFuture<'a, AllocationState> {
+        self.coordination.as_ref().read(scope)
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        scope: &'a Scope,
+        change: &'a ChangeId,
+    ) -> AllocationFuture<'a, Resolution> {
+        self.coordination.as_ref().resolve(scope, change)
+    }
+
+    fn changed<'a>(&'a self, seen: &'a AllocationState) -> AllocationFuture<'a, Invalidation> {
+        self.coordination.as_ref().changed(seen)
+    }
+}
+
+impl AllocationAuthority for ZookeeperAllocationAuthority {
+    fn submit<'a>(
+        &'a self,
+        expected: Expected,
+        change: Change,
+    ) -> AllocationFuture<'a, CommittedChange> {
+        Box::pin(async move {
+            if self.fence.claim().scope().cluster_incarnation()
+                != expected.scope.cluster_incarnation()
+            {
+                return Err(AuthorityError::StaleExpected);
+            }
+            let (issuer, counter) = expected
+                .change
+                .sequence()
+                .ok_or(AuthorityError::InvalidChangeId)?;
+            let digest_bytes = serde_json::to_vec(&(&expected, &change))
+                .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+            let request_digest = format!("sha256:{:x}", Sha256::digest(digest_bytes));
+            if let Resolution::Applied(receipt) = self
+                .coordination
+                .resolve(&expected.scope, &expected.change)
+                .await?
+            {
+                return if receipt.request_digest == request_digest {
+                    Ok(receipt)
+                } else {
+                    Err(AuthorityError::Conflict)
+                };
+            }
+
+            let state_path = self.coordination.allocation_state_path(&expected.scope);
+            let guard_path = self.coordination.allocation_guard_path(&expected.scope);
+            let outcome_path = self
+                .coordination
+                .allocation_outcome_path(&expected.scope, &expected.change);
+            let watermark_path = self
+                .coordination
+                .allocation_watermark_path(&expected.scope, issuer);
+            let issuer_outcomes_path = self
+                .coordination
+                .allocation_issuer_outcomes_path(&expected.scope, issuer);
+            for path in [
+                parent_path(&state_path),
+                parent_path(&guard_path),
+                parent_path(&outcome_path),
+                parent_path(&watermark_path),
+                issuer_outcomes_path.as_str(),
+            ] {
+                self.coordination
+                    .ensure_directory(path)
+                    .await
+                    .map_err(|_| AuthorityError::Unavailable)?;
+            }
+
+            let state = self.coordination.read_allocation_state(&expected.scope).await?;
+            let state_entry = self
+                .coordination
+                .get_data_if_present(&state_path)
+                .await
+                .map_err(|_| AuthorityError::Unavailable)?;
+            let guard_entry = self
+                .coordination
+                .get_data_if_present(&guard_path)
+                .await
+                .map_err(|_| AuthorityError::Unavailable)?;
+            if state_entry.is_some() != guard_entry.is_some() {
+                return Err(AuthorityError::Conflict);
+            }
+            let guard_value = serde_json::to_vec(&expected.scope)
+                .map_err(|_| AuthorityError::Conflict)?;
+            if guard_entry.as_ref().is_some_and(|(value, stat)| {
+                stat.ephemeral_owner != 0 || value != &guard_value
+            }) {
+                return Err(AuthorityError::Conflict);
+            }
+
+            let watermark_entry = self
+                .coordination
+                .get_data_if_present(&watermark_path)
+                .await
+                .map_err(|_| AuthorityError::Unavailable)?;
+            let old_watermark = match &watermark_entry {
+                Some((bytes, stat)) if stat.ephemeral_owner == 0 => {
+                    serde_json::from_slice::<OutcomeWatermark>(bytes)
+                        .map_err(|_| AuthorityError::Conflict)?
+                }
+                Some(_) => return Err(AuthorityError::Conflict),
+                None => OutcomeWatermark::default(),
+            };
+            if old_watermark.window != 0 && old_watermark.window != OUTCOME_WINDOW {
+                return Err(AuthorityError::Conflict);
+            }
+            if counter <= old_watermark.retired_through || counter <= old_watermark.highest {
+                return Err(AuthorityError::ExpiredReplay);
+            }
+            if counter > old_watermark.highest.saturating_add(OUTCOME_WINDOW) {
+                return Err(AuthorityError::ChangeWindowExceeded);
+            }
+            let next_watermark = OutcomeWatermark {
+                highest: counter,
+                retired_through: counter.saturating_sub(OUTCOME_WINDOW),
+                window: OUTCOME_WINDOW,
+            };
+            let plan = AllocationCommitPlan::prepare(
+                &state,
+                &expected,
+                &change,
+                request_digest.clone(),
+            )?;
+            let state_revision = state
+                .revision
+                .value()
+                .checked_add(1)
+                .ok_or(AuthorityError::Unavailable)?;
+            let state_bytes = serde_json::to_vec(&plan.next)
+                .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+            let receipt_bytes = serde_json::to_vec(&ZooKeeperReceipt {
+                receipt: plan.receipt.clone(),
+                state_revision,
+            })
+            .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+            let watermark_bytes = serde_json::to_vec(&next_watermark)
+                .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
+            let (live_checks, gates) = self.session_fences(&state, &change).await?;
+            let claim_checks = self.fence.check_versions(&self.coordination).await?;
+
+            let mut deletions = Vec::new();
+            if next_watermark.retired_through > old_watermark.retired_through {
+                for child in self
+                    .coordination
+                    .client
+                    .list_children(&issuer_outcomes_path)
+                    .await
+                    .map_err(|_| AuthorityError::Unavailable)?
+                {
+                    let Ok(sequence) = child.parse::<u64>() else {
+                        return Err(AuthorityError::Conflict);
+                    };
+                    if sequence <= next_watermark.retired_through {
+                        let path = format!("{issuer_outcomes_path}/{child}");
+                        if let Some((_, stat)) = self
+                            .coordination
+                            .get_data_if_present(&path)
+                            .await
+                            .map_err(|_| AuthorityError::Unavailable)?
+                        {
+                            deletions.push((path, stat.version));
+                        }
+                    }
+                }
+            }
+
+            let mut multi = self.coordination.client.new_multi_writer();
+            for (path, version) in claim_checks.iter().chain(live_checks.iter()) {
+                multi
+                    .add_check_version(path, *version)
+                    .map_err(|_| AuthorityError::Unavailable)?;
+            }
+            match &state_entry {
+                Some((_, stat)) => multi
+                    .add_set_data(&state_path, &state_bytes, Some(stat.version))
+                    .map_err(|_| AuthorityError::Unavailable)?,
+                None => multi
+                    .add_create(
+                        &state_path,
+                        &state_bytes,
+                        &super::CreateMode::Persistent.with_acls(super::Acls::creator_all()),
+                    )
+                    .map_err(|_| AuthorityError::Unavailable)?,
+            }
+            match &guard_entry {
+                Some((_, stat)) => multi
+                    .add_check_version(&guard_path, stat.version)
+                    .map_err(|_| AuthorityError::Unavailable)?,
+                None => multi
+                    .add_create(
+                        &guard_path,
+                        &guard_value,
+                        &super::CreateMode::Persistent.with_acls(super::Acls::creator_all()),
+                    )
+                    .map_err(|_| AuthorityError::Unavailable)?,
+            }
+            multi
+                .add_create(
+                    &outcome_path,
+                    &receipt_bytes,
+                    &super::CreateMode::Persistent.with_acls(super::Acls::creator_all()),
+                )
+                .map_err(|_| AuthorityError::Unavailable)?;
+            match &watermark_entry {
+                Some((_, stat)) => multi
+                    .add_set_data(&watermark_path, &watermark_bytes, Some(stat.version))
+                    .map_err(|_| AuthorityError::Unavailable)?,
+                None => multi
+                    .add_create(
+                        &watermark_path,
+                        &watermark_bytes,
+                        &super::CreateMode::Persistent.with_acls(super::Acls::creator_all()),
+                    )
+                    .map_err(|_| AuthorityError::Unavailable)?,
+            }
+            for (path, gate) in &gates {
+                multi
+                    .add_set_data(path, super::PARTICIPANT_GATE_ENABLED, Some(gate.version))
+                    .map_err(|_| AuthorityError::Unavailable)?;
+            }
+            for (path, version) in deletions {
+                multi
+                    .add_delete(&path, Some(version))
+                    .map_err(|_| AuthorityError::Unavailable)?;
+            }
+            match multi.commit().await {
+                Ok(_) => {
+                    let mut receipt = plan.receipt;
+                    receipt.revision = RecordRevision::new(state_revision);
+                    Ok(receipt)
+                }
+                Err(error) => {
+                    if let Some(Resolution::Applied(receipt)) = self
+                        .coordination
+                        .resolve(&expected.scope, &expected.change)
+                        .await
+                        .ok()
+                    {
+                        return if receipt.request_digest == request_digest {
+                            Ok(receipt)
+                        } else {
+                            Err(AuthorityError::Conflict)
+                        };
+                    }
+                    match error.into() {
+                        zookeeper_client::Error::BadVersion
+                        | zookeeper_client::Error::NodeExists
+                        | zookeeper_client::Error::NoNode => Err(AuthorityError::StaleExpected),
+                        _ => Err(AuthorityError::UnknownCompletion),
+                    }
+                }
             }
         })
     }
