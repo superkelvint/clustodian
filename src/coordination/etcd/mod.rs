@@ -6,7 +6,7 @@ mod allocation;
 mod allocation_reader;
 mod metadata;
 mod descriptor;
-mod controller_snapshot;
+pub(crate) mod controller_snapshot;
 mod partition;
 mod participant;
 mod session;
