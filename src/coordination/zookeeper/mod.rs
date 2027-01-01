@@ -1,5 +1,5 @@
-Warning: truncated output (original token count: 31719)
-Total output lines: 3108
+Warning: truncated output (original token count: 32328)
+Total output lines: 3162
 
 //! ZooKeeper-backed participant election for partition authority.
 //!
@@ -1080,7 +1080,457 @@ impl ZookeeperCoordination {
             .map_err(map_read_error)?;
         let record: EpochRecord = decode(&data)?;
         if record.owner.as_deref() != Some(candidacy.registration.process.as_str())
-            || record.session_identity.as_deref() != Some(&candidacy.registration.…11719 tokens truncated…     if ordered
+            || record.session_identity.as_deref() != Some(&candidacy.registration.session_identity)
+            || record.connection_generation != candidacy.registration.connection_generation
+            || record.round.as_deref() != Some(round.as_str())
+            || record.candidate_path.as_deref() != Some(candidacy.candidate_path.as_str())
+        {
+            return Err(Error::Conflict);
+        }
+        let witness_path = record.claim_witness.ok_or(Error::Conflict)?;
+        let (witness_data, witness_stat) = self
+            .client
+            .get_data(&witness_path)
+            .await
+            .map_err(map_read_error)?;
+        let witness: ClaimWitness = decode(&witness_data)?;
+        if witness_stat.ephemeral_owner != self.client.session_id().0
+            || witness.epoch != record.epoch
+            || witness.process != candidacy.registration.process.as_str()
+            || witness.candidate_path != candidacy.candidate_path
+            || witness.session_identity != candidacy.registration.session_identity
+            || witness.connection_generation != self.check_connected()?
+            || witness.round != round.as_str()
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(EpochClaim::observed(
+            seen.scope.clone(),
+            record.epoch,
+            candidacy.registration.process.clone(),
+            candidacy.registration.session_identity.clone(),
+            candidacy.registration.connection_generation,
+            round.clone(),
+            witness_path,
+        ))
+    }
+
+    fn bump_invalidation(&self) -> Result<u64, Error> {
+        increment_atomic(&self.invalidation_generation)
+    }
+
+    /// Permanently deactivate one scoped authority incarnation.
+    ///
+    /// The guard lives outside the election parent and is never deleted or
+    /// reactivated. Deleting the descriptor or election tree cannot mint a new
+    /// guard for the same scope while this marker remains.
+    pub async fn tombstone_scope(&self, scope: &Scope) -> Result<(), Error> {
+        let paths = self.scope_paths(scope);
+        let (data, stat) = self
+            .client
+            .get_data(&paths.guard)
+            .await
+            .map_err(map_read_error)?;
+        let mut guard: GuardRecord = decode(&data)?;
+        if stat.ephemeral_owner != 0 || guard.configuration_digest != scope.configuration_digest() {
+            return Err(Error::UnsupportedConfiguration);
+        }
+        if !guard.active {
+            return Ok(());
+        }
+        guard.active = false;
+        guard.generation = guard.generation.checked_add(1).ok_or(Error::Unavailable)?;
+        let next = encode(&guard)?;
+        let mut multi = self.client.new_multi_writer();
+        multi
+            .add_check_version(&paths.guard, stat.version)
+            .map_err(map_write_error)?;
+        multi
+            .add_set_data(&paths.guard, &next, Some(stat.version))
+            .map_err(map_write_error)?;
+        match multi.commit().await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let (observed, observed_stat) = self
+                    .client
+                    .get_data(&paths.guard)
+                    .await
+                    .map_err(map_read_error)?;
+                let observed: GuardRecord = decode(&observed)?;
+                if observed_stat.ephemeral_owner == 0
+                    && !observed.active
+                    && observed.generation == guard.generation
+                {
+                    Ok(())
+                } else {
+                    Err(map_write_error(error.into()))
+                }
+            }
+        }
+    }
+}
+
+impl AdminStore for ZookeeperCoordination {
+    fn ensure_cluster<'a>(&'a self, cluster: String) -> AdminFuture<'a> {
+        Box::pin(async move {
+            if cluster.trim().is_empty() || cluster.as_bytes().contains(&0) {
+                return Err(AdminError::InvalidIdentity);
+            }
+            let base = format!("{}/admin-v1", self.root);
+            self.ensure_directory(&base)
+                .await
+                .map_err(admin_store_error)?;
+            let path = format!("{base}/cluster");
+            match self.get_data_if_present(&path).await.map_err(admin_store_error)? {
+                Some((value, _)) if value == cluster.as_bytes() => Ok(()),
+                Some(_) => Err(AdminError::Conflict),
+                None => {
+                    if cas_admin_value(self, "cluster", None, cluster.as_bytes()).await? {
+                        Ok(())
+                    } else if get_admin_value(self, "cluster").await?.as_deref()
+                        == Some(cluster.as_bytes())
+                    {
+                        Ok(())
+                    } else {
+                        Err(AdminError::Conflict)
+                    }
+                }
+            }
+        })
+    }
+
+    fn put_instance<'a>(&'a self, spec: super::admin::InstanceSpec) -> AdminFuture<'a> {
+        Box::pin(async move {
+            let record = instance_record(spec)?;
+            let key = "instance-configs";
+            for _ in 0..ADMIN_CAS_RETRIES {
+                let gate = ensure_participant_gate(self, &record.name)
+                    .await
+                    .map_err(admin_store_error)?;
+                let current = get_admin_entry(self, key).await?;
+                let mut records: Vec<InstanceRecord> = decode_admin_records(current.as_ref().map(|(bytes, _)| bytes.as_slice()))?;
+                records.retain(|existing| existing.name != record.name);
+                records.push(record.clone());
+                records.sort_by(|left, right| left.name.cmp(&right.name));
+                let mut previous: Vec<InstanceRecord> = decode_admin_records(current.as_ref().map(|(bytes, _)| bytes.as_slice()))?;
+                previous.sort_by(|left, right| left.name.cmp(&right.name));
+                if records == previous && gate.0.as_slice() == PARTICIPANT_GATE_ENABLED {
+                    return Ok(());
+                }
+                if cas_instance_configuration(
+                    self,
+                    &record.name,
+                    current,
+                    gate,
+                    &records,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+            }
+            Err(AdminError::Conflict)
+        })
+    }
+
+    fn remove_instance<'a>(&'a self, instance_id: String) -> AdminFuture<'a> {
+        Box::pin(async move {
+            let instance_id = crate::model::InstanceId::new(instance_id)
+                .map_err(|_| AdminError::InvalidIdentity)?;
+            let key = "instance-configs";
+            for _ in 0..ADMIN_CAS_RETRIES {
+                let gate = ensure_participant_gate(self, instance_id.as_str())
+                    .await
+                    .map_err(admin_store_error)?;
+                let current = get_admin_entry(self, key).await?;
+                let mut records: Vec<InstanceRecord> = decode_admin_records(
+                    current.as_ref().map(|(bytes, _)| bytes.as_slice()),
+                )?;
+                if !records.iter().any(|record| record.name == instance_id.as_str()) {
+                    return Ok(());
+                }
+                let live_path = participant_session_path(self, &instance_id);
+                if self
+                    .get_data_if_present(&live_path)
+                    .await
+                    .map_err(admin_store_error)?
+                    .is_some_and(|(_, stat)| stat.ephemeral_owner != 0)
+                {
+                    return Err(AdminError::InstanceStillLive);
+                }
+                records.retain(|record| record.name != instance_id.as_str());
+                if cas_instance_configuration(
+                    self,
+                    instance_id.as_str(),
+                    current,
+                    gate,
+                    &records,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+            }
+            Err(AdminError::Conflict)
+        })
+    }
+
+    fn put_resource<'a>(&'a self, spec: super::admin::ResourceSpec) -> AdminFuture<'a> {
+        Box::pin(async move {
+            let record = resource_record(spec)?;
+            let value = serde_json::to_vec(&record).map_err(|_| AdminError::InvalidValue)?;
+            let key = format!("resources/{}", encode_segment(&record.name));
+            let path = admin_path(self, &key);
+            let authority_path = admin_path(
+                self,
+                &format!("controller/resource-authority/{}", record.name),
+            );
+            self.ensure_directory(path.rsplit_once('/').expect("resource path has parent").0)
+                .await
+                .map_err(admin_store_error)?;
+            for _ in 0..ADMIN_CAS_RETRIES {
+                if self
+                    .get_data_if_present(&authority_path)
+                    .await
+                    .map_err(admin_store_error)?
+                    .is_some()
+                {
+                    return Err(AdminError::Conflict);
+                }
+                let current = self.get_data_if_present(&path).await.map_err(admin_store_error)?;
+                if current.as_ref().is_some_and(|(existing, _)| existing == &value) {
+                    return Ok(());
+                }
+                let mut multi = self.client.new_multi_writer();
+                match current {
+                    Some((_, stat)) => multi
+                        .add_set_data(&path, &value, Some(stat.version))
+                        .map_err(|_| AdminError::Unavailable)?,
+                    None => multi
+                        .add_create(
+                            &path,
+                            &value,
+                            &CreateMode::Persistent.with_acls(Acls::creator_all()),
+                        )
+                        .map_err(|_| AdminError::Unavailable)?,
+                }
+                match multi.commit().await {
+                    Ok(_) => return Ok(()),
+              …7328 tokens truncated…ven if
+                    // their session-owned ephemeral witnesses still exist.
+                    continue;
+                }
+                ordered.push((
+                    sequence,
+                    Candidate {
+                        process: ProcessId::new(record.process).map_err(|_| Error::Conflict)?,
+                        join_id: JoinId::new(record.join_id).map_err(|_| Error::Conflict)?,
+                        candidate_path: path,
+                    },
+                ));
+            }
+            ordered.sort_by_key(|(sequence, _)| *sequence);
+            if ordered.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(Error::Conflict);
+            }
+            let election_order: Vec<_> = ordered
+                .into_iter()
+                .map(|(_, candidate)| candidate)
+                .collect();
+            let (epoch_data, _) = self
+                .client
+                .get_data(&paths.epoch)
+                .await
+                .map_err(map_read_error)?;
+            let epoch: EpochRecord = decode(&epoch_data)?;
+            let mut claim = None;
+            let mut ready_owner = None;
+            if let (
+                Some(process),
+                Some(session),
+                Some(round),
+                Some(candidate_path),
+                Some(witness),
+            ) = (
+                epoch.owner.as_ref(),
+                epoch.session_identity.as_ref(),
+                epoch.round.as_ref(),
+                epoch.candidate_path.as_ref(),
+                epoch.claim_witness.as_ref(),
+            ) {
+                let owner_chain_current = if let Some((candidate_data, candidate_stat)) =
+                    self.get_data_if_present(candidate_path).await?
+                {
+                    let candidate: CandidateRecord = decode(&candidate_data)?;
+                    if candidate_stat.ephemeral_owner.to_string() != *session
+                        || candidate.process != *process
+                        || candidate.session_identity != *session
+                        || candidate.connection_generation != epoch.connection_generation
+                        || candidate.witness.is_empty()
+                    {
+                        false
+                    } else if let Some((witness_data, witness_stat)) =
+                        self.get_data_if_present(&candidate.witness).await?
+                    {
+                        let registration_witness: WitnessRecord = decode(&witness_data)?;
+                        if witness_stat.ephemeral_owner.to_string() != *session
+                            || registration_witness.process != candidate.process
+                            || registration_witness.session_identity != candidate.session_identity
+                            || registration_witness.connection_generation
+                                != candidate.connection_generation
+                        {
+                            false
+                        } else if let Some((slot_data, slot_stat)) = self
+                            .get_data_if_present(&Self::slot_path(&paths, candidate.slot_rank))
+                            .await?
+                        {
+                            let slot: RegistrationRecord = decode(&slot_data)?;
+                            slot_stat.ephemeral_owner.to_string() == *session
+                                && slot.process == candidate.process
+                                && slot.session_identity == candidate.session_identity
+                                && slot.connection_generation == candidate.connection_generation
+                                && slot.witness == candidate.witness
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if owner_chain_current {
+                    if let Some((claim_data, claim_stat)) =
+                        self.get_data_if_present(witness).await?
+                    {
+                        let claim_record: ClaimWitness = decode(&claim_data)?;
+                        if claim_stat.ephemeral_owner.to_string() == *session
+                            && claim_record.epoch == epoch.epoch
+                            && claim_record.process == *process
+                            && claim_record.round == *round
+                            && claim_record.candidate_path == *candidate_path
+                        {
+                            claim = Some(EpochClaim::observed(
+                                scope.clone(),
+                                epoch.epoch,
+                                ProcessId::new(process.clone()).map_err(|_| Error::Conflict)?,
+                                session.clone(),
+                                epoch.connection_generation,
+                                RoundId::new(round.clone()).map_err(|_| Error::Conflict)?,
+                                witness.clone(),
+                            ));
+                            let ready_path = ready_path(&paths, round);
+                            if let Some((ready_data, ready_stat)) =
+                                self.get_data_if_present(&ready_path).await?
+                            {
+                                let ready: ReadyRecord = decode(&ready_data)?;
+                                if ready_stat.ephemeral_owner.to_string() == *session
+                                    && ready.epoch == epoch.epoch
+                                    && ready.process == *process
+                                    && ready.round == *round
+                                {
+                                    ready_owner = Some(ReadyOwner {
+                                        process: ProcessId::new(process.clone())
+                                            .map_err(|_| Error::Conflict)?,
+                                        session_identity: session.clone(),
+                                        epoch: epoch.epoch,
+                                        binding: ReadyBinding::new(
+                                            ActivationId::new(ready.activation_id)
+                                                .map_err(|_| Error::Conflict)?,
+                                            ready.endpoint,
+                                        )?,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if self.invalidation_generation.load(Ordering::Acquire) != token
+                || self.connection_generation.load(Ordering::Acquire) != session_generation
+            {
+                return Err(Error::StaleObservation);
+            }
+            Ok(Observation::observed(
+                scope.clone(),
+                session_generation,
+                election_order,
+                claim,
+                ready_owner,
+                token,
+                epoch.epoch,
+            ))
+        })
+    }
+
+    fn registered<'a>(
+        &'a self,
+        scope: &'a Scope,
+    ) -> CoordinationFuture<'a, Vec<RegisteredReplica>> {
+        Box::pin(async move {
+            self.check_connected()?;
+            let paths = self.ensure_scope(scope).await?;
+            let children = self
+                .client
+                .list_children(&paths.slots)
+                .await
+                .map_err(map_read_error)?;
+            let mut registered = Vec::new();
+            for child in children {
+                let rank = child.parse::<u32>().map_err(|_| Error::Conflict)?;
+                if let Some((data, stat)) = self
+                    .get_data_if_present(&Self::slot_path(&paths, rank))
+                    .await?
+                {
+                    let record: RegistrationRecord = decode(&data)?;
+                    if stat.ephemeral_owner.to_string() == record.session_identity {
+                        registered.push(RegisteredReplica {
+                            slot: Slot::new(scope.clone(), rank),
+                            process: ProcessId::new(record.process).map_err(|_| Error::Conflict)?,
+                            session_identity: record.session_identity,
+                        });
+                    }
+                }
+            }
+            registered.sort_by_key(|replica| replica.slot.rank());
+            Ok(registered)
+        })
+    }
+
+    fn acquire<'a>(
+        &'a self,
+        candidacy: &'a Candidacy,
+        seen: &'a Observation,
+        round: RoundId,
+    ) -> CoordinationFuture<'a, EpochClaim> {
+        Box::pin(async move {
+            let generation = self.check_connected()?;
+            if candidacy.registration.slot.scope() != &seen.scope
+                || seen.session_generation != generation
+                || seen.refresh_token != self.invalidation_generation.load(Ordering::Acquire)
+            {
+                return Err(Error::StaleObservation);
+            }
+            let first = seen.election_order.first().ok_or(Error::Unavailable)?;
+            if first.join_id != candidacy.join_id
+                || first.process != *candidacy.registration.process()
+                || first.candidate_path != candidacy.candidate_path
+            {
+                return Err(Error::Conflict);
+            }
+            let (paths, _, witness_stat) =
+                self.validate_registration(&candidacy.registration).await?;
+            let current_candidates = self
+                .client
+                .list_children(&paths.candidates)
+                .await
+                .map_err(map_read_error)?;
+            let mut ordered: Vec<_> = current_candidates
+                .iter()
+                .map(|name| candidate_sequence(name).map(|sequence| (sequence, name)))
+                .collect::<Result<_, _>>()?;
+            ordered.sort_by_key(|(sequence, _)| *sequence);
+            if ordered
                 .first()
                 .map(|(_, name)| format!("{}/{}", paths.candidates, name))
                 != Some(candidacy.candidate_path.clone())
