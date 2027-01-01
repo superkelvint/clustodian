@@ -132,9 +132,10 @@ impl PortableParticipantRuntime {
                 let _ = self.process(session, &snapshot.version, &message).await?;
                 snapshot = self.transitions.snapshot().await.map_err(transition_error)?;
             }
+            let seen = snapshot.version.clone();
             tokio::select! {
                 () = &mut shutdown => return Ok(()),
-                changed = self.transitions.changed(&snapshot.version) => {
+                changed = self.transitions.changed(&seen) => {
                     snapshot = changed.map_err(transition_error)?;
                 }
                 _ = keepalive.tick() => {
