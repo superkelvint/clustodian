@@ -1,4 +1,4 @@
-Warning: truncated output (original token count: 34520)
+Warning: truncated output (original token count: 34515)
 Total output lines: 3353
 
 //! ZooKeeper-backed participant election for partition authority.
@@ -123,7 +123,7 @@ impl DescriptorStore for ZookeeperCoordination {
         scope: &'a DescriptorScope,
     ) -> DescriptorFuture<'a, Option<DescriptorRecord>> {
         Box::pin(async move {
-            self.ensure_descriptor_scope(scope).await?;
+            self.check_connected()?;
             let path = self.versioned_descriptor_path(scope);
             match self.client.get_data(&path).await {
                 Ok((bytes, stat)) => {
@@ -1532,7 +1532,7 @@ impl ParticipantSessionStore for ZookeeperCoordination {
                 let session_id = SessionId::from_wire_value(next);
                 let value = next.to_string();
                 let (marker_path, marker_version, marker_stat) =
-  …4520 tokens truncated…(&paths.guard, guard_stat.version)
+                    s…4515 tokens truncated…(&paths.guard, guard_stat.version)
                 .map_err(map_write_error)?;
             match existing {
                 Ok((data, stat)) => {
