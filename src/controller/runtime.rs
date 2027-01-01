@@ -8,7 +8,10 @@ use crate::controller::{
 use crate::coordination::etcd::{
     is_lease_backed_delete, CoordinationError, CoordinationSnapshot, EtcdCoordination, WatchError,
 };
-use crate::coordination::controller_snapshot::ControllerSnapshotView;
+use crate::coordination::controller_snapshot::{
+    ControllerOutputStore, ControllerOutputUpdate, ControllerPublicationError,
+    ControllerSnapshotView,
+};
 use crate::election::{ControllerAuthority, Leadership};
 use crate::model::{
     leader_standby, CurrentState, ExternalView, IdealState, InstanceId, PartitionId, ResourceId,
@@ -422,34 +425,23 @@ impl ControllerReconciler {
                 *pending = read_pending(&snapshot)?;
                 continue;
             }
-            let pending_revision = snapshot
-                .metadata()
-                .get(PENDING_OUTPUT_KEY)
-                .map(|entry| entry.revision());
             if outputs_match(&policy_snapshot, &external_json, &pending_json) {
                 *pending = next_pending;
                 return Ok(());
             }
             crate::failpoints::hard_abort("controller_before_output_txn");
-            let live_sessions = snapshot
-                .participants()
-                .live_instances()
-                .iter()
-                .map(|(instance, live)| (instance.clone(), live.session_id()))
-                .collect();
-            let fence = authority.commit_fence(snapshot.authoritative_revision(), live_sessions);
-            match self
-                .backend
-                .publish_controller_outputs_with_fence(
-                    &fence,
-                    &external_json,
-                    &pending_json,
-                    pending_revision,
-                )
-                .await
-            {
+            let publication_fence = self.backend.controller_publication_fence(authority.clone());
+            let update = ControllerOutputUpdate::new(
+                publication_fence,
+                &policy_snapshot,
+                external_json,
+                pending_json,
+            )
+            .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
+            let publication = self.backend.publish(&update).await;
+            match publication {
                 Ok(_) => {}
-                Err(CoordinationError::StaleRevision) => {
+                Err(ControllerPublicationError::StaleInput) => {
                     emit(
                         self.event_hook.as_ref(),
                         RuntimeEvent::PublicationRejected {
@@ -460,6 +452,9 @@ impl ControllerReconciler {
                     *pending = read_pending(&snapshot)?;
                     continue;
                 }
+                Err(ControllerPublicationError::StaleAuthority) => {
+                    return Err(CoordinationError::StaleController.into());
+                }
                 Err(error) => {
                     emit(
                         self.event_hook.as_ref(),
@@ -467,7 +462,10 @@ impl ControllerReconciler {
                             reason: error.to_string(),
                         },
                     );
-                    return Err(error.into());
+                    return Err(ControllerRuntimeError {
+                        message: error.to_string(),
+                        transient: matches!(error, ControllerPublicationError::Unavailable),
+                    });
                 }
             }
             crate::failpoints::hard_abort("controller_after_output_txn");
