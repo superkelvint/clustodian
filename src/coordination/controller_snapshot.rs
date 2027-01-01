@@ -52,6 +52,20 @@ pub struct ControllerInputSnapshot {
     participants: ParticipantSessionSnapshot,
 }
 
+/// Read-only input view consumed by provider-independent controller policy.
+pub trait ControllerSnapshotView: Send + Sync {
+    fn revision_token(&self) -> u64;
+    fn authoritative_revision_token(&self) -> u64;
+    fn metadata_entries(&self) -> Vec<(&str, Option<&str>)>;
+    fn participants(&self) -> &ParticipantSessionSnapshot;
+
+    fn metadata_value(&self, key: &str) -> Option<&str> {
+        self.metadata_entries()
+            .into_iter()
+            .find_map(|(candidate, value)| (candidate == key).then_some(value).flatten())
+    }
+}
+
 impl ControllerInputSnapshot {
     pub(crate) fn new(
         version: ControllerVersion,
@@ -65,6 +79,15 @@ impl ControllerInputSnapshot {
     pub fn authoritative_version(&self) -> &ControllerVersion { &self.authoritative_version }
     pub fn metadata(&self) -> &BTreeMap<String, ControllerInputValue> { &self.metadata }
     pub fn participants(&self) -> &ParticipantSessionSnapshot { &self.participants }
+}
+
+impl ControllerSnapshotView for ControllerInputSnapshot {
+    fn revision_token(&self) -> u64 { self.version.token() }
+    fn authoritative_revision_token(&self) -> u64 { self.authoritative_version.token() }
+    fn metadata_entries(&self) -> Vec<(&str, Option<&str>)> {
+        self.metadata.iter().map(|(key, value)| (key.as_str(), value.value())).collect()
+    }
+    fn participants(&self) -> &ParticipantSessionSnapshot { &self.participants }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
