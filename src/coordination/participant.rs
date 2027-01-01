@@ -85,6 +85,11 @@ impl std::error::Error for ParticipantTransitionError {}
 /// Completion must remove the message and publish the optional current state
 /// atomically with the queue-version check.
 pub trait ParticipantTransitionStore: Send + Sync {
+    fn enqueue<'a>(
+        &'a self,
+        message: &'a TransitionMessage,
+    ) -> ParticipantTransitionFuture<'a, TransitionQueueVersion>;
+
     fn snapshot<'a>(&'a self) -> ParticipantTransitionFuture<'a, ParticipantTransitionSnapshot>;
 
     fn changed<'a>(
