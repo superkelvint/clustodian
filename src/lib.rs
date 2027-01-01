@@ -56,6 +56,8 @@ pub use coordination::portable::{
     ControllerLeadershipAcquireFuture, PortableControllerElectionConfig,
     PortableControllerLeadership, PortableControllerLeadershipError,
 };
+#[cfg(feature = "etcd-runtime")]
+pub use controller::{PortableControllerReconciler, PortableControllerRunExit};
 #[cfg(all(
     feature = "allocation-core",
     any(feature = "etcd-runtime", feature = "zookeeper")
