@@ -102,7 +102,7 @@ jobs:
           fi
 
   portable-conformance:
-    name: Shared admin, session, observer, descriptor and election workflows on both providers
+    name: Portable controller, admin, participant and election workflows on both providers
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
