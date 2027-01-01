@@ -9,6 +9,85 @@ use crate::coordination::session::ParticipantSessionStore;
 use std::fmt;
 use std::sync::Arc;
 
+/// Provider-specific inputs required to campaign for controller leadership.
+#[derive(Clone)]
+pub enum PortableControllerElectionConfig {
+    #[cfg(feature = "etcd-runtime")]
+    Etcd(crate::election::ControllerElectionConfig),
+    #[cfg(feature = "zookeeper")]
+    Zookeeper {
+        slot: crate::coordination::partition::Slot,
+        process: crate::coordination::partition::ProcessId,
+        join_id: crate::coordination::partition::JoinId,
+        round: crate::coordination::partition::RoundId,
+    },
+}
+
+/// Leadership acquired through the provider-neutral cluster handle.
+pub enum PortableControllerLeadership {
+    #[cfg(feature = "etcd-runtime")]
+    Etcd(crate::election::Leadership),
+    #[cfg(feature = "zookeeper")]
+    Zookeeper {
+        cluster: PortableCluster,
+        scope: crate::coordination::partition::Scope,
+        claim: crate::coordination::partition::EpochClaim,
+    },
+}
+
+impl crate::coordination::controller_snapshot::ControllerLeadership for PortableControllerLeadership {
+    fn publication_fence(&self) -> crate::coordination::controller_snapshot::ControllerPublicationFence {
+        match self {
+            #[cfg(feature = "etcd-runtime")]
+            Self::Etcd(leadership) => crate::coordination::controller_snapshot::ControllerPublicationFence::new("etcd", leadership.authority()),
+            #[cfg(feature = "zookeeper")]
+            Self::Zookeeper { claim, .. } => crate::coordination::controller_snapshot::ControllerPublicationFence::new("zookeeper", claim.clone()),
+        }
+    }
+
+    fn lost<'a>(&'a self) -> crate::coordination::controller_snapshot::ControllerLeadershipLostFuture<'a> {
+        Box::pin(async move {
+            match self {
+                #[cfg(feature = "etcd-runtime")]
+                Self::Etcd(leadership) => leadership.lost().await,
+                #[cfg(feature = "zookeeper")]
+                Self::Zookeeper { cluster, scope, claim } => loop {
+                    match cluster.partition_coordination().observe(scope).await {
+                        Ok(observation) if observation.claim() == Some(claim) => {
+                            let _ = cluster.partition_coordination().changed(&observation).await;
+                        }
+                        _ => return,
+                    }
+                },
+            }
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum PortableControllerLeadershipError {
+    BackendMismatch,
+    #[cfg(feature = "etcd-runtime")]
+    Etcd(crate::election::ElectionError),
+    #[cfg(feature = "zookeeper")]
+    Zookeeper(crate::coordination::partition::Error),
+}
+
+impl fmt::Display for PortableControllerLeadershipError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BackendMismatch => formatter.write_str("controller election config does not match the connected backend"),
+            #[cfg(feature = "etcd-runtime")]
+            Self::Etcd(error) => fmt::Display::fmt(error, formatter),
+            #[cfg(feature = "zookeeper")]
+            Self::Zookeeper(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+impl std::error::Error for PortableControllerLeadershipError {}
+
+pub type ControllerLeadershipAcquireFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<PortableControllerLeadership, PortableControllerLeadershipError>> + Send + 'a>>;
+
 /// Provider selected when a portable cluster connection was created.
 ///
 /// Applications can include this value in diagnostics without depending on a
@@ -132,6 +211,34 @@ impl PortableCluster {
                     .map_err(PortableBackendError::Zookeeper)?;
                 Ok(Self::from_zookeeper(backend))
             }
+        }
+    }
+
+    /// Acquire provider-native controller leadership behind the portable handle.
+    pub async fn acquire_controller_leadership(
+        &self,
+        config: PortableControllerElectionConfig,
+    ) -> Result<PortableControllerLeadership, PortableControllerLeadershipError> {
+        match (self.backend.as_ref(), config) {
+            #[cfg(feature = "etcd-runtime")]
+            (PortableStore::Etcd(backend), PortableControllerElectionConfig::Etcd(config)) => {
+                let election = crate::election::ControllerElection::new(backend.as_ref().clone(), config)
+                    .await
+                    .map_err(PortableControllerLeadershipError::Etcd)?;
+                let leadership = election.acquire().await.map_err(PortableControllerLeadershipError::Etcd)?;
+                Ok(PortableControllerLeadership::Etcd(leadership))
+            }
+            #[cfg(feature = "zookeeper")]
+            (PortableStore::Zookeeper(_), PortableControllerElectionConfig::Zookeeper { slot, process, join_id, round }) => {
+                let scope = slot.scope().clone();
+                let partitions = self.partition_coordination();
+                let registration = partitions.register(slot, process).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
+                let candidate = partitions.join(&registration, join_id).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
+                let observation = partitions.observe(&scope).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
+                let claim = partitions.acquire(&candidate, &observation, round).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
+                Ok(PortableControllerLeadership::Zookeeper { cluster: self.clone(), scope, claim })
+            }
+            _ => Err(PortableControllerLeadershipError::BackendMismatch),
         }
     }
 
@@ -519,6 +626,7 @@ pub trait ClusterPorts: Send + Sync {
     fn participant_transitions(&self) -> &dyn crate::coordination::participant::ParticipantTransitionStore;
     fn controller_snapshots(&self) -> &dyn crate::coordination::controller_snapshot::ControllerSnapshotStore;
     fn controller_outputs(&self) -> &dyn crate::coordination::controller_snapshot::ControllerOutputStore;
+    fn acquire_controller_leadership<'a>(&'a self, config: PortableControllerElectionConfig) -> ControllerLeadershipAcquireFuture<'a>;
     fn participant_runtime(
         &self,
         instance: crate::model::InstanceId,
@@ -579,6 +687,9 @@ impl ClusterPorts for PortableCluster {
 
     fn controller_outputs(&self) -> &dyn crate::coordination::controller_snapshot::ControllerOutputStore {
         PortableCluster::controller_outputs(self)
+    }
+    fn acquire_controller_leadership<'a>(&'a self, config: PortableControllerElectionConfig) -> ControllerLeadershipAcquireFuture<'a> {
+        Box::pin(PortableCluster::acquire_controller_leadership(self, config))
     }
 
     fn participant_runtime(
