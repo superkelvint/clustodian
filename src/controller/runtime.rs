@@ -5,6 +5,7 @@ use crate::controller::{
     OperationalPendingTransition, RebalanceType, ResourceTransitionInput,
     StateTransitionThrottleConfig, ThrottleScope,
 };
+#[cfg(feature = "etcd-runtime")]
 use crate::coordination::etcd::{
     is_lease_backed_delete, CoordinationError, CoordinationSnapshot, EtcdCoordination, WatchError,
 };
@@ -12,17 +13,20 @@ use crate::coordination::controller_snapshot::{
     ControllerOutputStore, ControllerOutputUpdate, ControllerPublicationError,
     ControllerSnapshotView,
 };
+#[cfg(feature = "etcd-runtime")]
 use crate::election::{ControllerAuthority, Leadership};
 use crate::model::{
     leader_standby, CurrentState, ExternalView, IdealState, InstanceId, PartitionId, ResourceId,
     SessionId, State,
 };
+#[cfg(feature = "etcd-runtime")]
 use crate::observability::{emit, RuntimeEvent, RuntimeEventHook};
 use crate::rebalance::{compute_crush_assignment, compute_semi_auto_best_possible_state};
 use crate::transition::PendingTransition;
 use crate::transition::TransitionRequest;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "etcd-runtime")]
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -44,12 +48,14 @@ enum ReconcileMode {
     SessionReplacement,
 }
 
+#[cfg(feature = "etcd-runtime")]
 struct ControllerState {
     pending: Vec<PublishedTransition>,
     known_sessions: BTreeMap<InstanceId, SessionId>,
     authoritative_revision: crate::coordination::etcd::Revision,
 }
 
+#[cfg(feature = "etcd-runtime")]
 impl ControllerState {
     fn from_snapshot(snapshot: &CoordinationSnapshot) -> Result<Self, ControllerRuntimeError> {
         Ok(Self {
@@ -111,6 +117,7 @@ impl ControllerRuntimeError {
         }
     }
 
+    #[cfg(feature = "etcd-runtime")]
     fn coordination(error: CoordinationError) -> Self {
         Self {
             transient: error.is_transient(),
@@ -131,12 +138,14 @@ impl fmt::Display for ControllerRuntimeError {
 
 impl std::error::Error for ControllerRuntimeError {}
 
+#[cfg(feature = "etcd-runtime")]
 impl From<CoordinationError> for ControllerRuntimeError {
     fn from(error: CoordinationError) -> Self {
         Self::coordination(error)
     }
 }
 
+#[cfg(feature = "etcd-runtime")]
 impl From<WatchError> for ControllerRuntimeError {
     fn from(error: WatchError) -> Self {
         match error {
@@ -152,20 +161,24 @@ impl From<WatchError> for ControllerRuntimeError {
     }
 }
 
+#[cfg(feature = "etcd-runtime")]
 pub(crate) enum LeaderRunResult {
     LeadershipLost,
     Shutdown,
 }
 
 /// The watch-driven controller reconciler run under controller authority.
+#[cfg(feature = "etcd-runtime")]
 pub struct ControllerReconciler {
     backend: EtcdCoordination,
     ready_callback: Option<ReadyCallback>,
     event_hook: Option<RuntimeEventHook>,
 }
 
+#[cfg(feature = "etcd-runtime")]
 type ReadyCallback = Box<dyn FnOnce() -> Result<(), Box<dyn Error + Send + Sync>> + Send + Sync>;
 
+#[cfg(feature = "etcd-runtime")]
 impl ControllerReconciler {
     /// Construct a reconciler that publishes controller outputs through etcd.
     pub fn new(backend: EtcdCoordination) -> Self {
@@ -625,17 +638,20 @@ fn outputs_match<S: ControllerSnapshotView + ?Sized>(
             })
 }
 
+#[cfg(feature = "etcd-runtime")]
 fn is_leadership_loss(error: &ControllerRuntimeError) -> bool {
     error.message == CoordinationError::StaleController.to_string()
         || error.message == CoordinationError::StaleRevision.to_string()
 }
 
+#[cfg(feature = "etcd-runtime")]
 enum LeaderWaitError {
     Shutdown,
     LeadershipLost,
     Coordination(CoordinationError),
 }
 
+#[cfg(feature = "etcd-runtime")]
 async fn wait_for_leader_retry<F>(
     leadership: &Leadership,
     mut shutdown: Pin<&mut F>,
@@ -650,6 +666,7 @@ where
     }
 }
 
+#[cfg(feature = "etcd-runtime")]
 async fn retry_coordination<T, S, O, Fut>(
     leadership: &Leadership,
     mut shutdown: Pin<&mut S>,
@@ -1407,6 +1424,7 @@ fn external_view_json(current: &ExternalView) -> Result<String, ControllerRuntim
         .map_err(|error| ControllerRuntimeError::message(error.to_string()))
 }
 
+#[cfg(feature = "etcd-runtime")]
 fn is_controller_input(key: &str) -> bool {
     if key.starts_with("live/") || key.starts_with("current-state/") {
         return true;
@@ -1420,7 +1438,7 @@ fn is_controller_input(key: &str) -> bool {
     !decoded.starts_with("controller/output/") && decoded != "internal/session-sequence"
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "etcd-runtime"))]
 mod tests {
     use super::{
         compute_outputs_with_mode, compute_outputs_with_pending_policy, external_view_json,
