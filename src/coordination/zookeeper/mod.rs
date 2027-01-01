@@ -30,6 +30,8 @@ use zookeeper_client::{Acls, Client, CreateMode, SessionState, Stat};
 const ROOT_MARKER: &[u8] = b"clustodian-coordination-v1";
 const ADMIN_CAS_RETRIES: usize = 32;
 const PARTICIPANT_SESSION_CAS_RETRIES: usize = 32;
+const PARTICIPANT_GATE_ENABLED: &[u8] = b"enabled";
+const PARTICIPANT_GATE_DISABLED: &[u8] = b"disabled";
 
 /// ZooKeeper connection and private namespace settings.
 #[derive(Clone)]
@@ -1195,6 +1197,9 @@ impl AdminStore for ZookeeperCoordination {
             let record = instance_record(spec)?;
             let key = "instance-configs";
             for _ in 0..ADMIN_CAS_RETRIES {
+                let gate = ensure_participant_gate(self, &record.name)
+                    .await
+                    .map_err(admin_store_error)?;
                 let current = get_admin_entry(self, key).await?;
                 let mut records: Vec<InstanceRecord> = decode_admin_records(current.as_ref().map(|(bytes, _)| bytes.as_slice()))?;
                 records.retain(|existing| existing.name != record.name);
@@ -1202,11 +1207,19 @@ impl AdminStore for ZookeeperCoordination {
                 records.sort_by(|left, right| left.name.cmp(&right.name));
                 let mut previous: Vec<InstanceRecord> = decode_admin_records(current.as_ref().map(|(bytes, _)| bytes.as_slice()))?;
                 previous.sort_by(|left, right| left.name.cmp(&right.name));
-                if records == previous {
+                if records == previous && gate.0.as_slice() == PARTICIPANT_GATE_ENABLED {
                     return Ok(());
                 }
-                let value = serde_json::to_vec(&records).map_err(|_| AdminError::InvalidValue)?;
-                if cas_admin_value(self, key, current, &value).await? {
+                if cas_instance_configuration(
+                    self,
+                    &record.name,
+                    current,
+                    gate,
+                    &records,
+                    true,
+                )
+                .await?
+                {
                     return Ok(());
                 }
             }
@@ -1216,11 +1229,44 @@ impl AdminStore for ZookeeperCoordination {
 
     fn remove_instance<'a>(&'a self, instance_id: String) -> AdminFuture<'a> {
         Box::pin(async move {
-            crate::model::InstanceId::new(instance_id)
+            let instance_id = crate::model::InstanceId::new(instance_id)
                 .map_err(|_| AdminError::InvalidIdentity)?;
-            // This provider has no cluster-wide participant liveness index yet.
-            // Refusing removal prevents a live participant from being orphaned.
-            Err(AdminError::Unsupported)
+            let key = "instance-configs";
+            for _ in 0..ADMIN_CAS_RETRIES {
+                let gate = ensure_participant_gate(self, instance_id.as_str())
+                    .await
+                    .map_err(admin_store_error)?;
+                let current = get_admin_entry(self, key).await?;
+                let mut records: Vec<InstanceRecord> = decode_admin_records(
+                    current.as_ref().map(|(bytes, _)| bytes.as_slice()),
+                )?;
+                if !records.iter().any(|record| record.name == instance_id.as_str()) {
+                    return Ok(());
+                }
+                let live_path = participant_session_path(self, &instance_id);
+                if self
+                    .get_data_if_present(&live_path)
+                    .await
+                    .map_err(admin_store_error)?
+                    .is_some_and(|(_, stat)| stat.ephemeral_owner != 0)
+                {
+                    return Err(AdminError::InstanceStillLive);
+                }
+                records.retain(|record| record.name != instance_id.as_str());
+                if cas_instance_configuration(
+                    self,
+                    instance_id.as_str(),
+                    current,
+                    gate,
+                    &records,
+                    false,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+            }
+            Err(AdminError::Conflict)
         })
     }
 
@@ -1270,6 +1316,11 @@ impl ParticipantSessionStore for ZookeeperCoordination {
                 Err(error) => return Err(map_write_error(error)),
             }
             for _ in 0..PARTICIPANT_SESSION_CAS_RETRIES {
+                let gate_path = participant_gate_path(self, &instance_id);
+                let (gate_value, gate_stat) = ensure_participant_gate(self, instance_id.as_str()).await?;
+                if gate_value.as_slice() != PARTICIPANT_GATE_ENABLED {
+                    return Err(Error::Conflict);
+                }
                 let (bytes, stat) = self.client.get_data(&sequence_path).await.map_err(map_read_error)?;
                 if stat.ephemeral_owner != 0 {
                     return Err(Error::Conflict);
@@ -1282,6 +1333,13 @@ impl ParticipantSessionStore for ZookeeperCoordination {
                 let session_id = SessionId::from_wire_value(next);
                 let value = next.to_string();
                 let mut multi = self.client.new_multi_writer();
+                multi
+                    .add_set_data(
+                        &gate_path,
+                        PARTICIPANT_GATE_ENABLED,
+                        Some(gate_stat.version),
+                    )
+                    .map_err(map_write_error)?;
                 multi
                     .add_set_data(&sequence_path, value.as_bytes(), Some(stat.version))
                     .map_err(map_write_error)?;
@@ -1453,6 +1511,97 @@ fn participant_session_path(
         coordination.root,
         encode_segment(instance_id.as_str())
     )
+}
+
+fn participant_gate_path(
+    coordination: &ZookeeperCoordination,
+    instance_id: &str,
+) -> String {
+    format!(
+        "{}/participants-v1/registration-gates/{}",
+        coordination.root,
+        encode_segment(instance_id)
+    )
+}
+
+async fn ensure_participant_gate(
+    coordination: &ZookeeperCoordination,
+    instance_id: &str,
+) -> Result<(Vec<u8>, Stat), Error> {
+    let path = participant_gate_path(coordination, instance_id);
+    let parent = path
+        .rsplit_once('/')
+        .expect("participant gate path has parent")
+        .0;
+    coordination.ensure_directory(parent).await?;
+    for _ in 0..PARTICIPANT_SESSION_CAS_RETRIES {
+        if let Some((value, stat)) = coordination.get_data_if_present(&path).await? {
+            if stat.ephemeral_owner != 0
+                || (value.as_slice() != PARTICIPANT_GATE_ENABLED
+                    && value.as_slice() != PARTICIPANT_GATE_DISABLED)
+            {
+                return Err(Error::Conflict);
+            }
+            return Ok((value, stat));
+        }
+        match coordination
+            .client
+            .create(
+                &path,
+                PARTICIPANT_GATE_ENABLED,
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(zookeeper_client::Error::NodeExists) => continue,
+            Err(error) => return Err(map_write_error(error)),
+        }
+    }
+    Err(Error::Conflict)
+}
+
+async fn cas_instance_configuration(
+    coordination: &ZookeeperCoordination,
+    instance_id: &str,
+    current: Option<(Vec<u8>, Stat)>,
+    gate: (Vec<u8>, Stat),
+    records: &[InstanceRecord],
+    enabled: bool,
+) -> Result<bool, AdminError> {
+    let configuration_path = admin_path(coordination, "instance-configs");
+    let gate_path = participant_gate_path(coordination, instance_id);
+    let value = serde_json::to_vec(records).map_err(|_| AdminError::InvalidValue)?;
+    let gate_value = if enabled {
+        PARTICIPANT_GATE_ENABLED
+    } else {
+        PARTICIPANT_GATE_DISABLED
+    };
+    let mut multi = coordination.client.new_multi_writer();
+    match current {
+        Some((_, stat)) => multi
+            .add_set_data(&configuration_path, &value, Some(stat.version))
+            .map_err(|_| AdminError::Unavailable)?,
+        None => multi
+            .add_create(
+                &configuration_path,
+                &value,
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            )
+            .map_err(|_| AdminError::Unavailable)?,
+    }
+    multi
+        .add_set_data(&gate_path, gate_value, Some(gate.1.version))
+        .map_err(|_| AdminError::Unavailable)?;
+    match multi.commit().await {
+        Ok(_) => Ok(true),
+        Err(error) => match error.into() {
+            zookeeper_client::Error::BadVersion
+            | zookeeper_client::Error::NodeExists
+            | zookeeper_client::Error::NoNode => Ok(false),
+            other => Err(admin_store_error(map_write_error(other))),
+        },
+    }
 }
 
 async fn get_admin_value(
