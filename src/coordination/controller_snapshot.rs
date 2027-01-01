@@ -9,11 +9,23 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub type ControllerLeadershipLostFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+pub type ControllerLeadershipReleaseFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ControllerLeadershipReleaseError>> + Send + 'a>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControllerLeadershipReleaseError { Unavailable }
+
+impl std::fmt::Display for ControllerLeadershipReleaseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("controller leadership could not be relinquished")
+    }
+}
+impl std::error::Error for ControllerLeadershipReleaseError {}
 
 /// Provider-neutral leadership capability used to fence controller output.
 pub trait ControllerLeadership: Send + Sync {
     fn publication_fence(&self) -> ControllerPublicationFence;
     fn lost<'a>(&'a self) -> ControllerLeadershipLostFuture<'a>;
+    fn relinquish<'a>(&'a self) -> ControllerLeadershipReleaseFuture<'a>;
 }
 
 pub type ControllerSnapshotFuture<'a> =
