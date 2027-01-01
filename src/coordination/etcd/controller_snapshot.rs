@@ -67,12 +67,32 @@ impl ControllerSnapshotStore for EtcdCoordination {
                 let snapshot = convert(snapshot);
                 if snapshot.authoritative_version().token() > seen.token() { return Ok(snapshot); }
                 match watch.next().await {
+                    Ok(event) if is_controller_input_event(event.key()) => {
+                        return self
+                            .controller_snapshot()
+                            .await
+                            .map(convert)
+                            .map_err(map_error);
+                    }
                     Ok(_) | Err(WatchError::Compacted { .. }) => continue,
                     Err(_) => return Err(ControllerSnapshotError::Unavailable),
                 }
             }
         })
     }
+}
+
+fn is_controller_input_event(key: &str) -> bool {
+    if key.starts_with("live/") || key.starts_with("current-state/") {
+        return true;
+    }
+    let Some(encoded) = key.strip_prefix("metadata/") else {
+        return false;
+    };
+    let Ok(decoded) = super::decode_segment(encoded) else {
+        return true;
+    };
+    !decoded.starts_with("controller/output/") && decoded != "internal/session-sequence"
 }
 
 impl ControllerOutputStore for EtcdCoordination {
