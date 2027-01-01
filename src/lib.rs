@@ -22,7 +22,8 @@ pub use coordination::admin::{
 #[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
 pub use coordination::controller_snapshot::{
     ControllerInputSnapshot, ControllerInputValue, ControllerSnapshotError,
-    ControllerSnapshotFuture, ControllerSnapshotStore, ControllerVersion,
+    ControllerSnapshotFuture, ControllerSnapshotStore, ControllerSnapshotView,
+    ControllerVersion,
 };
 #[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
 pub use coordination::session::{
