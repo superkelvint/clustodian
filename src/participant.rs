@@ -1122,20 +1122,17 @@ async fn execute_message(
         .await?
         .unwrap_or_else(|| model.initial_state().clone());
 
-    if message.message_type != "STATE_TRANSITION"
-        || message.target_session != session_id.wire_value()
+    let to = match crate::participant_policy::decide_participant_transition(
+        model, &current, session_id, message,
+    )
+    .map_err(|_| ParticipantRuntimeError::InvalidMessage)?
     {
-        cleanup(backend, queue_revision, message).await?;
-        return Ok(CompletionResult::AlreadyCompleted);
-    }
-    let from = State::try_from(message.from.as_str())
-        .map_err(|_| ParticipantRuntimeError::InvalidMessage)?;
-    let to = State::try_from(message.to.as_str())
-        .map_err(|_| ParticipantRuntimeError::InvalidMessage)?;
-    if current == to || current != from || model.next_state_toward(&current, &to) != Some(&to) {
-        cleanup(backend, queue_revision, message).await?;
-        return Ok(CompletionResult::AlreadyCompleted);
-    }
+        crate::participant_policy::ParticipantTransitionDecision::Apply { target } => target,
+        crate::participant_policy::ParticipantTransitionDecision::Discard => {
+            cleanup(backend, queue_revision, message).await?;
+            return Ok(CompletionResult::AlreadyCompleted);
+        }
+    };
 
     let execution = TransitionExecution::new(message)?;
     crate::failpoints::controlled_error_or_abort(
