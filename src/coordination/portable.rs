@@ -35,6 +35,16 @@ impl fmt::Display for BackendKind {
     }
 }
 
+/// Provider-issued leadership capability supplied by the application
+/// composition root before building a shared allocation worker.
+#[cfg(feature = "allocation-core")]
+pub enum AllocationLeadership {
+    #[cfg(all(feature = "allocation-core", feature = "etcd-runtime"))]
+    Etcd(crate::election::ControllerAuthority),
+    #[cfg(all(feature = "allocation-core", feature = "zookeeper"))]
+    Zookeeper(crate::coordination::partition::EpochClaim),
+}
+
 /// Connection choice for all currently portable coordination APIs.
 #[derive(Clone, Debug)]
 pub enum PortableBackendConfig {
@@ -214,6 +224,56 @@ impl PortableCluster {
         }
     }
 
+    /// Build an etcd allocation authority from an active etcd leadership token.
+    #[cfg(all(feature = "allocation-core", feature = "etcd-runtime"))]
+    pub fn etcd_allocation_authority(
+        &self,
+        authority: crate::election::ControllerAuthority,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        match self.backend.as_ref() {
+            PortableStore::Etcd(backend) => {
+                let authority = crate::coordination::etcd::EtcdAllocationAuthority::new(
+                    backend.as_ref().clone(),
+                    authority,
+                )?;
+                Ok(Box::new(authority))
+            }
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(_) => {
+                Err(crate::coordination::allocation::AuthorityError::Unavailable)
+            }
+        }
+    }
+
+    /// Build an etcd runtime authority for the shared controller worker.
+    #[cfg(all(feature = "allocation-core", feature = "etcd-runtime"))]
+    pub fn etcd_allocation_runtime_authority(
+        &self,
+        authority: crate::election::ControllerAuthority,
+        verifier: Arc<dyn crate::coordination::allocation::TrustedEvidenceVerifier>,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationRuntimeAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        let authority = match self.backend.as_ref() {
+            PortableStore::Etcd(backend) => {
+                crate::coordination::etcd::EtcdAllocationAuthority::new(
+                    backend.as_ref().clone(),
+                    authority,
+                )?
+                .with_evidence_verifier(verifier)?
+            }
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(_) => {
+                return Err(crate::coordination::allocation::AuthorityError::Unavailable)
+            }
+        };
+        Ok(Box::new(authority))
+    }
+
     /// Build a verifier-backed ZooKeeper authority for the shared allocation
     /// controller worker. The caller supplies the trusted framework verifier
     /// at the application composition root.
@@ -247,6 +307,44 @@ impl PortableCluster {
             PortableStore::Etcd(backend) => backend,
             #[cfg(feature = "zookeeper")]
             PortableStore::Zookeeper(backend) => backend,
+        }
+    }
+
+    /// Construct the runtime authority selected by this portable cluster for
+    /// the shared controller allocation worker.
+    #[cfg(all(
+        feature = "allocation-core",
+        any(feature = "etcd-runtime", feature = "zookeeper")
+    ))]
+    pub fn allocation_runtime_authority(
+        &self,
+        leadership: AllocationLeadership,
+        verifier: Arc<dyn crate::coordination::allocation::TrustedEvidenceVerifier>,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationRuntimeAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        match (self.backend.as_ref(), leadership) {
+            #[cfg(all(feature = "allocation-core", feature = "etcd-runtime"))]
+            (PortableStore::Etcd(backend), AllocationLeadership::Etcd(authority)) => {
+                let authority = crate::coordination::etcd::EtcdAllocationAuthority::new(
+                    backend.as_ref().clone(),
+                    authority,
+                )?
+                .with_evidence_verifier(verifier)?;
+                Ok(Box::new(authority))
+            }
+            #[cfg(all(feature = "allocation-core", feature = "zookeeper"))]
+            (PortableStore::Zookeeper(backend), AllocationLeadership::Zookeeper(claim)) => {
+                let authority = crate::coordination::zookeeper::ZookeeperAllocationAuthority::new(
+                    Arc::clone(backend),
+                    claim,
+                )?
+                .with_evidence_verifier(verifier)?;
+                Ok(Box::new(authority))
+            }
+            #[cfg(all(feature = "allocation-core", feature = "etcd-runtime", feature = "zookeeper"))]
+            _ => Err(crate::coordination::allocation::AuthorityError::Unavailable),
         }
     }
 }
