@@ -25,6 +25,12 @@ pub use coordination::session::{
 };
 #[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
 pub use coordination::observer::ParticipantObserver;
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub use coordination::participant::{
+    ParticipantTransitionClaim, ParticipantTransitionCompletion, ParticipantTransitionError,
+    ParticipantTransitionFuture, ParticipantTransitionSnapshot, ParticipantTransitionStore,
+    TransitionQueueVersion,
+};
 #[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
 pub use coordination::descriptor::{
     DescriptorError, DescriptorFuture, DescriptorRecord, DescriptorScope, DescriptorStore,
