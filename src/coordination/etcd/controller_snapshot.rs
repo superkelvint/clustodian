@@ -39,10 +39,11 @@ impl ControllerSnapshotStore for EtcdCoordination {
         Box::pin(async move {
             if seen.provider() != "etcd" { return Err(ControllerSnapshotError::Invalid); }
             loop {
-                let (snapshot, mut watch) = self
-                    .snapshot_and_watch_namespace_from_authoritative()
-                    .await
-                    .map_err(map_error)?;
+                // Start after the full snapshot revision so derived output
+                // writes are not replayed on every wait. They are ignored
+                // below because they do not advance the authoritative input
+                // version.
+                let (snapshot, mut watch) = self.snapshot_and_watch_namespace().await.map_err(map_error)?;
                 let snapshot = convert(snapshot);
                 if snapshot.authoritative_version().token() > seen.token() { return Ok(snapshot); }
                 match watch.next().await {
