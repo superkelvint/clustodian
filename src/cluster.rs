@@ -1,5 +1,5 @@
-Warning: truncated output (original token count: 13947)
-Total output lines: 1573
+Warning: truncated output (original token count: 13988)
+Total output lines: 1578
 
 //! Application-facing composition and configuration facade.
 
@@ -532,7 +532,7 @@ impl TransitionLimit {
         }
     }
 
-    /// Limit all state transitions f…5447 tokens truncated…ource(String::from("resource"))),
+    /// Limit all state transitions f…5488 tokens truncated…ource(String::from("resource"))),
             ApplicationError::Wait(WaitError::Timeout(Duration::from_secs(1))),
         ];
         let messages = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
