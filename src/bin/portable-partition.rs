@@ -132,9 +132,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "etcd-runtime")]
         {
             let _ = controller_task.0.send(());
-            controller_task.1.await??;
+            let controller_result = controller_task.1.await;
+            let relinquish_result = leadership.relinquish().await;
+            controller_result??;
+            relinquish_result?;
         }
-        leadership.relinquish().await?;
+        #[cfg(not(feature = "etcd-runtime"))]
+        {
+            leadership.relinquish().await?;
+        }
         result
     }
     #[cfg(not(feature = "allocation-core"))]
