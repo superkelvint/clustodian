@@ -1,8 +1,9 @@
 use super::{decode_segment, map_read_error, Error, ZookeeperCoordination};
 use crate::coordination::controller_snapshot::{
     ControllerInputSnapshot, ControllerInputValue, ControllerSnapshotError,
-    ControllerSnapshotFuture, ControllerSnapshotStore, ControllerSnapshotView,
-    ControllerVersion,
+    ControllerOutputStore, ControllerOutputUpdate, ControllerPublicationError,
+    ControllerPublicationFence, ControllerPublicationReceipt, ControllerPublishFuture,
+    ControllerSnapshotFuture, ControllerSnapshotStore, ControllerSnapshotView, ControllerVersion,
 };
 use crate::model::{
     ActiveCurrentState, CurrentState, InstanceId, LiveInstance, ParticipantSessionSnapshot,
@@ -60,6 +61,8 @@ async fn read_metadata(
     add_admin_value(store, &mut metadata, "cluster", "cluster").await?;
     add_admin_value(store, &mut metadata, "instance-configs", "controller/instance-configs").await?;
     add_admin_value(store, &mut metadata, "throttles", "controller/throttles").await?;
+    add_admin_value(store, &mut metadata, "controller/output/external-view", "controller/output/external-view").await?;
+    add_admin_value(store, &mut metadata, "controller/output/processed-revision", "controller/output/processed-revision").await?;
 
     let resources_path = format!("{}/admin-v1/resources", store.root);
     for child in children(store, &resources_path).await? {
@@ -95,7 +98,7 @@ async fn read_metadata(
             "controller/output/pending-transitions".to_owned(),
             ControllerInputValue::new(
                 Some(string_value(bytes)?),
-                ControllerVersion::new("zookeeper", stat.mzxid as u64),
+                ControllerVersion::new("zookeeper", stat.version as u64),
             ),
         );
     }
@@ -169,26 +172,40 @@ async fn snapshot(
 ) -> Result<ControllerInputSnapshot, Error> {
     for _ in 0..32 {
         let (_, marker_before, marker_stat_before) = store.controller_input_marker().await?;
+        let (_, output_before, output_stat_before) = store.controller_output_marker().await?;
         let metadata = read_metadata(store).await?;
         let (participants, live_pzxid_before) = read_participants(store).await?;
         let (_, live_pzxid_after) = read_participants(store).await?;
         let (_, marker_after, marker_stat_after) = store.controller_input_marker().await?;
+        let (_, output_after, output_stat_after) = store.controller_output_marker().await?;
         if marker_before != marker_after
             || marker_stat_before.version != marker_stat_after.version
+            || output_before != output_after
+            || output_stat_before.version != output_stat_after.version
             || live_pzxid_before != live_pzxid_after
         {
             continue;
         }
-        let version = (marker_stat_after.mzxid as u64).max(live_pzxid_after as u64);
+        let authoritative = (marker_stat_after.mzxid as u64).max(live_pzxid_after as u64);
+        let version = authoritative.max(output_stat_after.mzxid as u64);
         let provider_version = ControllerVersion::new("zookeeper", version);
         return Ok(ControllerInputSnapshot::new(
-            provider_version.clone(),
             provider_version,
+            ControllerVersion::new("zookeeper", authoritative),
             metadata,
             participants,
         ));
     }
     Err(Error::Unavailable)
+}
+
+impl ZookeeperCoordination {
+    pub fn controller_publication_fence(
+        &self,
+        claim: super::EpochClaim,
+    ) -> ControllerPublicationFence {
+        ControllerPublicationFence::new("zookeeper", claim)
+    }
 }
 
 impl ControllerSnapshotStore for ZookeeperCoordination {
@@ -209,5 +226,124 @@ impl ControllerSnapshotStore for ZookeeperCoordination {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         })
+    }
+}
+
+impl ControllerOutputStore for ZookeeperCoordination {
+    fn publish<'a>(&'a self, update: &'a ControllerOutputUpdate) -> ControllerPublishFuture<'a> {
+        Box::pin(async move {
+            if update.fence.provider() != "zookeeper"
+                || update.expected_input.provider() != "zookeeper"
+            {
+                return Err(ControllerPublicationError::Invalid);
+            }
+            let claim = update.fence.authority::<super::EpochClaim>()
+                .ok_or(ControllerPublicationError::Invalid)?;
+            let (marker_path, _, marker_stat) = self.controller_input_marker()
+                .await
+                .map_err(map_publication_error)?;
+            let live_root = format!("{}/participants-v1/live", self.root);
+            self.ensure_directory(&live_root).await.map_err(map_publication_error)?;
+            let (_, live_parent_stat) = self.client.get_data(&live_root)
+                .await
+                .map_err(|error| map_publication_error(map_read_error(error)))?;
+            let current_input = (marker_stat.mzxid as u64).max(live_parent_stat.pzxid as u64);
+            if current_input != update.expected_input.token() {
+                return Err(ControllerPublicationError::StaleInput);
+            }
+
+            let claim_checks = self.controller_claim_versions(claim)
+                .await
+                .map_err(map_publication_error)?;
+            let pending_path = format!("{}/participants-v1/controller-output/pending-transitions", self.root);
+            self.ensure_directory(&format!("{}/participants-v1/controller-output", self.root))
+                .await
+                .map_err(map_publication_error)?;
+            let pending = self.get_data_if_present(&pending_path)
+                .await
+                .map_err(map_publication_error)?;
+            let pending_version = match (&update.expected_pending, &pending) {
+                (Some(expected), Some((_, stat)))
+                    if expected.provider() == "zookeeper"
+                        && i32::try_from(expected.token()).ok() == Some(stat.version) => stat.version,
+                (None, None) => -1,
+                _ => return Err(ControllerPublicationError::StaleInput),
+            };
+            let external_path = super::admin_path(self, "controller/output/external-view");
+            let processed_path = super::admin_path(self, "controller/output/processed-revision");
+            self.ensure_directory(&format!("{}/admin-v1/controller/output", self.root))
+                .await
+                .map_err(map_publication_error)?;
+            let external = self.get_data_if_present(&external_path).await.map_err(map_publication_error)?;
+            let processed = self.get_data_if_present(&processed_path).await.map_err(map_publication_error)?;
+            let (output_marker_path, output_version, output_marker_stat) = self.controller_output_marker()
+                .await
+                .map_err(map_publication_error)?;
+            let mut multi = self.client.new_multi_writer();
+            multi.add_check_version(&marker_path, marker_stat.version)
+                .map_err(|_| ControllerPublicationError::Invalid)?;
+            multi.add_set_data(
+                &output_marker_path,
+                &super::ZookeeperCoordination::next_controller_input_version(output_version)
+                    .map_err(map_publication_error)?,
+                Some(output_marker_stat.version),
+            ).map_err(|_| ControllerPublicationError::Invalid)?;
+            for (path, version) in claim_checks {
+                multi.add_check_version(&path, version)
+                    .map_err(|_| ControllerPublicationError::Invalid)?;
+            }
+            for (instance, expected_session) in &update.live_sessions {
+                let path = super::participant_session_path(self, instance);
+                let Some((bytes, stat)) = self.get_data_if_present(&path)
+                    .await
+                    .map_err(map_publication_error)? else {
+                    return Err(ControllerPublicationError::StaleInput);
+                };
+                let expected_text = expected_session.wire_value().to_string();
+                if stat.ephemeral_owner == 0
+                    || std::str::from_utf8(&bytes).ok() != Some(expected_text.as_str())
+                {
+                    return Err(ControllerPublicationError::StaleInput);
+                }
+                multi.add_check_version(&path, stat.version)
+                    .map_err(|_| ControllerPublicationError::Invalid)?;
+            }
+            match external {
+                Some((_, stat)) => multi.add_set_data(&external_path, update.external_view.as_bytes(), Some(stat.version))
+                    .map_err(|_| ControllerPublicationError::Invalid)?,
+                None => multi.add_create(&external_path, update.external_view.as_bytes(), &super::CreateMode::Persistent.with_acls(super::Acls::creator_all()))
+                    .map_err(|_| ControllerPublicationError::Invalid)?,
+            }
+            match pending_version {
+                version if version >= 0 => multi.add_set_data(&pending_path, update.pending_transitions.as_bytes(), Some(version))
+                    .map_err(|_| ControllerPublicationError::Invalid)?,
+                _ => multi.add_create(&pending_path, update.pending_transitions.as_bytes(), &super::CreateMode::Persistent.with_acls(super::Acls::creator_all()))
+                    .map_err(|_| ControllerPublicationError::Invalid)?,
+            }
+            match processed {
+                Some((_, stat)) => multi.add_set_data(&processed_path, update.expected_input.token().to_string().as_bytes(), Some(stat.version))
+                    .map_err(|_| ControllerPublicationError::Invalid)?,
+                None => multi.add_create(&processed_path, update.expected_input.token().to_string().as_bytes(), &super::CreateMode::Persistent.with_acls(super::Acls::creator_all()))
+                    .map_err(|_| ControllerPublicationError::Invalid)?,
+            }
+            match multi.commit().await {
+                Ok(_) => Ok(ControllerPublicationReceipt::new(update.expected_input.clone())),
+                Err(error) => match error.into() {
+                    zookeeper_client::Error::BadVersion | zookeeper_client::Error::NoNode => {
+                        Err(ControllerPublicationError::StaleInput)
+                    }
+                    zookeeper_client::Error::NodeExists => Err(ControllerPublicationError::StaleInput),
+                    _ => Err(ControllerPublicationError::Unavailable),
+                },
+            }
+        })
+    }
+}
+
+fn map_publication_error(error: Error) -> ControllerPublicationError {
+    match error {
+        Error::InvalidIdentity => ControllerPublicationError::Invalid,
+        Error::Conflict | Error::StaleObservation | Error::Expired => ControllerPublicationError::StaleAuthority,
+        _ => ControllerPublicationError::Unavailable,
     }
 }
