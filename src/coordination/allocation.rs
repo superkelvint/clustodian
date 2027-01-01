@@ -558,20 +558,27 @@ impl fmt::Display for AuthorityError {
 
 impl std::error::Error for AuthorityError {}
 
-/// Authority port for reading, proposing, and resolving allocation changes.
-pub trait AllocationAuthority: Send + Sync {
+/// Read-only provider-neutral allocation view.
+///
+/// Separating reads from mutations lets observers use a backend without
+/// granting controller authority.
+pub trait AllocationReader: Send + Sync {
     fn read<'a>(&'a self, scope: &'a Scope) -> AllocationFuture<'a, AllocationState>;
-    fn submit<'a>(
-        &'a self,
-        expected: Expected,
-        change: Change,
-    ) -> AllocationFuture<'a, CommittedChange>;
     fn resolve<'a>(
         &'a self,
         scope: &'a Scope,
         change: &'a ChangeId,
     ) -> AllocationFuture<'a, Resolution>;
     fn changed<'a>(&'a self, seen: &'a AllocationState) -> AllocationFuture<'a, Invalidation>;
+}
+
+/// Authority port for proposing allocation changes under a controller fence.
+pub trait AllocationAuthority: AllocationReader {
+    fn submit<'a>(
+        &'a self,
+        expected: Expected,
+        change: Change,
+    ) -> AllocationFuture<'a, CommittedChange>;
 }
 
 /// Additional capabilities required by the shared controller allocation supervisor.
