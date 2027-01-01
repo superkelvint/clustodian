@@ -6,7 +6,7 @@ mod intermediate_state;
 mod message_generation;
 mod message_selection;
 mod message_throttle;
-#[cfg(feature = "etcd-runtime")]
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
 mod runtime;
 
 #[cfg(feature = "allocation-core")]
@@ -24,7 +24,6 @@ pub use message_throttle::{
 #[cfg(feature = "etcd-runtime")]
 pub(crate) use runtime::LeaderRunResult;
 #[cfg(feature = "etcd-runtime")]
-pub use runtime::{
-    ControllerReconciler, ControllerRuntimeError, PortableControllerReconciler,
-    PortableControllerRunExit, PublishedTransition,
-};
+pub use runtime::ControllerReconciler;
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub use runtime::{ControllerRuntimeError, PortableControllerReconciler, PortableControllerRunExit, PublishedTransition};
