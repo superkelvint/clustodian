@@ -530,7 +530,7 @@ impl<'a> PortableControllerReconciler<'a> {
             if !known_sessions.is_empty() && session_replaced(&known_sessions, &snapshot) {
                 mode = ReconcileMode::SessionReplacement;
             }
-            self.reconcile(&snapshot, leadership, mode).await?;
+            self.reconcile(&snapshot, leadership, mode, &known_sessions).await?;
             known_sessions = live_sessions(&snapshot);
             mode = ReconcileMode::Normal;
             tokio::select! {
@@ -550,7 +550,8 @@ impl<'a> PortableControllerReconciler<'a> {
         &self,
         mut snapshot: crate::coordination::controller_snapshot::ControllerInputSnapshot,
         leadership: &dyn crate::coordination::controller_snapshot::ControllerLeadership,
-        mode: ReconcileMode,
+        mut mode: ReconcileMode,
+        known_sessions: &BTreeMap<InstanceId, SessionId>,
     ) -> Result<(), ControllerRuntimeError> {
         let mut pending = read_pending(&snapshot)?;
         loop {
@@ -575,6 +576,9 @@ impl<'a> PortableControllerReconciler<'a> {
                         message: error.to_string(),
                         transient: matches!(error, crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable),
                     })?;
+                    if session_replaced(known_sessions, &snapshot) {
+                        mode = ReconcileMode::SessionReplacement;
+                    }
                     pending = read_pending(&snapshot)?;
                     continue;
                 }
@@ -594,6 +598,9 @@ impl<'a> PortableControllerReconciler<'a> {
             })?;
             if current.authoritative_version().is_after(snapshot.authoritative_version()) == Some(true) {
                 snapshot = current;
+                if session_replaced(known_sessions, &snapshot) {
+                    mode = ReconcileMode::SessionReplacement;
+                }
                 pending = read_pending(&snapshot)?;
                 continue;
             }
