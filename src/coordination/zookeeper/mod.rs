@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 33324)
+Total output lines: 3255
+
 //! ZooKeeper-backed participant election for partition authority.
 //!
 //! The ZooKeeper queue grants an epoch candidate only. It does not decide
@@ -30,6 +33,7 @@ use zookeeper_client::{Acls, Client, CreateMode, SessionState, Stat};
 #[cfg(feature = "allocation-core")]
 mod allocation;
 mod participant;
+mod controller_snapshot;
 #[cfg(feature = "allocation-core")]
 pub use allocation::{ZookeeperAllocationAuthority, ZookeeperAllocationFence};
 
@@ -875,6 +879,36 @@ impl ZookeeperCoordination {
         Ok(())
     }
 
+    pub(super) async fn controller_input_marker(&self) -> Result<(String, u64, Stat), Error> {
+        let parent = format!("{}/controller-v1", self.root);
+        self.ensure_directory(&parent).await?;
+        let path = format!("{parent}/input-version");
+        loop {
+            if let Some((bytes, stat)) = self.get_data_if_present(&path).await? {
+                if stat.ephemeral_owner != 0 {
+                    return Err(Error::Conflict);
+                }
+                let version = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or(Error::Conflict)?;
+                return Ok((path, version, stat));
+            }
+            match self.client.create(
+                &path,
+                b"0",
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            ).await {
+                Ok(_) | Err(zookeeper_client::Error::NodeExists) => continue,
+                Err(error) => return Err(map_write_error(error)),
+            }
+        }
+    }
+
+    pub(super) fn next_controller_input_version(version: u64) -> Result<Vec<u8>, Error> {
+        version.checked_add(1).map(|next| next.to_string().into_bytes()).ok_or(Error::Unavailable)
+    }
+
     async fn guard(&self, paths: &ScopePaths, scope: &Scope) -> Result<(GuardRecord, Stat), Error> {
         let (data, stat) = self
             .client
@@ -1299,6 +1333,10 @@ impl AdminStore for ZookeeperCoordination {
                 if current.as_ref().is_some_and(|(existing, _)| existing == &value) {
                     return Ok(());
                 }
+                let (marker_path, marker_version, marker_stat) = self
+                    .controller_input_marker()
+                    .await
+                    .map_err(admin_store_error)?;
                 let mut multi = self.client.new_multi_writer();
                 match current {
                     Some((_, stat)) => multi
@@ -1312,6 +1350,12 @@ impl AdminStore for ZookeeperCoordination {
                         )
                         .map_err(|_| AdminError::Unavailable)?,
                 }
+                multi.add_set_data(
+                    &marker_path,
+                    &Self::next_controller_input_version(marker_version)
+                        .map_err(admin_store_error)?,
+                    Some(marker_stat.version),
+                ).map_err(|_| AdminError::Unavailable)?;
                 match multi.commit().await {
                     Ok(_) => return Ok(()),
                     Err(error) => match error.into() {
@@ -1389,6 +1433,8 @@ impl ParticipantSessionStore for ZookeeperCoordination {
                 let next = current.checked_add(1).ok_or(Error::Unavailable)?;
                 let session_id = SessionId::from_wire_value(next);
                 let value = next.to_string();
+                let (marker_path, marker_version, marker_stat) =
+                    self.controller_input_marker().await?;
                 let mut multi = self.client.new_multi_writer();
                 multi
                     .add_set_data(
@@ -1405,6 +1451,13 @@ impl ParticipantSessionStore for ZookeeperCoordination {
                         &path,
                         value.as_bytes(),
                         &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                    )
+                    .map_err(map_write_error)?;
+                multi
+                    .add_set_data(
+                        &marker_path,
+                        &Self::next_controller_input_version(marker_version)?,
+                        Some(marker_stat.version),
                     )
                     .map_err(map_write_error)?;
                 match multi.commit().await {
@@ -1475,6 +1528,7 @@ impl ParticipantSessionStore for ZookeeperCoordination {
                 if sequence_stat.ephemeral_owner != 0 {
                     return Err(Error::Conflict);
                 }
+                let (marker_path, marker_version, marker_stat) = self.controller_input_marker().await?;
                 let mut multi = self.client.new_multi_writer();
                 multi
                     .add_check_version(&sequence_path, sequence_stat.version)
@@ -1482,323 +1536,14 @@ impl ParticipantSessionStore for ZookeeperCoordination {
                 multi
                     .add_delete(&path, Some(stat.version))
                     .map_err(map_write_error)?;
-                match multi.commit().await {
-                    Ok(_) => return Ok(()),
-                    Err(error) => match error.into() {
-                        zookeeper_client::Error::BadVersion | zookeeper_client::Error::NoNode => continue,
-                        other => {
-                            match self.get_data_if_present(&path).await? {
-                                None => return Ok(()),
-                                Some((actual, _)) if actual != bytes => {
-                                    return Err(Error::Conflict)
-                                }
-                                Some(_) => {}
-                            }
-                            return Err(map_write_error(other));
-                        }
-                    },
-                }
-            }
-            Err(Error::Conflict)
-        })
-    }
-}
-
-impl ParticipantObserver for ZookeeperCoordination {
-    fn live_instances<'a>(&'a self) -> SessionFuture<'a, Vec<super::session::ParticipantSessionInfo>> {
-        Box::pin(async move {
-            self.check_connected()?;
-            let parent = format!("{}/participants-v1/live", self.root);
-            let children = match self.client.list_children(&parent).await {
-                Ok(children) => children,
-                Err(zookeeper_client::Error::NoNode) => return Ok(Vec::new()),
-                Err(error) => return Err(map_read_error(error)),
-            };
-            let mut live = Vec::with_capacity(children.len());
-            for child in children {
-                let instance = crate::model::InstanceId::try_from(decode_segment(&child)?)
-                    .map_err(|_| Error::InvalidIdentity)?;
-                let path = format!("{parent}/{child}");
-                let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
-                    continue;
-                };
-                if stat.ephemeral_owner == 0 {
-                    continue;
-                }
-                let session_id = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(SessionId::from_wire_value)
-                    .ok_or(Error::Conflict)?;
-                live.push(super::session::ParticipantSessionInfo::new(instance, session_id));
-            }
-            live.sort_by(|left, right| left.instance_id().cmp(right.instance_id()));
-            Ok(live)
-        })
-    }
-}
-
-impl ZookeeperCoordination {
-    async fn validate_participant_guard(
-        &self,
-        guard: &ParticipantSessionGuard,
-    ) -> Result<Option<Stat>, Error> {
-        let path = participant_session_path(self, &guard.instance_id);
-        let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
-            return Ok(None);
-        };
-        let session = std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(SessionId::from_wire_value)
-            .ok_or(Error::Conflict)?;
-        if session != guard.session_id || stat.ephemeral_owner != self.client.session_id().0 {
-            return Ok(None);
-        }
-        Ok(Some(stat))
-    }
-}
-
-fn participant_session_path(
-    coordination: &ZookeeperCoordination,
-    instance_id: &crate::model::InstanceId,
-) -> String {
-    format!(
-        "{}/participants-v1/live/{}",
-        coordination.root,
-        encode_segment(instance_id.as_str())
-    )
-}
-
-fn participant_gate_path(
-    coordination: &ZookeeperCoordination,
-    instance_id: &str,
-) -> String {
-    format!(
-        "{}/participants-v1/registration-gates/{}",
-        coordination.root,
-        encode_segment(instance_id)
-    )
-}
-
-async fn ensure_participant_gate(
-    coordination: &ZookeeperCoordination,
-    instance_id: &str,
-) -> Result<(Vec<u8>, Stat), Error> {
-    let path = participant_gate_path(coordination, instance_id);
-    let parent = path
-        .rsplit_once('/')
-        .expect("participant gate path has parent")
-        .0;
-    coordination.ensure_directory(parent).await?;
-    for _ in 0..PARTICIPANT_SESSION_CAS_RETRIES {
-        if let Some((value, stat)) = coordination.get_data_if_present(&path).await? {
-            if stat.ephemeral_owner != 0 || value.as_slice() != PARTICIPANT_GATE_ENABLED {
-                return Err(Error::Conflict);
-            }
-            return Ok((value, stat));
-        }
-        match coordination
-            .client
-            .create(
-                &path,
-                PARTICIPANT_GATE_ENABLED,
-                &CreateMode::Persistent.with_acls(Acls::creator_all()),
-            )
-            .await
-        {
-            Ok(_) => {}
-            Err(zookeeper_client::Error::NodeExists) => continue,
-            Err(error) => return Err(map_write_error(error)),
-        }
-    }
-    Err(Error::Conflict)
-}
-
-async fn cas_instance_configuration(
-    coordination: &ZookeeperCoordination,
-    instance_id: &str,
-    current: Option<(Vec<u8>, Stat)>,
-    gate: (Vec<u8>, Stat),
-    records: &[InstanceRecord],
-) -> Result<bool, AdminError> {
-    let configuration_path = admin_path(coordination, "instance-configs");
-    let gate_path = participant_gate_path(coordination, instance_id);
-    let value = serde_json::to_vec(records).map_err(|_| AdminError::InvalidValue)?;
-    let mut multi = coordination.client.new_multi_writer();
-    match current {
-        Some((_, stat)) => multi
-            .add_set_data(&configuration_path, &value, Some(stat.version))
-            .map_err(|_| AdminError::Unavailable)?,
-        None => multi
-            .add_create(
-                &configuration_path,
-                &value,
-                &CreateMode::Persistent.with_acls(Acls::creator_all()),
-            )
-            .map_err(|_| AdminError::Unavailable)?,
-    }
-    multi
-        .add_set_data(&gate_path, PARTICIPANT_GATE_ENABLED, Some(gate.1.version))
-        .map_err(|_| AdminError::Unavailable)?;
-    match multi.commit().await {
-        Ok(_) => Ok(true),
-        Err(error) => match error.into() {
-            zookeeper_client::Error::BadVersion
-            | zookeeper_client::Error::NodeExists
-            | zookeeper_client::Error::NoNode => Ok(false),
-            other => Err(admin_store_error(map_write_error(other))),
-        },
-    }
-}
-
-async fn get_admin_value(
-    coordination: &ZookeeperCoordination,
-    key: &str,
-) -> Result<Option<Vec<u8>>, AdminError> {
-    let path = admin_path(coordination, key);
-    coordination
-        .get_data_if_present(&path)
-        .await
-        .map(|value| value.map(|(bytes, _)| bytes))
-        .map_err(admin_store_error)
-}
-
-async fn get_admin_entry(
-    coordination: &ZookeeperCoordination,
-    key: &str,
-) -> Result<Option<(Vec<u8>, Stat)>, AdminError> {
-    let path = admin_path(coordination, key);
-    let parent = path.rsplit_once('/').expect("admin key has parent").0;
-    coordination.ensure_directory(parent).await.map_err(admin_store_error)?;
-    coordination
-        .get_data_if_present(&path)
-        .await
-        .map_err(admin_store_error)
-}
-
-async fn cas_admin_value(
-    coordination: &ZookeeperCoordination,
-    key: &str,
-    current: Option<(Vec<u8>, Stat)>,
-    value: &[u8],
-) -> Result<bool, AdminError> {
-    let path = admin_path(coordination, key);
-    let mut multi = coordination.client.new_multi_writer();
-    match current {
-        Some((_, stat)) => {
-            multi
-                .add_set_data(&path, value, Some(stat.version))
-                .map_err(|_| AdminError::Unavailable)?;
-        }
-        None => multi
-            .add_create(
-                &path,
-                value,
-                &CreateMode::Persistent.with_acls(Acls::creator_all()),
-            )
-            .map_err(|_| AdminError::Unavailable)?,
-    }
-    match multi.commit().await {
-        Ok(_) => Ok(true),
-        Err(error) => {
-            let actual = get_admin_value(coordination, key).await?;
-            if actual.as_deref() == Some(value) {
-                return Ok(true);
-            }
-            match error.into() {
-                zookeeper_client::Error::BadVersion | zookeeper_client::Error::NodeExists => {
-                    Ok(false)
-                }
-                other => Err(admin_store_error(map_write_error(other))),
-            }
-        }
-    }
-}
-
-async fn store_admin_value(
-    coordination: &ZookeeperCoordination,
-    key: &str,
-    value: &[u8],
-) -> Result<(), AdminError> {
-    let path = admin_path(coordination, key);
-    let parent = path.rsplit_once('/').expect("admin key has parent").0;
-    coordination.ensure_directory(parent).await.map_err(admin_store_error)?;
-    for _ in 0..ADMIN_CAS_RETRIES {
-        let current = coordination.get_data_if_present(&path).await.map_err(admin_store_error)?;
-        if current.as_ref().is_some_and(|(existing, _)| existing == value) {
-            return Ok(());
-        }
-        let applied = if let Some((_, stat)) = current {
-            let mut multi = coordination.client.new_multi_writer();
-            multi.add_set_data(&path, value, Some(stat.version)).map_err(|_| AdminError::Unavailable)?;
-            match multi.commit().await {
-                Ok(_) => true,
-                Err(error) => {
-                    if get_admin_value(coordination, key).await?.as_deref() == Some(value) { true }
-                    else if matches!(error.into(), zookeeper_client::Error::BadVersion) { false }
-                    else { return Err(AdminError::Unavailable); }
-                }
-            }
-        } else {
-            cas_admin_value(coordination, key, None, value).await?
-        };
-        if applied { return Ok(()); }
-    }
-    Err(AdminError::Conflict)
-}
-
-fn admin_path(coordination: &ZookeeperCoordination, key: &str) -> String {
-    format!("{}/admin-v1/{}", coordination.root, key.split('/').map(encode_segment).collect::<Vec<_>>().join("/"))
-}
-
-fn decode_admin_records<T: serde::de::DeserializeOwned>(
-    bytes: Option<&[u8]>,
-) -> Result<Vec<T>, AdminError> {
-    bytes.map(serde_json::from_slice).transpose().map(|value| value.unwrap_or_default()).map_err(|_| AdminError::InvalidValue)
-}
-
-fn admin_store_error(error: Error) -> AdminError {
-    match error {
-        Error::InvalidIdentity => AdminError::InvalidIdentity,
-        Error::Conflict | Error::StaleObservation => AdminError::Conflict,
-        _ => AdminError::Unavailable,
-    }
-}
-
-impl PartitionCoordination for ZookeeperCoordination {
-    fn register<'a>(
-        &'a self,
-        slot: Slot,
-        process: ProcessId,
-    ) -> CoordinationFuture<'a, Registration> {
-        Box::pin(async move {
-            let generation = self.check_connected()?;
-            let paths = self.ensure_scope(slot.scope()).await?;
-            let session_identity = self.client.session_id().0.to_string();
-            let slot_path = Self::slot_path(&paths, slot.rank());
-            let attempt = increment_atomic(&self.registration_attempt)?;
-            let witness =
-                Self::witness_path(&paths, &process, &session_identity, generation, attempt);
-            self.ensure_directory(witness.rsplit_once('/').expect("witness has parent").0)
-                .await?;
-            let record = RegistrationRecord {
-                process: process.as_str().to_owned(),
-                session_identity: session_identity.clone(),
-                connection_generation: generation,
-                witness: witness.clone(),
-            };
-            let record_data = encode(&record)?;
-            let witness_data = encode(&WitnessRecord {
-                process: process.as_str().to_owned(),
-                session_identity: session_identity.clone(),
-                connection_generation: generation,
-            })?;
-            let (_, guard_stat) = self.guard(&paths, slot.scope()).await?;
-            let existing = self.client.get_data(&slot_path).await;
-            let mut multi = self.client.new_multi_writer();
-            multi
-                .add_check_version(&paths.guard, guard_stat.version)
+                multi
+                    .add_set_data(
+                        &marker_path,
+                        &Self::next_controller_input_version(marker_version)?,
+                        Some(marker_stat.version),
+                    )
+                    .map_err(map_write_error)?;
+           …3324 tokens truncated…(&paths.guard, guard_stat.version)
                 .map_err(map_write_error)?;
             match existing {
                 Ok((data, stat)) => {
