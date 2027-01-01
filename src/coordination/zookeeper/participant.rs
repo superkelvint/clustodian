@@ -163,6 +163,8 @@ impl ParticipantTransitionStore for ZookeeperCoordination {
             let state_parent = state_path.rsplit_once('/').expect("current state path parent").0;
             self.ensure_directory(state_parent).await.map_err(port_error)?;
             let existing_state = self.get_data_if_present(&state_path).await.map_err(port_error)?;
+            let (marker_path, marker_version, marker_stat) =
+                self.controller_input_marker().await.map_err(port_error)?;
             let mut multi = self.client.new_multi_writer();
             multi.add_check_version(&session_path, session_stat.version).map_err(|_| PortError::Invalid)?;
             multi.add_check_version(&queue, queue_version).map_err(|_| PortError::Invalid)?;
@@ -173,6 +175,12 @@ impl ParticipantTransitionStore for ZookeeperCoordination {
                 (None, Some((_, stat))) => multi.add_delete(&state_path, Some(stat.version)).map_err(|_| PortError::Invalid)?,
                 (None, None) => {},
             }
+            multi.add_set_data(
+                &marker_path,
+                &ZookeeperCoordination::next_controller_input_version(marker_version)
+                    .map_err(port_error)?,
+                Some(marker_stat.version),
+            ).map_err(|_| PortError::Invalid)?;
             match multi.commit().await {
                 Ok(_) => Ok(ParticipantTransitionCompletion::Applied(version(queue_version.saturating_add(1)))),
                 Err(error) => {
