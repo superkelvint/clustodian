@@ -264,9 +264,27 @@ impl PortableCluster {
                 let scope = slot.scope().clone();
                 let partitions = self.partition_coordination();
                 let registration = partitions.register(slot, process).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
-                let candidate = partitions.join(&registration, join_id).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
-                let observation = partitions.observe(&scope).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
-                let claim = partitions.acquire(&candidate, &observation, round).await.map_err(PortableControllerLeadershipError::Zookeeper)?;
+                let candidate = match partitions.join(&registration, join_id).await {
+                    Ok(candidate) => candidate,
+                    Err(error) => {
+                        let _ = partitions.withdraw(&registration).await;
+                        return Err(PortableControllerLeadershipError::Zookeeper(error));
+                    }
+                };
+                let observation = match partitions.observe(&scope).await {
+                    Ok(observation) => observation,
+                    Err(error) => {
+                        let _ = partitions.withdraw(&registration).await;
+                        return Err(PortableControllerLeadershipError::Zookeeper(error));
+                    }
+                };
+                let claim = match partitions.acquire(&candidate, &observation, round).await {
+                    Ok(claim) => claim,
+                    Err(error) => {
+                        let _ = partitions.withdraw(&registration).await;
+                        return Err(PortableControllerLeadershipError::Zookeeper(error));
+                    }
+                };
                 Ok(PortableControllerLeadership::Zookeeper { cluster: self.clone(), scope, registration, claim })
             }
             _ => Err(PortableControllerLeadershipError::BackendMismatch),
