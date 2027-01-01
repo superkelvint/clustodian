@@ -294,6 +294,15 @@ impl PortableCluster {
         }
     }
 
+    /// Build a controller loop over the shared provider-neutral ports.
+    #[cfg(feature = "etcd-runtime")]
+    pub fn controller_reconciler(&self) -> crate::controller::PortableControllerReconciler<'_> {
+        crate::controller::PortableControllerReconciler::new(
+            self.controller_snapshots(),
+            self.controller_outputs(),
+        )
+    }
+
     #[cfg(feature = "etcd-runtime")]
     pub fn from_etcd(backend: crate::coordination::etcd::EtcdCoordination) -> Self {
         let backend = Arc::new(backend);
