@@ -1,5 +1,5 @@
-//! Provider-neutral application handle for portable administration, participant
-//! sessions, descriptors, and partition elections.
+//! Provider-neutral application handle for portable administration, controller
+//! reconciliation, participant workflows, allocation, descriptors, and elections.
 
 use crate::coordination::admin::{AdminFuture, AdminStore};
 use crate::coordination::descriptor::DescriptorStore;
@@ -25,8 +25,9 @@ pub enum PortableControllerElectionConfig {
 
 /// Leadership acquired through the provider-neutral cluster handle.
 ///
-/// Call [`relinquish`](Self::relinquish) during graceful shutdown. A ZooKeeper
-/// registration is also withdrawn on drop when a Tokio runtime is available.
+/// Call [`relinquish`](Self::relinquish) during graceful shutdown. Dropping a
+/// ZooKeeper capability schedules best-effort registration withdrawal when a
+/// Tokio runtime is available.
 pub enum PortableControllerLeadership {
     #[cfg(feature = "etcd-runtime")]
     Etcd(crate::election::Leadership),
