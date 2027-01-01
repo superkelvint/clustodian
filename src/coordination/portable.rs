@@ -311,7 +311,12 @@ impl PortableCluster {
                         .election_order()
                         .first()
                         .is_some_and(|head| head.join_id == *candidate.join_id());
-                    if !is_head || observation.claim().is_some() {
+                    let same_round_is_current = observation.claim().is_some_and(|current| {
+                        current.process() == candidate.registration().process()
+                            && current.session_identity() == candidate.registration().session_identity()
+                            && current.round() == &round
+                    });
+                    if !is_head || (observation.claim().is_some() && !same_round_is_current) {
                         observation = match partitions.changed(&observation).await {
                             Ok(_) => match partitions.observe(&scope).await {
                                 Ok(observation) => observation,
