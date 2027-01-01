@@ -769,6 +769,11 @@ impl crate::coordination::portable::ClusterPorts for Cluster {
         Box::pin(self.portable.acquire_controller_leadership(config))
     }
 
+    #[cfg(feature = "etcd-runtime")]
+    fn controller_reconciler(&self) -> crate::controller::PortableControllerReconciler<'_> {
+        self.portable.controller_reconciler()
+    }
+
     fn participant_runtime(
         &self,
         instance: InstanceId,
