@@ -6,7 +6,13 @@ use crate::transition::TransitionMessage;
 
 const QUEUE_KEY: &str = "participants-v1/controller-output/pending-transitions";
 
-fn port_error(_: Error) -> PortError { PortError::Unavailable }
+fn port_error(error: Error) -> PortError {
+    match error {
+        Error::InvalidIdentity => PortError::Invalid,
+        Error::Conflict | Error::StaleObservation => PortError::Stale,
+        _ => PortError::Unavailable,
+    }
+}
 
 fn queue_path(store: &ZookeeperCoordination) -> String { format!("{}/{}", store.root, QUEUE_KEY) }
 
