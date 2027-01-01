@@ -1,9 +1,20 @@
 use super::{CoordinationError, EtcdCoordination, WatchError};
 use crate::coordination::controller_snapshot::{
     ControllerInputSnapshot, ControllerInputValue, ControllerSnapshotError, ControllerSnapshotFuture,
-    ControllerSnapshotStore, ControllerSnapshotView, ControllerVersion,
+    ControllerOutputStore, ControllerOutputUpdate, ControllerPublicationError,
+    ControllerPublicationFence, ControllerPublicationReceipt, ControllerSnapshotStore,
+    ControllerSnapshotView, ControllerVersion,
 };
 use std::collections::BTreeMap;
+
+impl EtcdCoordination {
+    pub fn controller_publication_fence(
+        &self,
+        authority: crate::election::ControllerAuthority,
+    ) -> ControllerPublicationFence {
+        ControllerPublicationFence::new("etcd", authority)
+    }
+}
 
 pub(crate) fn convert(snapshot: super::CoordinationSnapshot) -> ControllerInputSnapshot {
     let version = ControllerVersion::new("etcd", snapshot.revision().value() as u64);
@@ -60,6 +71,46 @@ impl ControllerSnapshotStore for EtcdCoordination {
                     Err(_) => return Err(ControllerSnapshotError::Unavailable),
                 }
             }
+        })
+    }
+}
+
+impl ControllerOutputStore for EtcdCoordination {
+    fn publish<'a>(&'a self, update: &'a ControllerOutputUpdate) -> crate::coordination::controller_snapshot::ControllerPublishFuture<'a> {
+        Box::pin(async move {
+            if update.fence.provider() != "etcd" || update.expected_input.provider() != "etcd" {
+                return Err(ControllerPublicationError::Invalid);
+            }
+            let authority = update.fence.authority::<crate::election::ControllerAuthority>()
+                .ok_or(ControllerPublicationError::Invalid)?;
+            let observed = i64::try_from(update.expected_input.token())
+                .map_err(|_| ControllerPublicationError::Invalid)?;
+            let revision = super::Revision::new(observed)
+                .map_err(|_| ControllerPublicationError::Invalid)?;
+            let pending_revision = match &update.expected_pending {
+                Some(value) if value.provider() == "etcd" => Some(
+                    super::Revision::new(i64::try_from(value.token()).map_err(|_| ControllerPublicationError::Invalid)?)
+                        .map_err(|_| ControllerPublicationError::Invalid)?,
+                ),
+                Some(_) => return Err(ControllerPublicationError::Invalid),
+                None => None,
+            };
+            let fence = authority.commit_fence(revision, update.live_sessions.clone());
+            let version = self
+                .publish_controller_outputs_with_fence(
+                    &fence,
+                    &update.external_view,
+                    &update.pending_transitions,
+                    pending_revision,
+                )
+                .await
+                .map_err(|error| match error {
+                    CoordinationError::StaleRevision => ControllerPublicationError::StaleInput,
+                    CoordinationError::StaleController => ControllerPublicationError::StaleAuthority,
+                    CoordinationError::InvalidValue | CoordinationError::InvalidKey => ControllerPublicationError::Invalid,
+                    _ => ControllerPublicationError::Unavailable,
+                })?;
+            Ok(ControllerPublicationReceipt::new(ControllerVersion::new("etcd", version.value() as u64)))
         })
     }
 }
