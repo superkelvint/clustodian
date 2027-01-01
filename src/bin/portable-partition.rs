@@ -15,9 +15,19 @@ use clustodian::model::{PartitionId, ResourceId};
 use clustodian::transition::TransitionMessage;
 use clustodian::{
     ClusterPorts, InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster,
-    ResourceSpec, ThrottleSpec,
+    PortableHandlerFuture, PortableTransitionHandler, ResourceSpec,
+    ThrottleSpec,
 };
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+struct ExampleTransitionHandler;
+
+impl PortableTransitionHandler for ExampleTransitionHandler {
+    fn transition<'a>(&'a self, _message: &'a TransitionMessage) -> PortableHandlerFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 #[cfg(feature = "allocation-core")]
 struct ExampleEvidenceVerifier;
@@ -164,48 +174,14 @@ async fn run_portable_workflow(
     if !queued {
         return Err("participant transition queue did not return the enqueued message".into());
     }
-    let current_state = cluster
-        .participant_transitions()
-        .current_state(&session, "portable-resource", "portable-resource_0")
-        .await?
-        .unwrap_or(clustodian::model::State::new("OFFLINE")?);
-    match clustodian::participant_policy::decide_participant_transition(
-        &clustodian::model::leader_standby(),
-        &current_state,
-        session.session_id(),
-        &transition,
-    )? {
-        clustodian::participant_policy::ParticipantTransitionDecision::Apply { target }
-            if target.as_str() == "STANDBY" => {}
-        _ => return Err("shared participant policy rejected the portable transition".into()),
-    }
-    let claim = cluster.participant_transitions().claim(&session, &transition).await?;
-    let claim_version = match claim {
-        clustodian::ParticipantTransitionClaim::Claimed(version) => version,
-        clustodian::ParticipantTransitionClaim::Withdrawn => {
-            return Err("participant transition was withdrawn before claim".into());
-        }
-        clustodian::ParticipantTransitionClaim::SessionLost => {
-            return Err("participant session was lost before transition claim".into());
-        }
-    };
-    match cluster
-        .participant_transitions()
-        .complete(
-            &session,
-            &claim_version,
-            &transition,
-            Some(clustodian::model::State::new("STANDBY")?),
-        )
-        .await?
-    {
-        clustodian::ParticipantTransitionCompletion::Applied(_) => {}
-        clustodian::ParticipantTransitionCompletion::AlreadyCompleted => {
-            return Err("participant transition completed before this workflow".into());
-        }
-        clustodian::ParticipantTransitionCompletion::SessionLost => {
-            return Err("participant session was lost before transition completion".into());
-        }
+    let runtime = cluster.participant_runtime(
+        session.instance_id().clone(),
+        clustodian::model::leader_standby(),
+        Arc::new(ExampleTransitionHandler),
+        std::time::Duration::from_secs(15),
+    );
+    if runtime.drain_pending_once(&session).await? != 1 {
+        return Err("portable participant runtime did not complete one transition".into());
     }
     if cluster
         .participant_transitions()
