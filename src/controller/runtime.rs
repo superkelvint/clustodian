@@ -31,6 +31,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(feature = "etcd-runtime")]
 use std::time::Duration;
 
 const INSTANCE_CONFIGS_KEY: &str = "controller/instance-configs";
@@ -125,6 +126,7 @@ impl ControllerRuntimeError {
         }
     }
 
+    #[cfg(feature = "etcd-runtime")]
     fn is_transient(&self) -> bool {
         self.transient
     }
