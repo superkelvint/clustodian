@@ -167,6 +167,26 @@ async fn exercise_admin_contract(cluster: &dyn ClusterPorts) {
     };
     admin.put_instance(instance.clone()).await.unwrap();
     admin.put_instance(instance).await.unwrap();
+    let admin_instance = clustodian::model::InstanceId::new("replica-admin").unwrap();
+    let live_admin_instance = cluster
+        .sessions()
+        .register_instance(admin_instance, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin.remove_instance("replica-admin".to_owned()).await,
+        Err(clustodian::coordination::admin::AdminError::InstanceStillLive)
+    ));
+    cluster.sessions().close(&live_admin_instance).await.unwrap();
+    admin.remove_instance("replica-admin".to_owned()).await.unwrap();
+    admin.remove_instance("replica-admin".to_owned()).await.unwrap();
+    admin
+        .put_instance(InstanceSpec {
+            instance_id: "replica-admin".to_owned(),
+            zone: "zone-a".to_owned(),
+        })
+        .await
+        .unwrap();
     let resource = ResourceSpec {
         name: "admin-resource".to_owned(),
         partitions: 2,
