@@ -52,9 +52,9 @@ etcd-runtime = ["dep:etcd-client"]
 partition-election = []
 zookeeper = ["partition-election", "dep:zookeeper-client"]
 # Provider-independent allocation data types, validation, and authority contracts.
-allocation-core = []
+allocation-core = ["dep:sha2"]
 # Compatibility bundle for the existing etcd-backed allocation worker.
-controller-assigned = ["allocation-core", "etcd-runtime", "dep:sha2"]
+controller-assigned = ["allocation-core", "etcd-runtime"]
 shuttle = ["dep:shuttle", "dep:shuttle-tokio", "shuttle-tokio/shuttle"]
 m13-failpoints = ["dep:fail", "fail/failpoints"]
 
