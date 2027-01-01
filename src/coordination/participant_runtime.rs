@@ -4,6 +4,7 @@ use super::participant::{
     ParticipantTransitionClaim, ParticipantTransitionCompletion, ParticipantTransitionError,
     ParticipantTransitionStore, TransitionQueueVersion,
 };
+use super::observer::ParticipantObserver;
 use super::session::{ParticipantSessionGuard, ParticipantSessionStore};
 use crate::model::{InstanceId, State, StateModelDefinition};
 use crate::transition::TransitionMessage;
@@ -51,9 +52,24 @@ impl std::fmt::Display for PortableParticipantError {
 
 impl std::error::Error for PortableParticipantError {}
 
+impl PortableParticipantError {
+    fn recoverable(&self) -> bool {
+        matches!(
+            self,
+            Self::Session(
+                super::partition::Error::Disconnected
+                    | super::partition::Error::Expired
+                    | super::partition::Error::Unavailable
+                    | super::partition::Error::UnknownCompletion
+            ) | Self::Transition(ParticipantTransitionError::Unavailable)
+        )
+    }
+}
+
 /// Shared session and transition loop for either coordination provider.
 pub struct PortableParticipantRuntime {
     sessions: Arc<dyn ParticipantSessionStore>,
+    observer: Arc<dyn ParticipantObserver>,
     transitions: Arc<dyn ParticipantTransitionStore>,
     instance: InstanceId,
     model: StateModelDefinition,
@@ -64,13 +80,14 @@ pub struct PortableParticipantRuntime {
 impl PortableParticipantRuntime {
     pub fn new(
         sessions: Arc<dyn ParticipantSessionStore>,
+        observer: Arc<dyn ParticipantObserver>,
         transitions: Arc<dyn ParticipantTransitionStore>,
         instance: InstanceId,
         model: StateModelDefinition,
         handler: Arc<dyn PortableTransitionHandler>,
         lease_ttl: Duration,
     ) -> Self {
-        Self { sessions, transitions, instance, model, handler, lease_ttl }
+        Self { sessions, observer, transitions, instance, model, handler, lease_ttl }
     }
 
     /// Drain currently queued transitions for an already registered session.
@@ -103,38 +120,72 @@ impl PortableParticipantRuntime {
     where
         F: Future<Output = ()> + Send,
     {
-        let session = self.sessions.register_instance(self.instance.clone(), self.lease_ttl)
-            .await.map_err(PortableParticipantError::Session)?;
-        let result = self.run_registered(&session, shutdown).await;
-        let close = self.sessions.close(&session).await.map_err(PortableParticipantError::Session);
-        match (result, close) {
-            (Err(error), _) => Err(error),
-            (Ok(()), Err(error)) => Err(error),
-            (Ok(()), Ok(())) => Ok(()),
+        tokio::pin!(shutdown);
+        loop {
+            let session = loop {
+                tokio::select! {
+                    () = shutdown.as_mut() => return Ok(()),
+                    result = self.sessions.register_instance(self.instance.clone(), self.lease_ttl) => {
+                        match result {
+                            Ok(session) => break session,
+                            Err(super::partition::Error::Conflict) => {
+                                let current = tokio::select! {
+                                    () = shutdown.as_mut() => return Ok(()),
+                                    result = self.observer.live_instances() => result.map_err(PortableParticipantError::Session)?,
+                                };
+                                if !current.iter().any(|entry| entry.instance_id() == &self.instance) {
+                                    return Err(PortableParticipantError::Session(super::partition::Error::Conflict));
+                                }
+                            }
+                            Err(super::partition::Error::Disconnected
+                                | super::partition::Error::Unavailable
+                                | super::partition::Error::UnknownCompletion) => {}
+                            Err(error) => return Err(PortableParticipantError::Session(error)),
+                        }
+                        tokio::select! {
+                            () = shutdown.as_mut() => return Ok(()),
+                            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                    }
+                }
+            };
+            let result = self.run_registered(&session, &mut shutdown).await;
+            let close = self.sessions.close(&session).await.map_err(PortableParticipantError::Session);
+            if result.is_ok() {
+                return close;
+            }
+            let retry = result.as_ref().err().is_some_and(PortableParticipantError::recoverable);
+            if !retry { return result; }
+            tokio::select! {
+                () = shutdown.as_mut() => return Ok(()),
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
         }
     }
 
     async fn run_registered<F>(
         &self,
         session: &ParticipantSessionGuard,
-        shutdown: F,
+        shutdown: &mut std::pin::Pin<&mut F>,
     ) -> Result<(), PortableParticipantError>
     where
         F: Future<Output = ()> + Send,
     {
-        tokio::pin!(shutdown);
         let mut snapshot = self.transitions.snapshot().await.map_err(transition_error)?;
         let mut keepalive = tokio::time::interval(Duration::from_millis(250));
         loop {
             while let Some(message) = snapshot.messages.iter().find(|message| {
                 message.instance == self.instance.as_str() && !message.message_id.is_empty()
             }).cloned() {
-                let _ = self.process(session, &snapshot.version, &message).await?;
+                let outcome = self.process(session, &snapshot.version, &message).await?;
+                if matches!(outcome, ParticipantTransitionCompletion::SessionLost) {
+                    return Err(PortableParticipantError::Session(super::partition::Error::Expired));
+                }
                 snapshot = self.transitions.snapshot().await.map_err(transition_error)?;
             }
             let seen = snapshot.version.clone();
             tokio::select! {
-                () = &mut shutdown => return Ok(()),
+                () = shutdown.as_mut() => return Ok(()),
                 changed = self.transitions.changed(&seen) => {
                     snapshot = changed.map_err(transition_error)?;
                 }
