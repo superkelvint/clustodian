@@ -164,9 +164,14 @@ async fn run_portable_workflow(
     if !queued {
         return Err("participant transition queue did not return the enqueued message".into());
     }
+    let current_state = cluster
+        .participant_transitions()
+        .current_state(&session, "portable-resource", "portable-resource_0")
+        .await?
+        .unwrap_or(clustodian::model::State::new("OFFLINE")?);
     match clustodian::participant_policy::decide_participant_transition(
         &clustodian::model::leader_standby(),
-        &clustodian::model::State::new("OFFLINE")?,
+        &current_state,
         session.session_id(),
         &transition,
     )? {
@@ -201,6 +206,16 @@ async fn run_portable_workflow(
         clustodian::ParticipantTransitionCompletion::SessionLost => {
             return Err("participant session was lost before transition completion".into());
         }
+    }
+    if cluster
+        .participant_transitions()
+        .current_state(&session, "portable-resource", "portable-resource_0")
+        .await?
+        .as_ref()
+        .map(clustodian::model::State::as_str)
+        != Some("STANDBY")
+    {
+        return Err("participant transition did not publish the resulting state".into());
     }
     cluster.sessions().close(&session).await?;
     if cluster
