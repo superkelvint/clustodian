@@ -750,6 +750,10 @@ impl crate::coordination::portable::ClusterPorts for Cluster {
         &self.coordination
     }
 
+    fn participant_transitions(&self) -> &dyn crate::coordination::participant::ParticipantTransitionStore {
+        self.portable.participant_transitions()
+    }
+
     fn observer(&self) -> &dyn ParticipantObserver {
         &self.coordination
     }
