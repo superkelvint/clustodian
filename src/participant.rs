@@ -868,7 +868,7 @@ async fn drain_workers_without_session(
 }
 
 async fn drain_workers_with_session(
-    backend: &EtcdCoordination,
+    sessions: &dyn ParticipantSessionStore,
     session: &crate::coordination::etcd::EtcdParticipantSession,
     workers: &mut ParticipantWorkers,
 ) -> Result<(), ParticipantRuntimeError> {
@@ -880,7 +880,7 @@ async fn drain_workers_with_session(
                 handle_worker_result(worker)?;
             }
             _ = keepalive.tick() => {
-                backend
+                sessions
                     .keep_alive(&guard)
                     .await
                     .map_err(ParticipantRuntimeError::Session)?;
@@ -918,7 +918,7 @@ async fn reconnect<H>(
 }
 
 async fn keep_alive_until_available<F>(
-    backend: &EtcdCoordination,
+    sessions: &dyn ParticipantSessionStore,
     session: &ParticipantSessionGuard,
     mut shutdown: std::pin::Pin<&mut F>,
     last_keepalive: &mut tokio::time::Instant,
@@ -931,7 +931,7 @@ where
         if last_keepalive.elapsed() >= lease_ttl {
             return Ok(KeepaliveOutcome::Expired);
         }
-        match backend.session_current(session).await {
+        match sessions.session_current(session).await {
             Ok(false) => return Ok(KeepaliveOutcome::Expired),
             Ok(true) => {}
             Err(SessionError::Unavailable | SessionError::Disconnected) => {
@@ -947,8 +947,8 @@ where
             }
             Err(error) => return Err(ParticipantRuntimeError::Session(error)),
         }
-        match backend.keep_alive(session).await {
-            Ok(()) => match backend.session_current(session).await {
+        match sessions.keep_alive(session).await {
+            Ok(()) => match sessions.session_current(session).await {
                 Ok(true) => {
                     *last_keepalive = tokio::time::Instant::now();
                     return Ok(KeepaliveOutcome::Healthy);
