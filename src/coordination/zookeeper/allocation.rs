@@ -311,6 +311,9 @@ impl ZookeeperAllocationAuthority {
         if resource.as_str().is_empty() {
             return Err(AuthorityError::InvalidTransition(String::from("invalid resource")));
         }
+        if self.fence.claim().scope().resource() != &resource {
+            return Err(AuthorityError::StaleExpected);
+        }
         let config_path = super::admin_path(
             &self.coordination,
             &format!("resources/{}", resource.as_str()),
