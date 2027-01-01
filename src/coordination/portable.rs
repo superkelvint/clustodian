@@ -35,6 +35,19 @@ pub enum PortableControllerLeadership {
     },
 }
 
+#[cfg(feature = "allocation-core")]
+impl PortableControllerLeadership {
+    /// Return the opaque native token consumed by shared allocation ports.
+    pub fn allocation_token(&self) -> AllocationLeadership {
+        match self {
+            #[cfg(feature = "etcd-runtime")]
+            Self::Etcd(leadership) => AllocationLeadership::Etcd(leadership.authority()),
+            #[cfg(feature = "zookeeper")]
+            Self::Zookeeper { claim, .. } => AllocationLeadership::Zookeeper(claim.clone()),
+        }
+    }
+}
+
 impl crate::coordination::controller_snapshot::ControllerLeadership for PortableControllerLeadership {
     fn publication_fence(&self) -> crate::coordination::controller_snapshot::ControllerPublicationFence {
         match self {
