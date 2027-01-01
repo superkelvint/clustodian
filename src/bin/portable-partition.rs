@@ -109,20 +109,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     #[cfg(feature = "allocation-core")]
-    let leadership = ClusterPorts::acquire_controller_leadership(&*cluster, leadership).await?;
+    let leadership = Arc::new(ClusterPorts::acquire_controller_leadership(&*cluster, leadership).await?);
     #[cfg(feature = "allocation-core")]
     let allocation_leadership = leadership.allocation_token();
 
     #[cfg(all(feature = "allocation-core", feature = "etcd-runtime"))]
     let controller_task = {
         let task_cluster = Arc::clone(&cluster);
-        let task_leadership = leadership;
+        let task_leadership = Arc::clone(&leadership);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let ports: &dyn ClusterPorts = task_cluster.as_ref();
             let reconciler = ports.controller_reconciler();
             let mut shutdown = Box::pin(async move { let _ = stopped.await; });
-            reconciler.run_until(&task_leadership, shutdown.as_mut()).await
+            reconciler.run_until(task_leadership.as_ref(), shutdown.as_mut()).await
         });
         (stop, task)
     };
@@ -134,6 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = controller_task.0.send(());
             controller_task.1.await??;
         }
+        leadership.relinquish().await?;
         result
     }
     #[cfg(not(feature = "allocation-core"))]
