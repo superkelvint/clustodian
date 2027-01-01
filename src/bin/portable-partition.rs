@@ -1,6 +1,11 @@
 //! Run one partition election workflow against either supported provider.
 
 use clustodian::coordination::descriptor::DescriptorScope;
+#[cfg(feature = "allocation-core")]
+use clustodian::coordination::allocation::{
+    AllocationAuthority, AllocationId, Change, ChangeId, Expected, Scope as AllocationScope,
+    StoreBinding,
+};
 use clustodian::coordination::partition::{
     ActivationId, JoinId, ProcessId, ReadyBinding, RoundId, Scope, Slot,
 };
@@ -40,17 +45,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let cluster = PortableCluster::connect(config).await?;
-    run_portable_workflow(&cluster).await
+    #[cfg(feature = "allocation-core")]
+    let leadership = if cluster.backend_kind() == clustodian::BackendKind::Etcd {
+        cluster
+            .acquire_etcd_leadership(clustodian::election::ControllerElectionConfig {
+                cluster: "portable-example".to_owned(),
+                controller_id: format!("portable-controller-{}", std::process::id()),
+                lease_ttl_ms: 5_000,
+            })
+            .await?
+    } else {
+        None
+    };
+    #[cfg(feature = "allocation-core")]
+    {
+        run_portable_workflow(&cluster, leadership.as_ref()).await
+    }
+    #[cfg(not(feature = "allocation-core"))]
+    {
+        run_portable_workflow(&cluster).await
+    }
 }
 
 async fn run_portable_workflow(
     cluster: &dyn ClusterPorts,
+    #[cfg(feature = "allocation-core")]
+    leadership: Option<&clustodian::election::Leadership>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     cluster.admin().ensure_cluster("portable-example".to_owned()).await?;
     cluster
         .admin()
         .put_instance(InstanceSpec {
             instance_id: "portable-replica".to_owned(),
+            zone: "portable-zone".to_owned(),
+        })
+        .await?;
+    cluster
+        .admin()
+        .put_instance(InstanceSpec {
+            instance_id: "portable-allocation".to_owned(),
             zone: "portable-zone".to_owned(),
         })
         .await?;
@@ -207,6 +240,61 @@ async fn run_portable_workflow(
     {
         return Err("elected participant was not visible as ready".into());
     }
+
+    #[cfg(feature = "allocation-core")]
+    {
+        let allocation_scope = AllocationScope::new(
+            scope.cluster_incarnation().to_owned(),
+            scope.resource().clone(),
+            scope.resource_incarnation().to_owned(),
+            scope.partition().clone(),
+            scope.configuration_digest().to_owned(),
+        )?;
+        let allocation_leadership = match cluster.backend_kind() {
+            clustodian::BackendKind::Etcd => clustodian::AllocationLeadership::Etcd(
+                leadership
+                    .ok_or("etcd controller leadership was not acquired")?
+                    .authority(),
+            ),
+            clustodian::BackendKind::Zookeeper => {
+                clustodian::AllocationLeadership::Zookeeper(claim.clone())
+            }
+        };
+        cluster
+            .assign_resource_authority(&allocation_leadership, "portable-resource")
+            .await?;
+        let allocation_authority = cluster.allocation_authority(allocation_leadership)?;
+        let allocation_session = cluster
+            .sessions()
+            .register_instance(
+                clustodian::model::InstanceId::new("portable-allocation")?,
+                std::time::Duration::from_secs(15),
+            )
+            .await?;
+        let allocation_state = allocation_authority.read(&allocation_scope).await?;
+        let expected = Expected {
+            scope: allocation_scope,
+            revision: allocation_state.revision,
+            term: allocation_state.term,
+            generation: allocation_state.generation,
+            change: ChangeId::sequenced("portable-workflow", 1, "bootstrap")?,
+        };
+        let binding = StoreBinding::new(
+            AllocationId::new("portable-copy")?,
+            "portable-store",
+            allocation_session.instance_id().clone(),
+            allocation_session.session_id(),
+        )?;
+        let allocation_receipt = allocation_authority
+            .submit(expected, Change::AddRecovering(binding))
+            .await?;
+        cluster.sessions().close(&allocation_session).await?;
+        println!(
+            "allocation generation {} committed",
+            allocation_receipt.generation.value()
+        );
+    }
+
     elections.withdraw(&member).await?;
     if elections.observe(&scope).await?.ready_owner().is_some() {
         return Err("withdrawn participant remained visible as ready".into());
