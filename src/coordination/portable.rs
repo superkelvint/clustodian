@@ -177,6 +177,16 @@ impl PortableCluster {
         }
     }
 
+    /// Return the provider's atomic controller output port.
+    pub fn controller_outputs(&self) -> &dyn crate::coordination::controller_snapshot::ControllerOutputStore {
+        match self.backend.as_ref() {
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(backend) => backend.as_ref(),
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(backend) => backend.as_ref(),
+        }
+    }
+
     #[cfg(feature = "etcd-runtime")]
     pub fn from_etcd(backend: crate::coordination::etcd::EtcdCoordination) -> Self {
         let backend = Arc::new(backend);
@@ -508,6 +518,7 @@ pub trait ClusterPorts: Send + Sync {
     fn sessions(&self) -> &dyn ParticipantSessionStore;
     fn participant_transitions(&self) -> &dyn crate::coordination::participant::ParticipantTransitionStore;
     fn controller_snapshots(&self) -> &dyn crate::coordination::controller_snapshot::ControllerSnapshotStore;
+    fn controller_outputs(&self) -> &dyn crate::coordination::controller_snapshot::ControllerOutputStore;
     fn participant_runtime(
         &self,
         instance: crate::model::InstanceId,
@@ -564,6 +575,10 @@ impl ClusterPorts for PortableCluster {
 
     fn controller_snapshots(&self) -> &dyn crate::coordination::controller_snapshot::ControllerSnapshotStore {
         PortableCluster::controller_snapshots(self)
+    }
+
+    fn controller_outputs(&self) -> &dyn crate::coordination::controller_snapshot::ControllerOutputStore {
+        PortableCluster::controller_outputs(self)
     }
 
     fn participant_runtime(
