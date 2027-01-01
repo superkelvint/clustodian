@@ -5,7 +5,7 @@ use crate::coordination::participant::{
     TransitionQueueVersion,
 };
 use crate::coordination::session::{session_is_current, ParticipantSessionGuard};
-use crate::model::{InstanceId, State};
+use crate::model::{InstanceId, PartitionId, ResourceId, State};
 use crate::transition::TransitionMessage;
 
 fn error(_: CoordinationError) -> ParticipantTransitionError {
@@ -49,6 +49,31 @@ impl ParticipantTransitionStore for EtcdCoordination {
                 TransitionClaim::Claimed(revision) => Ok(ParticipantTransitionClaim::Claimed(version(revision))),
                 TransitionClaim::Withdrawn => Ok(ParticipantTransitionClaim::Withdrawn),
                 TransitionClaim::SessionLost => Ok(ParticipantTransitionClaim::SessionLost),
+            }
+        })
+    }
+
+    fn current_state<'a>(&'a self, session: &'a ParticipantSessionGuard, resource: &'a str, partition: &'a str) -> ParticipantTransitionFuture<'a, Option<State>> {
+        Box::pin(async move {
+            let resource = ResourceId::try_from(resource).map_err(|_| ParticipantTransitionError::Invalid)?;
+            let partition = PartitionId::try_from(partition).map_err(|_| ParticipantTransitionError::Invalid)?;
+            self.current_state(session.instance_id(), session.session_id(), &resource, &partition).await.map_err(error)
+        })
+    }
+
+    fn discard<'a>(&'a self, expected: &'a TransitionQueueVersion, message: &'a TransitionMessage) -> ParticipantTransitionFuture<'a, ParticipantTransitionCompletion> {
+        Box::pin(async move {
+            let (provider, queue, token) = expected.parts();
+            if provider != "etcd" || queue != PENDING_TRANSITIONS_KEY { return Err(ParticipantTransitionError::Invalid); }
+            let revision = token.parse::<i64>().map_err(|_| ParticipantTransitionError::Invalid)?;
+            let revision = Revision::new(revision).map_err(|_| ParticipantTransitionError::Invalid)?;
+            match self.remove_pending_transition(revision, &message.message_id).await.map_err(error)? {
+                true => {
+                    let next = self.get_metadata(PENDING_TRANSITIONS_KEY).await.map_err(error)?
+                        .ok_or(ParticipantTransitionError::Stale)?.revision();
+                    Ok(ParticipantTransitionCompletion::Applied(version(next)))
+                }
+                false => Ok(ParticipantTransitionCompletion::AlreadyCompleted),
             }
         })
     }
