@@ -21,7 +21,8 @@ pub use coordination::admin::{
 };
 #[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
 pub use coordination::controller_snapshot::{
-    ControllerInputSnapshot, ControllerInputValue, ControllerSnapshotError,
+    ControllerInputSnapshot, ControllerInputValue, ControllerSnapshotError, ControllerLeadership,
+    ControllerLeadershipLostFuture,
     ControllerOutputStore, ControllerOutputUpdate, ControllerPublicationError,
     ControllerPublicationFence, ControllerPublicationReceipt, ControllerPublishFuture,
     ControllerSnapshotFuture, ControllerSnapshotStore, ControllerSnapshotView, ControllerVersion,
@@ -52,6 +53,8 @@ pub use coordination::descriptor::{
 #[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
 pub use coordination::portable::{
     BackendKind, ClusterPorts, PortableBackendConfig, PortableBackendError, PortableCluster,
+    ControllerLeadershipAcquireFuture, PortableControllerElectionConfig,
+    PortableControllerLeadership, PortableControllerLeadershipError,
 };
 #[cfg(all(
     feature = "allocation-core",
