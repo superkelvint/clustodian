@@ -649,6 +649,8 @@ pub trait ClusterPorts: Send + Sync {
     fn controller_snapshots(&self) -> &dyn crate::coordination::controller_snapshot::ControllerSnapshotStore;
     fn controller_outputs(&self) -> &dyn crate::coordination::controller_snapshot::ControllerOutputStore;
     fn acquire_controller_leadership<'a>(&'a self, config: PortableControllerElectionConfig) -> ControllerLeadershipAcquireFuture<'a>;
+    #[cfg(feature = "etcd-runtime")]
+    fn controller_reconciler(&self) -> crate::controller::PortableControllerReconciler<'_>;
     fn participant_runtime(
         &self,
         instance: crate::model::InstanceId,
@@ -712,6 +714,10 @@ impl ClusterPorts for PortableCluster {
     }
     fn acquire_controller_leadership<'a>(&'a self, config: PortableControllerElectionConfig) -> ControllerLeadershipAcquireFuture<'a> {
         Box::pin(PortableCluster::acquire_controller_leadership(self, config))
+    }
+    #[cfg(feature = "etcd-runtime")]
+    fn controller_reconciler(&self) -> crate::controller::PortableControllerReconciler<'_> {
+        PortableCluster::controller_reconciler(self)
     }
 
     fn participant_runtime(
