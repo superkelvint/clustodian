@@ -59,13 +59,12 @@ impl ControllerSnapshotStore for EtcdCoordination {
         Box::pin(async move {
             if seen.provider() != "etcd" { return Err(ControllerSnapshotError::Invalid); }
             loop {
-                // Start after the full snapshot revision so derived output
-                // writes are not replayed on every wait. They are ignored
-                // below because they do not advance the authoritative input
-                // version.
+                // Start after the full snapshot revision. Output-only writes
+                // may cause one harmless wake, while live-instance deletes
+                // must wake even when no durable input marker was advanced.
                 let (snapshot, mut watch) = self.snapshot_and_watch_namespace().await.map_err(map_error)?;
                 let snapshot = convert(snapshot);
-                if snapshot.authoritative_version().token() > seen.token() { return Ok(snapshot); }
+                if snapshot.version().token() > seen.token() { return Ok(snapshot); }
                 match watch.next().await {
                     Ok(event) if is_controller_input_event(event.key()) => {
                         return self
@@ -74,7 +73,14 @@ impl ControllerSnapshotStore for EtcdCoordination {
                             .map(convert)
                             .map_err(map_error);
                     }
-                    Ok(_) | Err(WatchError::Compacted { .. }) => continue,
+                    Ok(_) => continue,
+                    Err(WatchError::Compacted { .. }) => {
+                        let current = self.controller_snapshot().await.map_err(map_error)?;
+                        let current = convert(current);
+                        if current.version().token() > seen.token() {
+                            return Ok(current);
+                        }
+                    }
                     Err(_) => return Err(ControllerSnapshotError::Unavailable),
                 }
             }
