@@ -169,6 +169,13 @@ async fn run_portable_workflow(
         PartitionId::new("partition-0")?,
         "sha256:portable-example-v1",
     )?;
+    #[cfg(feature = "allocation-core")]
+    {
+        let allocation = cluster.allocation_reader().read(&scope).await?;
+        if allocation.scope != scope {
+            return Err("allocation reader returned a different scope".into());
+        }
+    }
     let elections = cluster.partition_coordination();
     let member = elections
         .register(
