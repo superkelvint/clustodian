@@ -308,7 +308,7 @@ impl PortableCluster {
     }
 
     /// Build a controller loop over the shared provider-neutral ports.
-    #[cfg(feature = "etcd-runtime")]
+    #[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
     pub fn controller_reconciler(&self) -> crate::controller::PortableControllerReconciler<'_> {
         crate::controller::PortableControllerReconciler::new(
             self.controller_snapshots(),
@@ -649,7 +649,7 @@ pub trait ClusterPorts: Send + Sync {
     fn controller_snapshots(&self) -> &dyn crate::coordination::controller_snapshot::ControllerSnapshotStore;
     fn controller_outputs(&self) -> &dyn crate::coordination::controller_snapshot::ControllerOutputStore;
     fn acquire_controller_leadership<'a>(&'a self, config: PortableControllerElectionConfig) -> ControllerLeadershipAcquireFuture<'a>;
-    #[cfg(feature = "etcd-runtime")]
+    #[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
     fn controller_reconciler(&self) -> crate::controller::PortableControllerReconciler<'_>;
     fn participant_runtime(
         &self,
@@ -715,7 +715,7 @@ impl ClusterPorts for PortableCluster {
     fn acquire_controller_leadership<'a>(&'a self, config: PortableControllerElectionConfig) -> ControllerLeadershipAcquireFuture<'a> {
         Box::pin(PortableCluster::acquire_controller_leadership(self, config))
     }
-    #[cfg(feature = "etcd-runtime")]
+    #[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
     fn controller_reconciler(&self) -> crate::controller::PortableControllerReconciler<'_> {
         PortableCluster::controller_reconciler(self)
     }
