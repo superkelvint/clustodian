@@ -103,6 +103,19 @@ pub trait ParticipantTransitionStore: Send + Sync {
         message: &'a TransitionMessage,
     ) -> ParticipantTransitionFuture<'a, ParticipantTransitionClaim>;
 
+    fn current_state<'a>(
+        &'a self,
+        session: &'a ParticipantSessionGuard,
+        resource: &'a str,
+        partition: &'a str,
+    ) -> ParticipantTransitionFuture<'a, Option<State>>;
+
+    fn discard<'a>(
+        &'a self,
+        expected: &'a TransitionQueueVersion,
+        message: &'a TransitionMessage,
+    ) -> ParticipantTransitionFuture<'a, ParticipantTransitionCompletion>;
+
     fn complete<'a>(
         &'a self,
         session: &'a ParticipantSessionGuard,
