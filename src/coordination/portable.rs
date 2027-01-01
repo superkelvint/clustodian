@@ -90,29 +90,24 @@ impl crate::coordination::controller_snapshot::ControllerLeadership for Portable
         })
     }
 
-    fn relinquish<'a>(&'a self) -> crate::coordination::controller_snapshot::ControllerLeadershipReleaseFuture<'a> {
+    fn relinquish<'a>(&'a mut self) -> crate::coordination::controller_snapshot::ControllerLeadershipReleaseFuture<'a> {
         Box::pin(async move {
-            match self {
-                #[cfg(feature = "etcd-runtime")]
-                Self::Etcd(_) => Ok(()),
-                #[cfg(feature = "zookeeper")]
-                Self::Zookeeper { cluster, registration, .. } => cluster
-                    .partition_coordination()
-                    .withdraw(registration)
-                    .await
-                    .map_err(|_| crate::coordination::controller_snapshot::ControllerLeadershipReleaseError::Unavailable),
-            }
+            PortableControllerLeadership::relinquish(self)
+                .await
+                .map_err(|_| crate::coordination::controller_snapshot::ControllerLeadershipReleaseError::Unavailable)
         })
     }
 }
 
 impl PortableControllerLeadership {
-    /// Withdraw the ZooKeeper controller registration. etcd releases its
-    /// controller lease when the native leadership handle is dropped.
-    pub async fn relinquish(&self) -> Result<(), PortableControllerLeadershipError> {
+    /// Release provider-native controller leadership and its registration.
+    pub async fn relinquish(&mut self) -> Result<(), PortableControllerLeadershipError> {
         match self {
             #[cfg(feature = "etcd-runtime")]
-            Self::Etcd(_) => Ok(()),
+            Self::Etcd(leadership) => leadership
+                .relinquish()
+                .await
+                .map_err(PortableControllerLeadershipError::Etcd),
             #[cfg(feature = "zookeeper")]
             Self::Zookeeper { cluster, registration, .. } => cluster
                 .partition_coordination()
