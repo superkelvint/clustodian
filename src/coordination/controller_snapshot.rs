@@ -1,12 +1,17 @@
 //! Provider-neutral controller input snapshot boundary.
 
 use crate::model::ParticipantSessionSnapshot;
+use crate::model::{InstanceId, SessionId};
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 pub type ControllerSnapshotFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ControllerInputSnapshot, ControllerSnapshotError>> + Send + 'a>>;
+pub type ControllerPublishFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ControllerPublicationReceipt, ControllerPublicationError>> + Send + 'a>>;
 
 /// Provider-scoped monotone revision for one controller snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,6 +93,89 @@ impl ControllerSnapshotView for ControllerInputSnapshot {
         self.metadata.iter().map(|(key, value)| (key.as_str(), value.value())).collect()
     }
     fn participants(&self) -> &ParticipantSessionSnapshot { &self.participants }
+}
+
+/// Opaque provider-issued leadership proof used by one output transaction.
+#[derive(Clone)]
+pub struct ControllerPublicationFence {
+    provider: String,
+    authority: Arc<dyn Any + Send + Sync>,
+}
+
+impl ControllerPublicationFence {
+    /// Wrap one provider-native controller leadership proof for publication.
+    pub fn new<T: Any + Send + Sync>(provider: impl Into<String>, authority: T) -> Self {
+        Self { provider: provider.into(), authority: Arc::new(authority) }
+    }
+    pub fn provider(&self) -> &str { &self.provider }
+    pub(crate) fn authority<T: Any>(&self) -> Option<&T> { self.authority.downcast_ref() }
+}
+
+/// One atomic write of controller-owned external view and pending transitions.
+#[derive(Clone)]
+pub struct ControllerOutputUpdate {
+    pub(crate) fence: ControllerPublicationFence,
+    pub(crate) expected_input: ControllerVersion,
+    pub(crate) expected_pending: Option<ControllerVersion>,
+    pub(crate) live_sessions: BTreeMap<InstanceId, SessionId>,
+    pub(crate) external_view: String,
+    pub(crate) pending_transitions: String,
+}
+
+impl ControllerOutputUpdate {
+    pub fn new(
+        fence: ControllerPublicationFence,
+        snapshot: &ControllerInputSnapshot,
+        external_view: String,
+        pending_transitions: String,
+    ) -> Result<Self, ControllerPublicationError> {
+        if fence.provider() != snapshot.authoritative_version().provider() {
+            return Err(ControllerPublicationError::Invalid);
+        }
+        let expected_pending = snapshot.metadata().get("controller/output/pending-transitions")
+            .map(|value| value.version().clone());
+        let live_sessions = snapshot.participants().live_instances().iter()
+            .map(|(instance, live)| (instance.clone(), live.session_id()))
+            .collect();
+        Ok(Self {
+            fence,
+            expected_input: snapshot.authoritative_version().clone(),
+            expected_pending,
+            live_sessions,
+            external_view,
+            pending_transitions,
+        })
+    }
+}
+
+/// Provider-neutral atomic controller output boundary.
+pub trait ControllerOutputStore: Send + Sync {
+    fn publish<'a>(&'a self, update: &'a ControllerOutputUpdate) -> ControllerPublishFuture<'a>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControllerPublicationError { StaleInput, StaleAuthority, Invalid, Unavailable }
+
+impl std::fmt::Display for ControllerPublicationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::StaleInput => "controller inputs changed before publication",
+            Self::StaleAuthority => "controller authority is no longer current",
+            Self::Invalid => "controller publication data is invalid",
+            Self::Unavailable => "controller output provider is unavailable",
+        })
+    }
+}
+impl std::error::Error for ControllerPublicationError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ControllerPublicationReceipt {
+    version: ControllerVersion,
+}
+
+impl ControllerPublicationReceipt {
+    pub(crate) fn new(version: ControllerVersion) -> Self { Self { version } }
+    pub fn version(&self) -> &ControllerVersion { &self.version }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
