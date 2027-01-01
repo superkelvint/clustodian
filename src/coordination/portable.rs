@@ -226,6 +226,36 @@ impl PortableCluster {
         }
     }
 
+    /// Construct the provider-selected participant runtime from shared ports.
+    pub fn participant_runtime(
+        &self,
+        instance: crate::model::InstanceId,
+        model: crate::model::StateModelDefinition,
+        handler: Arc<dyn crate::coordination::participant_runtime::PortableTransitionHandler>,
+        lease_ttl: std::time::Duration,
+    ) -> crate::coordination::participant_runtime::PortableParticipantRuntime {
+        let (sessions, transitions): (
+            Arc<dyn ParticipantSessionStore>,
+            Arc<dyn crate::coordination::participant::ParticipantTransitionStore>,
+        ) = match self.backend.as_ref() {
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(backend) => {
+                let sessions: Arc<dyn ParticipantSessionStore> = Arc::clone(backend);
+                let transitions: Arc<dyn crate::coordination::participant::ParticipantTransitionStore> = Arc::clone(backend);
+                (sessions, transitions)
+            }
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(backend) => {
+                let sessions: Arc<dyn ParticipantSessionStore> = Arc::clone(backend);
+                let transitions: Arc<dyn crate::coordination::participant::ParticipantTransitionStore> = Arc::clone(backend);
+                (sessions, transitions)
+            }
+        };
+        crate::coordination::participant_runtime::PortableParticipantRuntime::new(
+            sessions, transitions, instance, model, handler, lease_ttl,
+        )
+    }
+
     /// Access provider-neutral allocation state reads when allocation support
     /// is enabled for both the selected backend and the crate build.
     #[cfg(feature = "allocation-core")]
@@ -464,6 +494,13 @@ pub trait ClusterPorts: Send + Sync {
     fn admin(&self) -> &dyn AdminStore;
     fn sessions(&self) -> &dyn ParticipantSessionStore;
     fn participant_transitions(&self) -> &dyn crate::coordination::participant::ParticipantTransitionStore;
+    fn participant_runtime(
+        &self,
+        instance: crate::model::InstanceId,
+        model: crate::model::StateModelDefinition,
+        handler: Arc<dyn crate::coordination::participant_runtime::PortableTransitionHandler>,
+        lease_ttl: std::time::Duration,
+    ) -> crate::coordination::participant_runtime::PortableParticipantRuntime;
     fn observer(&self) -> &dyn ParticipantObserver;
     fn descriptors(&self) -> &dyn DescriptorStore;
     fn partition_coordination(&self) -> &dyn PartitionCoordination;
@@ -507,12 +544,22 @@ impl ClusterPorts for PortableCluster {
         PortableCluster::sessions(self)
     }
 
-    fn observer(&self) -> &dyn ParticipantObserver {
-        PortableCluster::observer(self)
-    }
-
     fn participant_transitions(&self) -> &dyn crate::coordination::participant::ParticipantTransitionStore {
         PortableCluster::participant_transitions(self)
+    }
+
+    fn participant_runtime(
+        &self,
+        instance: crate::model::InstanceId,
+        model: crate::model::StateModelDefinition,
+        handler: Arc<dyn crate::coordination::participant_runtime::PortableTransitionHandler>,
+        lease_ttl: std::time::Duration,
+    ) -> crate::coordination::participant_runtime::PortableParticipantRuntime {
+        PortableCluster::participant_runtime(self, instance, model, handler, lease_ttl)
+    }
+
+    fn observer(&self) -> &dyn ParticipantObserver {
+        PortableCluster::observer(self)
     }
 
     fn descriptors(&self) -> &dyn DescriptorStore {
