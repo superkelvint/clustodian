@@ -1,0 +1,235 @@
+//! Portable participant session and transition lifecycle.
+
+use super::participant::{
+    ParticipantTransitionClaim, ParticipantTransitionCompletion, ParticipantTransitionError,
+    ParticipantTransitionStore, TransitionQueueVersion,
+};
+use super::session::{ParticipantSessionGuard, ParticipantSessionStore};
+use crate::model::{InstanceId, State, StateModelDefinition};
+use crate::transition::TransitionMessage;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub type PortableHandlerFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(), PortableHandlerError>> + Send + 'a>>;
+
+/// Application callback for one portable participant transition.
+pub trait PortableTransitionHandler: Send + Sync {
+    fn transition<'a>(&'a self, message: &'a TransitionMessage) -> PortableHandlerFuture<'a>;
+}
+
+/// A callback failure that either becomes ERROR state or leaves work retryable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PortableHandlerError {
+    Application,
+    Fatal(String),
+}
+
+/// Errors returned by the portable participant lifecycle.
+#[derive(Debug)]
+pub enum PortableParticipantError {
+    Session(super::partition::Error),
+    Transition(ParticipantTransitionError),
+    Handler(String),
+    InvalidMessage,
+    Contention,
+}
+
+impl std::fmt::Display for PortableParticipantError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session(error) => error.fmt(formatter),
+            Self::Transition(error) => error.fmt(formatter),
+            Self::Handler(error) => write!(formatter, "participant handler failed: {error}"),
+            Self::InvalidMessage => formatter.write_str("invalid participant transition message"),
+            Self::Contention => formatter.write_str("participant queue contention exceeded retry bound"),
+        }
+    }
+}
+
+impl std::error::Error for PortableParticipantError {}
+
+/// Shared session and transition loop for either coordination provider.
+pub struct PortableParticipantRuntime {
+    sessions: Arc<dyn ParticipantSessionStore>,
+    transitions: Arc<dyn ParticipantTransitionStore>,
+    instance: InstanceId,
+    model: StateModelDefinition,
+    handler: Arc<dyn PortableTransitionHandler>,
+    lease_ttl: Duration,
+}
+
+impl PortableParticipantRuntime {
+    pub fn new(
+        sessions: Arc<dyn ParticipantSessionStore>,
+        transitions: Arc<dyn ParticipantTransitionStore>,
+        instance: InstanceId,
+        model: StateModelDefinition,
+        handler: Arc<dyn PortableTransitionHandler>,
+        lease_ttl: Duration,
+    ) -> Self {
+        Self { sessions, transitions, instance, model, handler, lease_ttl }
+    }
+
+    /// Drain currently queued transitions for an already registered session.
+    pub async fn drain_pending_once(
+        &self,
+        session: &ParticipantSessionGuard,
+    ) -> Result<usize, PortableParticipantError> {
+        if !self.sessions.session_current(session).await.map_err(PortableParticipantError::Session)? {
+            return Err(PortableParticipantError::Session(super::partition::Error::Expired));
+        }
+        let mut completed = 0;
+        let mut snapshot = self.transitions.snapshot().await.map_err(transition_error)?;
+        loop {
+            let Some(message) = snapshot.messages.iter().find(|message| {
+                message.instance == self.instance.as_str() && !message.message_id.is_empty()
+            }).cloned() else { return Ok(completed); };
+            match self.process(session, &snapshot.version, &message).await? {
+                ParticipantTransitionCompletion::Applied(_) => completed += 1,
+                ParticipantTransitionCompletion::AlreadyCompleted => {}
+                ParticipantTransitionCompletion::SessionLost => {
+                    return Err(PortableParticipantError::Session(super::partition::Error::Expired));
+                }
+            }
+            snapshot = self.transitions.snapshot().await.map_err(transition_error)?;
+        }
+    }
+
+    /// Register, process transitions, keep the session alive, and close it on shutdown.
+    pub async fn run_until<F>(self, shutdown: F) -> Result<(), PortableParticipantError>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        let session = self.sessions.register_instance(self.instance.clone(), self.lease_ttl)
+            .await.map_err(PortableParticipantError::Session)?;
+        let result = self.run_registered(&session, shutdown).await;
+        let close = self.sessions.close(&session).await.map_err(PortableParticipantError::Session);
+        match (result, close) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
+    async fn run_registered<F>(
+        &self,
+        session: &ParticipantSessionGuard,
+        shutdown: F,
+    ) -> Result<(), PortableParticipantError>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        tokio::pin!(shutdown);
+        let mut snapshot = self.transitions.snapshot().await.map_err(transition_error)?;
+        let mut keepalive = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            while let Some(message) = snapshot.messages.iter().find(|message| {
+                message.instance == self.instance.as_str() && !message.message_id.is_empty()
+            }).cloned() {
+                let _ = self.process(session, &snapshot.version, &message).await?;
+                snapshot = self.transitions.snapshot().await.map_err(transition_error)?;
+            }
+            tokio::select! {
+                () = &mut shutdown => return Ok(()),
+                changed = self.transitions.changed(&snapshot.version) => {
+                    snapshot = changed.map_err(transition_error)?;
+                }
+                _ = keepalive.tick() => {
+                    self.sessions.keep_alive(session).await.map_err(PortableParticipantError::Session)?;
+                }
+            }
+        }
+    }
+
+    async fn process(
+        &self,
+        session: &ParticipantSessionGuard,
+        queue_version: &TransitionQueueVersion,
+        message: &TransitionMessage,
+    ) -> Result<ParticipantTransitionCompletion, PortableParticipantError> {
+        let current = self.transitions.current_state(session, &message.resource, &message.partition)
+            .await.map_err(transition_error)?
+            .unwrap_or_else(|| self.model.initial_state().clone());
+        let target = match crate::participant_policy::decide_participant_transition(
+            &self.model, &current, session.session_id(), message,
+        ).map_err(|_| PortableParticipantError::InvalidMessage)? {
+            crate::participant_policy::ParticipantTransitionDecision::Apply { target } => target,
+            crate::participant_policy::ParticipantTransitionDecision::Discard => {
+                return self.discard(queue_version.clone(), message).await;
+            }
+        };
+        let mut queue_version = queue_version.clone();
+        let mut claim = None;
+        for _ in 0..256 {
+            match self.transitions.claim(session, message).await {
+                Ok(ParticipantTransitionClaim::Claimed(version)) => { claim = Some(version); break; }
+                Ok(ParticipantTransitionClaim::Withdrawn) => return Ok(ParticipantTransitionCompletion::AlreadyCompleted),
+                Ok(ParticipantTransitionClaim::SessionLost) => {
+                    let _ = self.discard(queue_version.clone(), message).await;
+                    return Ok(ParticipantTransitionCompletion::SessionLost);
+                }
+                Err(ParticipantTransitionError::Stale) => {
+                    let latest = self.transitions.snapshot().await.map_err(transition_error)?;
+                    if !latest.messages.iter().any(|queued| queued == message) {
+                        return Ok(ParticipantTransitionCompletion::AlreadyCompleted);
+                    }
+                    queue_version = latest.version;
+                }
+                Err(error) => return Err(transition_error(error)),
+            }
+        }
+        let mut expected = claim.ok_or(PortableParticipantError::Contention)?;
+        let result = self.handler.transition(message).await;
+        let resulting_state = match result {
+            Ok(()) if target.is_dropped() => None,
+            Ok(()) => Some(target),
+            Err(PortableHandlerError::Application) => Some(State::try_from("ERROR").expect("ERROR is valid")),
+            Err(PortableHandlerError::Fatal(error)) => return Err(PortableParticipantError::Handler(error)),
+        };
+        for _ in 0..256 {
+            match self.transitions.complete(session, &expected, message, resulting_state.clone()).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(ParticipantTransitionError::Stale) => {
+                    let latest = self.transitions.snapshot().await.map_err(transition_error)?;
+                    if !latest.messages.iter().any(|queued| queued == message) {
+                        return Ok(ParticipantTransitionCompletion::AlreadyCompleted);
+                    }
+                    expected = latest.version;
+                }
+                Err(error) => return Err(transition_error(error)),
+            }
+        }
+        Err(PortableParticipantError::Contention)
+    }
+
+    async fn discard(
+        &self,
+        mut expected: TransitionQueueVersion,
+        message: &TransitionMessage,
+    ) -> Result<ParticipantTransitionCompletion, PortableParticipantError> {
+        for _ in 0..256 {
+            match self.transitions.discard(&expected, message).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(ParticipantTransitionError::Stale) => {
+                    let latest = self.transitions.snapshot().await.map_err(transition_error)?;
+                    if !latest.messages.iter().any(|queued| queued == message) {
+                        return Ok(ParticipantTransitionCompletion::AlreadyCompleted);
+                    }
+                    expected = latest.version;
+                }
+                Err(error) => return Err(transition_error(error)),
+            }
+        }
+        Err(PortableParticipantError::Contention)
+    }
+}
+
+fn transition_error(error: ParticipantTransitionError) -> PortableParticipantError {
+    match error {
+        ParticipantTransitionError::Invalid => PortableParticipantError::InvalidMessage,
+        other => PortableParticipantError::Transition(other),
+    }
+}
