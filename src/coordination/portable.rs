@@ -89,6 +89,21 @@ impl crate::coordination::controller_snapshot::ControllerLeadership for Portable
             }
         })
     }
+
+    fn relinquish<'a>(&'a self) -> crate::coordination::controller_snapshot::ControllerLeadershipReleaseFuture<'a> {
+        Box::pin(async move {
+            match self {
+                #[cfg(feature = "etcd-runtime")]
+                Self::Etcd(_) => Ok(()),
+                #[cfg(feature = "zookeeper")]
+                Self::Zookeeper { cluster, registration, .. } => cluster
+                    .partition_coordination()
+                    .withdraw(registration)
+                    .await
+                    .map_err(|_| crate::coordination::controller_snapshot::ControllerLeadershipReleaseError::Unavailable),
+            }
+        })
+    }
 }
 
 impl PortableControllerLeadership {
