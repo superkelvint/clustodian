@@ -9,6 +9,16 @@ use crate::coordination::session::ParticipantSessionStore;
 use std::fmt;
 use std::sync::Arc;
 
+/// Provider selected when a portable cluster connection was created.
+///
+/// Applications can include this value in diagnostics without depending on a
+/// provider implementation handle or branching their coordination policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackendKind {
+    Etcd,
+    Zookeeper,
+}
+
 /// Connection choice for all currently portable coordination APIs.
 #[derive(Clone, Debug)]
 pub enum PortableBackendConfig {
@@ -98,6 +108,16 @@ impl PortableCluster {
         }
     }
 
+    /// Return the provider selected for this connection.
+    pub fn backend_kind(&self) -> BackendKind {
+        match self.backend.as_ref() {
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(_) => BackendKind::Etcd,
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(_) => BackendKind::Zookeeper,
+        }
+    }
+
     #[cfg(feature = "etcd-runtime")]
     pub fn from_etcd(backend: crate::coordination::etcd::EtcdCoordination) -> Self {
         let backend = Arc::new(backend);
@@ -165,6 +185,7 @@ impl PortableCluster {
 /// etcd compatibility facade until its controller and participant workflows
 /// have also moved behind shared ports.
 pub trait ClusterPorts: Send + Sync {
+    fn backend_kind(&self) -> BackendKind;
     fn admin(&self) -> &dyn AdminStore;
     fn sessions(&self) -> &dyn ParticipantSessionStore;
     fn observer(&self) -> &dyn ParticipantObserver;
@@ -173,6 +194,10 @@ pub trait ClusterPorts: Send + Sync {
 }
 
 impl ClusterPorts for PortableCluster {
+    fn backend_kind(&self) -> BackendKind {
+        PortableCluster::backend_kind(self)
+    }
+
     fn admin(&self) -> &dyn AdminStore {
         PortableCluster::admin(self)
     }
