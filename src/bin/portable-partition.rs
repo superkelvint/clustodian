@@ -118,12 +118,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let task_cluster = Arc::clone(&cluster);
         let task_leadership = Arc::clone(&leadership);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (ready, is_ready) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let ports: &dyn ClusterPorts = task_cluster.as_ref();
-            let mut reconciler = ports.controller_reconciler();
+            let mut reconciler = ports
+                .controller_reconciler()
+                .on_ready(move || ready.send(()));
             let mut shutdown = Box::pin(async move { let _ = stopped.await; });
             reconciler.run_until(task_leadership.as_ref(), shutdown.as_mut()).await
         });
+        is_ready.await?;
         (stop, task)
     };
     #[cfg(feature = "allocation-core")]
