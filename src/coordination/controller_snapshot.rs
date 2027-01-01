@@ -8,6 +8,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+pub type ControllerLeadershipLostFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Provider-neutral leadership capability used to fence controller output.
+pub trait ControllerLeadership: Send + Sync {
+    fn publication_fence(&self) -> ControllerPublicationFence;
+    fn lost<'a>(&'a self) -> ControllerLeadershipLostFuture<'a>;
+}
+
 pub type ControllerSnapshotFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ControllerInputSnapshot, ControllerSnapshotError>> + Send + 'a>>;
 pub type ControllerPublishFuture<'a> =
