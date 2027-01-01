@@ -145,11 +145,20 @@ impl ControllerAllocationWorker {
         authority: A,
         capacity: usize,
     ) -> (AllocationWorkerHandle, Self) {
+        Self::channel_dyn(Box::new(authority), capacity)
+    }
+
+    /// Build a worker from an authority selected by the application composition
+    /// root. This keeps backend selection outside the shared worker policy.
+    pub fn channel_dyn(
+        authority: Box<dyn AllocationRuntimeAuthority>,
+        capacity: usize,
+    ) -> (AllocationWorkerHandle, Self) {
         let (sender, requests) = mpsc::channel(capacity.max(1));
         (
             AllocationWorkerHandle { sender },
             Self {
-                authority: Box::new(authority),
+                authority,
                 requests,
             },
         )
