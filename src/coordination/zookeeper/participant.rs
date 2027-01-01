@@ -14,6 +14,12 @@ fn version(value: i32) -> TransitionQueueVersion {
     TransitionQueueVersion::new("zookeeper", QUEUE_KEY, value.to_string())
 }
 
+fn current_state_path(store: &ZookeeperCoordination, session: &ParticipantSessionGuard, resource: &str, partition: &str) -> String {
+    format!("{}/participants-v1/current-state/{}/{}/{}/{}", store.root,
+        encode_segment(session.instance_id().as_str()), session.session_id().wire_value(),
+        encode_segment(resource), encode_segment(partition))
+}
+
 async fn ensure_queue(store: &ZookeeperCoordination) -> Result<String, Error> {
     let parent = format!("{}/participants-v1/controller-output", store.root);
     store.ensure_directory(&parent).await?;
@@ -100,6 +106,38 @@ impl ParticipantTransitionStore for ZookeeperCoordination {
         })
     }
 
+    fn current_state<'a>(&'a self, session: &'a ParticipantSessionGuard, resource: &'a str, partition: &'a str) -> ParticipantTransitionFuture<'a, Option<State>> {
+        Box::pin(async move {
+            let path = current_state_path(self, session, resource, partition);
+            match self.get_data_if_present(&path).await.map_err(port_error)? {
+                Some((bytes, _)) => {
+                    let value = std::str::from_utf8(&bytes).map_err(|_| PortError::Invalid)?;
+                    State::try_from(value).map(Some).map_err(|_| PortError::Invalid)
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn discard<'a>(&'a self, expected: &'a TransitionQueueVersion, message: &'a TransitionMessage) -> ParticipantTransitionFuture<'a, ParticipantTransitionCompletion> {
+        Box::pin(async move {
+            let (provider, key, token) = expected.parts();
+            if provider != "zookeeper" || key != QUEUE_KEY { return Err(PortError::Invalid); }
+            let expected_version = token.parse::<i32>().map_err(|_| PortError::Invalid)?;
+            let (queue, mut messages, queue_version) = read_queue(self).await.map_err(port_error)?;
+            if expected_version != queue_version { return Err(PortError::Stale); }
+            let before = messages.len();
+            messages.retain(|candidate| candidate.message_id != message.message_id);
+            if messages.len() == before { return Ok(ParticipantTransitionCompletion::AlreadyCompleted); }
+            let encoded = serde_json::to_vec(&messages).map_err(|_| PortError::Invalid)?;
+            let mut multi = self.client.new_multi_writer();
+            multi.add_check_version(&queue, queue_version).map_err(|_| PortError::Invalid)?;
+            multi.add_set_data(&queue, &encoded, Some(queue_version)).map_err(|_| PortError::Invalid)?;
+            multi.commit().await.map_err(|error| port_error(map_write_error(error)))?;
+            Ok(ParticipantTransitionCompletion::Applied(version(queue_version.saturating_add(1))))
+        })
+    }
+
     fn complete<'a>(&'a self, session: &'a ParticipantSessionGuard, expected: &'a TransitionQueueVersion, message: &'a TransitionMessage, resulting_state: Option<State>) -> ParticipantTransitionFuture<'a, ParticipantTransitionCompletion> {
         Box::pin(async move {
             let (provider, queue_key, token) = expected.parts();
@@ -115,9 +153,7 @@ impl ParticipantTransitionStore for ZookeeperCoordination {
             let Some(session_stat) = self.validate_participant_guard(session).await.map_err(port_error)? else { return Ok(ParticipantTransitionCompletion::SessionLost); };
             messages.remove(index);
             let encoded = serde_json::to_vec(&messages).map_err(|_| PortError::Invalid)?;
-            let state_path = format!("{}/participants-v1/current-state/{}/{}/{}/{}", self.root,
-                encode_segment(session.instance_id().as_str()), session.session_id().wire_value(),
-                encode_segment(&message.resource), encode_segment(&message.partition));
+            let state_path = current_state_path(self, session, &message.resource, &message.partition);
             let state_parent = state_path.rsplit_once('/').expect("current state path parent").0;
             self.ensure_directory(state_parent).await.map_err(port_error)?;
             let existing_state = self.get_data_if_present(&state_path).await.map_err(port_error)?;
