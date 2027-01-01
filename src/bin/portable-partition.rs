@@ -104,7 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     #[cfg(feature = "allocation-core")]
-    let leadership = cluster.acquire_controller_leadership(leadership).await?;
+    let leadership = ClusterPorts::acquire_controller_leadership(&*cluster, leadership).await?;
     #[cfg(feature = "allocation-core")]
     let allocation_leadership = leadership.allocation_token();
 
@@ -114,7 +114,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let task_leadership = leadership;
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let reconciler = task_cluster.controller_reconciler();
+            let ports: &dyn ClusterPorts = task_cluster.as_ref();
+            let reconciler = ports.controller_reconciler();
             let mut shutdown = Box::pin(async move { let _ = stopped.await; });
             reconciler.run_until(&task_leadership, shutdown.as_mut()).await
         });
