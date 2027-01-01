@@ -195,6 +195,25 @@ impl PortableCluster {
         }
     }
 
+    /// Build a ZooKeeper allocation writer from a controller claim acquired on
+    /// this portable handle's ZooKeeper connection.
+    #[cfg(all(feature = "allocation-core", feature = "zookeeper"))]
+    pub fn zookeeper_allocation_authority(
+        &self,
+        claim: crate::coordination::partition::EpochClaim,
+    ) -> Result<crate::coordination::zookeeper::ZookeeperAllocationAuthority, crate::coordination::allocation::AuthorityError> {
+        match self.backend.as_ref() {
+            PortableStore::Zookeeper(backend) => {
+                crate::coordination::zookeeper::ZookeeperAllocationAuthority::new(
+                    Arc::clone(backend),
+                    claim,
+                )
+            }
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(_) => Err(crate::coordination::allocation::AuthorityError::Unavailable),
+        }
+    }
+
     /// Access read-only participant membership without session write methods.
     pub fn observer(&self) -> &dyn ParticipantObserver {
         match self.backend.as_ref() {
