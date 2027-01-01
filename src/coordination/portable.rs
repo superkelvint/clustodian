@@ -234,25 +234,28 @@ impl PortableCluster {
         handler: Arc<dyn crate::coordination::participant_runtime::PortableTransitionHandler>,
         lease_ttl: std::time::Duration,
     ) -> crate::coordination::participant_runtime::PortableParticipantRuntime {
-        let (sessions, transitions): (
+        let (sessions, observer, transitions): (
             Arc<dyn ParticipantSessionStore>,
+            Arc<dyn ParticipantObserver>,
             Arc<dyn crate::coordination::participant::ParticipantTransitionStore>,
         ) = match self.backend.as_ref() {
             #[cfg(feature = "etcd-runtime")]
             PortableStore::Etcd(backend) => {
                 let sessions: Arc<dyn ParticipantSessionStore> = Arc::clone(backend);
+                let observer: Arc<dyn ParticipantObserver> = Arc::clone(backend);
                 let transitions: Arc<dyn crate::coordination::participant::ParticipantTransitionStore> = Arc::clone(backend);
-                (sessions, transitions)
+                (sessions, observer, transitions)
             }
             #[cfg(feature = "zookeeper")]
             PortableStore::Zookeeper(backend) => {
                 let sessions: Arc<dyn ParticipantSessionStore> = Arc::clone(backend);
+                let observer: Arc<dyn ParticipantObserver> = Arc::clone(backend);
                 let transitions: Arc<dyn crate::coordination::participant::ParticipantTransitionStore> = Arc::clone(backend);
-                (sessions, transitions)
+                (sessions, observer, transitions)
             }
         };
         crate::coordination::participant_runtime::PortableParticipantRuntime::new(
-            sessions, transitions, instance, model, handler, lease_ttl,
+            sessions, observer, transitions, instance, model, handler, lease_ttl,
         )
     }
 
