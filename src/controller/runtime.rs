@@ -505,6 +505,7 @@ impl ControllerReconciler {
 pub struct PortableControllerReconciler<'a> {
     snapshots: &'a dyn crate::coordination::controller_snapshot::ControllerSnapshotStore,
     outputs: &'a dyn ControllerOutputStore,
+    ready_callback: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -518,12 +519,21 @@ impl<'a> PortableControllerReconciler<'a> {
         snapshots: &'a dyn crate::coordination::controller_snapshot::ControllerSnapshotStore,
         outputs: &'a dyn ControllerOutputStore,
     ) -> Self {
-        Self { snapshots, outputs }
+        Self { snapshots, outputs, ready_callback: None }
     }
 
     /// Reconcile until shutdown or loss of the provider-issued leadership proof.
+    pub fn on_ready<F, E>(mut self, callback: F) -> Self
+    where
+        F: FnOnce() -> Result<(), E> + Send + 'static,
+        E: fmt::Display,
+    {
+        self.ready_callback = Some(Box::new(move || callback().map_err(|error| error.to_string())));
+        self
+    }
+
     pub async fn run_until<F>(
-        &self,
+        &mut self,
         leadership: &dyn crate::coordination::controller_snapshot::ControllerLeadership,
         mut shutdown: Pin<&mut F>,
     ) -> Result<PortableControllerRunExit, ControllerRuntimeError>
@@ -567,6 +577,9 @@ impl<'a> PortableControllerReconciler<'a> {
                     }
                 }
                 Err(error) => return Err(error),
+            }
+            if let Some(callback) = self.ready_callback.take() {
+                callback().map_err(ControllerRuntimeError::message)?;
             }
             known_sessions = live_sessions(&snapshot);
             mode = ReconcileMode::Normal;
