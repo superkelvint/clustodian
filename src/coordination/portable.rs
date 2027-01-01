@@ -271,18 +271,50 @@ impl PortableCluster {
                         return Err(PortableControllerLeadershipError::Zookeeper(error));
                     }
                 };
-                let observation = match partitions.observe(&scope).await {
+                let mut observation = match partitions.observe(&scope).await {
                     Ok(observation) => observation,
                     Err(error) => {
                         let _ = partitions.withdraw(&registration).await;
                         return Err(PortableControllerLeadershipError::Zookeeper(error));
                     }
                 };
-                let claim = match partitions.acquire(&candidate, &observation, round).await {
-                    Ok(claim) => claim,
-                    Err(error) => {
-                        let _ = partitions.withdraw(&registration).await;
-                        return Err(PortableControllerLeadershipError::Zookeeper(error));
+                let claim = loop {
+                    let is_head = observation
+                        .election_order()
+                        .first()
+                        .is_some_and(|head| head.join_id == *candidate.join_id());
+                    if !is_head || observation.claim().is_some() {
+                        observation = match partitions.changed(&observation).await {
+                            Ok(_) => match partitions.observe(&scope).await {
+                                Ok(observation) => observation,
+                                Err(error) => {
+                                    let _ = partitions.withdraw(&registration).await;
+                                    return Err(PortableControllerLeadershipError::Zookeeper(error));
+                                }
+                            },
+                            Err(error) => {
+                                let _ = partitions.withdraw(&registration).await;
+                                return Err(PortableControllerLeadershipError::Zookeeper(error));
+                            }
+                        };
+                        continue;
+                    }
+                    match partitions.acquire(&candidate, &observation, round.clone()).await {
+                        Ok(claim) => break claim,
+                        Err(crate::coordination::partition::Error::Conflict)
+                        | Err(crate::coordination::partition::Error::StaleObservation) => {
+                            observation = match partitions.observe(&scope).await {
+                                Ok(observation) => observation,
+                                Err(error) => {
+                                    let _ = partitions.withdraw(&registration).await;
+                                    return Err(PortableControllerLeadershipError::Zookeeper(error));
+                                }
+                            };
+                        }
+                        Err(error) => {
+                            let _ = partitions.withdraw(&registration).await;
+                            return Err(PortableControllerLeadershipError::Zookeeper(error));
+                        }
                     }
                 };
                 Ok(PortableControllerLeadership::Zookeeper { cluster: self.clone(), scope, registration, claim })
