@@ -35,6 +35,11 @@ pub use coordination::descriptor::{
 pub use coordination::portable::{
     BackendKind, ClusterPorts, PortableBackendConfig, PortableBackendError, PortableCluster,
 };
+#[cfg(all(
+    feature = "allocation-core",
+    any(feature = "etcd-runtime", feature = "zookeeper")
+))]
+pub use coordination::portable::AllocationLeadership;
 #[cfg(feature = "etcd-runtime")]
 pub mod election;
 pub mod model;
