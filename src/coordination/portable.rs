@@ -183,6 +183,18 @@ impl PortableCluster {
         }
     }
 
+    /// Access provider-neutral allocation state reads when allocation support
+    /// is enabled for both the selected backend and the crate build.
+    #[cfg(feature = "allocation-core")]
+    pub fn allocation_reader(&self) -> &dyn crate::coordination::allocation::AllocationReader {
+        match self.backend.as_ref() {
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(backend) => backend,
+            #[cfg(feature = "zookeeper")]
+            PortableStore::Zookeeper(backend) => backend,
+        }
+    }
+
     /// Access read-only participant membership without session write methods.
     pub fn observer(&self) -> &dyn ParticipantObserver {
         match self.backend.as_ref() {
@@ -207,6 +219,8 @@ pub trait ClusterPorts: Send + Sync {
     fn observer(&self) -> &dyn ParticipantObserver;
     fn descriptors(&self) -> &dyn DescriptorStore;
     fn partition_coordination(&self) -> &dyn PartitionCoordination;
+    #[cfg(feature = "allocation-core")]
+    fn allocation_reader(&self) -> &dyn crate::coordination::allocation::AllocationReader;
 }
 
 impl ClusterPorts for PortableCluster {
@@ -232,5 +246,10 @@ impl ClusterPorts for PortableCluster {
 
     fn partition_coordination(&self) -> &dyn PartitionCoordination {
         PortableCluster::partition_coordination(self)
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn allocation_reader(&self) -> &dyn crate::coordination::allocation::AllocationReader {
+        PortableCluster::allocation_reader(self)
     }
 }
