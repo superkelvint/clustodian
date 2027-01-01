@@ -66,11 +66,24 @@ impl crate::coordination::controller_snapshot::ControllerLeadership for Portable
                 Self::Etcd(leadership) => leadership.lost().await,
                 #[cfg(feature = "zookeeper")]
                 Self::Zookeeper { cluster, scope, claim, .. } => loop {
-                    match cluster.partition_coordination().observe(scope).await {
+                    let partitions = cluster.partition_coordination();
+                    match partitions.observe(scope).await {
                         Ok(observation) if observation.claim() == Some(claim) => {
-                            let _ = cluster.partition_coordination().changed(&observation).await;
+                            match partitions.changed(&observation).await {
+                                Ok(_) => continue,
+                                Err(crate::coordination::partition::Error::Unavailable)
+                                | Err(crate::coordination::partition::Error::Disconnected) => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                }
+                                Err(_) => return,
+                            }
                         }
-                        _ => return,
+                        Ok(_) => return,
+                        Err(crate::coordination::partition::Error::Unavailable)
+                        | Err(crate::coordination::partition::Error::Disconnected) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                        Err(_) => return,
                     }
                 },
             }
