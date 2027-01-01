@@ -74,33 +74,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         other => return Err(format!("unsupported CLUSTODIAN_BACKEND {other}").into()),
     };
 
-    let cluster = PortableCluster::connect(config).await?;
+    let cluster = Arc::new(PortableCluster::connect(config).await?);
     #[cfg(feature = "allocation-core")]
-    let leadership = if cluster.backend_kind() == clustodian::BackendKind::Etcd {
-        cluster
-            .acquire_etcd_leadership(clustodian::election::ControllerElectionConfig {
-                cluster: "portable-example".to_owned(),
-                controller_id: format!("portable-controller-{}", std::process::id()),
-                lease_ttl_ms: 5_000,
-            })
-            .await?
-    } else {
-        None
+    let leadership = {
+        use clustodian::coordination::portable::PortableControllerElectionConfig;
+        match cluster.backend_kind() {
+            clustodian::BackendKind::Etcd => PortableControllerElectionConfig::Etcd(
+                clustodian::election::ControllerElectionConfig {
+                    cluster: "portable-example".to_owned(),
+                    controller_id: format!("portable-controller-{}", std::process::id()),
+                    lease_ttl_ms: 5_000,
+                },
+            ),
+            clustodian::BackendKind::Zookeeper => PortableControllerElectionConfig::Zookeeper {
+                slot: Slot::new(
+                    Scope::new(
+                        "portable-example",
+                        ResourceId::new("portable-controller")?,
+                        "portable-controller-v1",
+                        PartitionId::new("controller")?,
+                        "sha256:portable-controller-v1",
+                    )?,
+                    0,
+                ),
+                process: ProcessId::new(format!("portable-controller-{}", std::process::id()))?,
+                join_id: JoinId::new(format!("portable-controller-join-{}", std::process::id()))?,
+                round: RoundId::new(format!("portable-controller-round-{}", std::process::id()))?,
+            },
+        }
+    };
+    #[cfg(feature = "allocation-core")]
+    let leadership = cluster.acquire_controller_leadership(leadership).await?;
+    #[cfg(feature = "allocation-core")]
+    let allocation_leadership = leadership.allocation_token();
+
+    #[cfg(all(feature = "allocation-core", feature = "etcd-runtime"))]
+    let controller_task = {
+        let task_cluster = Arc::clone(&cluster);
+        let task_leadership = leadership;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let reconciler = task_cluster.controller_reconciler();
+            let mut shutdown = Box::pin(async move { let _ = stopped.await; });
+            reconciler.run_until(&task_leadership, shutdown.as_mut()).await
+        });
+        (stop, task)
     };
     #[cfg(feature = "allocation-core")]
     {
-        run_portable_workflow(&cluster, leadership.as_ref()).await
+        let result = run_portable_workflow(&*cluster, &allocation_leadership).await;
+        #[cfg(feature = "etcd-runtime")]
+        {
+            let _ = controller_task.0.send(());
+            controller_task.1.await??;
+        }
+        result
     }
     #[cfg(not(feature = "allocation-core"))]
     {
-        run_portable_workflow(&cluster).await
+        run_portable_workflow(&*cluster).await
     }
 }
 
 async fn run_portable_workflow(
     cluster: &dyn ClusterPorts,
     #[cfg(feature = "allocation-core")]
-    leadership: Option<&clustodian::election::Leadership>,
+    leadership: &clustodian::AllocationLeadership,
 ) -> Result<(), Box<dyn std::error::Error>> {
     cluster.admin().ensure_cluster("portable-example".to_owned()).await?;
     cluster
@@ -315,21 +354,11 @@ async fn run_portable_workflow(
             scope.partition().clone(),
             scope.configuration_digest().to_owned(),
         )?;
-        let allocation_leadership = match cluster.backend_kind() {
-            clustodian::BackendKind::Etcd => clustodian::AllocationLeadership::Etcd(
-                leadership
-                    .ok_or("etcd controller leadership was not acquired")?
-                    .authority(),
-            ),
-            clustodian::BackendKind::Zookeeper => {
-                clustodian::AllocationLeadership::Zookeeper(claim.clone())
-            }
-        };
         cluster
-            .assign_resource_authority(&allocation_leadership, "portable-resource")
+            .assign_resource_authority(leadership, "portable-resource")
             .await?;
         let allocation_authority = cluster.allocation_runtime_authority(
-            allocation_leadership,
+            leadership.clone(),
             std::sync::Arc::new(ExampleEvidenceVerifier),
         )?;
         let allocation_session = cluster
