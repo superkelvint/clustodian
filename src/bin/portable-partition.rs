@@ -3,9 +3,11 @@
 use clustodian::coordination::descriptor::DescriptorScope;
 #[cfg(feature = "allocation-core")]
 use clustodian::coordination::allocation::{
-    AllocationAuthority, AllocationId, Change, ChangeId, Expected, Scope as AllocationScope,
-    StoreBinding,
+    AuthorityError, EvidenceEnvelope, Expected, Scope as AllocationScope,
+    TrustedEvidenceVerifier,
 };
+#[cfg(feature = "allocation-core")]
+use clustodian::controller::allocation::{AllocationOperation, ControllerAllocationWorker};
 use clustodian::coordination::partition::{
     ActivationId, JoinId, ProcessId, ReadyBinding, RoundId, Scope, Slot,
 };
@@ -15,6 +17,23 @@ use clustodian::{
     ResourceSpec, ThrottleSpec,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "allocation-core")]
+struct ExampleEvidenceVerifier;
+
+#[cfg(feature = "allocation-core")]
+impl TrustedEvidenceVerifier for ExampleEvidenceVerifier {
+    fn issuer(&self) -> &str {
+        "portable-example"
+    }
+
+    fn verify<'a>(
+        &'a self,
+        _envelope: &'a EvidenceEnvelope,
+    ) -> clustodian::coordination::allocation::EvidenceFuture<'a> {
+        Box::pin(async { Err(AuthorityError::InvalidEvidence) })
+    }
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -263,7 +282,10 @@ async fn run_portable_workflow(
         cluster
             .assign_resource_authority(&allocation_leadership, "portable-resource")
             .await?;
-        let allocation_authority = cluster.allocation_authority(allocation_leadership)?;
+        let allocation_authority = cluster.allocation_runtime_authority(
+            allocation_leadership,
+            std::sync::Arc::new(ExampleEvidenceVerifier),
+        )?;
         let allocation_session = cluster
             .sessions()
             .register_instance(
@@ -279,15 +301,26 @@ async fn run_portable_workflow(
             generation: allocation_state.generation,
             change: ChangeId::sequenced("portable-workflow", 1, "bootstrap")?,
         };
-        let binding = StoreBinding::new(
-            AllocationId::new("portable-copy")?,
-            "portable-store",
-            allocation_session.instance_id().clone(),
-            allocation_session.session_id(),
-        )?;
-        let allocation_receipt = allocation_authority
-            .submit(expected, Change::AddRecovering(binding))
+        let (request_handle, worker) = ControllerAllocationWorker::channel_dyn(
+            allocation_authority,
+            8,
+        );
+        let (stop_worker, stopped) = tokio::sync::oneshot::channel();
+        let worker_task = tokio::spawn(worker.run_until(async move {
+            let _ = stopped.await;
+        }));
+        let allocation_receipt = request_handle
+            .submit(
+                expected,
+                AllocationOperation::AddRecovering {
+                    store_uuid: "portable-store".to_owned(),
+                    node: allocation_session.instance_id().clone(),
+                    session: allocation_session.session_id(),
+                },
+            )
             .await?;
+        let _ = stop_worker.send(());
+        worker_task.await?;
         cluster.sessions().close(&allocation_session).await?;
         println!(
             "allocation generation {} committed",
