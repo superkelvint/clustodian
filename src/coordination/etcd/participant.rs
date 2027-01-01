@@ -8,8 +8,12 @@ use crate::coordination::session::{session_is_current, ParticipantSessionGuard};
 use crate::model::{InstanceId, PartitionId, ResourceId, State};
 use crate::transition::TransitionMessage;
 
-fn error(_: CoordinationError) -> ParticipantTransitionError {
-    ParticipantTransitionError::Unavailable
+fn error(error: CoordinationError) -> ParticipantTransitionError {
+    match error {
+        CoordinationError::StaleRevision => ParticipantTransitionError::Stale,
+        CoordinationError::InvalidKey | CoordinationError::InvalidValue => ParticipantTransitionError::Invalid,
+        _ => ParticipantTransitionError::Unavailable,
+    }
 }
 
 fn version(revision: Revision) -> TransitionQueueVersion {
