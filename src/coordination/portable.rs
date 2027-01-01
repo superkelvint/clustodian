@@ -1,7 +1,7 @@
 //! Provider-neutral application handle for portable administration, participant
 //! sessions, descriptors, and partition elections.
 
-use crate::coordination::admin::AdminStore;
+use crate::coordination::admin::{AdminFuture, AdminStore};
 use crate::coordination::descriptor::DescriptorStore;
 use crate::coordination::observer::ParticipantObserver;
 use crate::coordination::partition::PartitionCoordination;
@@ -458,6 +458,29 @@ pub trait ClusterPorts: Send + Sync {
     fn partition_coordination(&self) -> &dyn PartitionCoordination;
     #[cfg(feature = "allocation-core")]
     fn allocation_reader(&self) -> &dyn crate::coordination::allocation::AllocationReader;
+    #[cfg(feature = "allocation-core")]
+    fn assign_resource_authority<'a>(
+        &'a self,
+        leadership: &'a AllocationLeadership,
+        resource: &'a str,
+    ) -> AdminFuture<'a>;
+    #[cfg(feature = "allocation-core")]
+    fn allocation_authority(
+        &self,
+        leadership: AllocationLeadership,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    >;
+    #[cfg(feature = "allocation-core")]
+    fn allocation_runtime_authority(
+        &self,
+        leadership: AllocationLeadership,
+        verifier: Arc<dyn crate::coordination::allocation::TrustedEvidenceVerifier>,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationRuntimeAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    >;
 }
 
 impl ClusterPorts for PortableCluster {
@@ -488,5 +511,39 @@ impl ClusterPorts for PortableCluster {
     #[cfg(feature = "allocation-core")]
     fn allocation_reader(&self) -> &dyn crate::coordination::allocation::AllocationReader {
         PortableCluster::allocation_reader(self)
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn assign_resource_authority<'a>(
+        &'a self,
+        leadership: &'a AllocationLeadership,
+        resource: &'a str,
+    ) -> AdminFuture<'a> {
+        Box::pin(async move {
+            PortableCluster::assign_resource_authority(self, leadership, resource).await
+        })
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn allocation_authority(
+        &self,
+        leadership: AllocationLeadership,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        PortableCluster::allocation_authority(self, leadership)
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn allocation_runtime_authority(
+        &self,
+        leadership: AllocationLeadership,
+        verifier: Arc<dyn crate::coordination::allocation::TrustedEvidenceVerifier>,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationRuntimeAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        PortableCluster::allocation_runtime_authority(self, leadership, verifier)
     }
 }
