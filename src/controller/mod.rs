@@ -24,4 +24,7 @@ pub use message_throttle::{
 #[cfg(feature = "etcd-runtime")]
 pub(crate) use runtime::LeaderRunResult;
 #[cfg(feature = "etcd-runtime")]
-pub use runtime::{ControllerReconciler, ControllerRuntimeError, PublishedTransition};
+pub use runtime::{
+    ControllerReconciler, ControllerRuntimeError, PortableControllerReconciler,
+    PortableControllerRunExit, PublishedTransition,
+};
