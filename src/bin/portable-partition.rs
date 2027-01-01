@@ -164,6 +164,16 @@ async fn run_portable_workflow(
     if !queued {
         return Err("participant transition queue did not return the enqueued message".into());
     }
+    match clustodian::participant_policy::decide_participant_transition(
+        &clustodian::model::leader_standby(),
+        &clustodian::model::State::new("OFFLINE")?,
+        session.session_id(),
+        &transition,
+    )? {
+        clustodian::participant_policy::ParticipantTransitionDecision::Apply { target }
+            if target.as_str() == "STANDBY" => {}
+        _ => return Err("shared participant policy rejected the portable transition".into()),
+    }
     let claim = cluster.participant_transitions().claim(&session, &transition).await?;
     let claim_version = match claim {
         clustodian::ParticipantTransitionClaim::Claimed(version) => version,
