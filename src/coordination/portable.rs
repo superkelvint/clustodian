@@ -214,6 +214,32 @@ impl PortableCluster {
         }
     }
 
+    /// Build a verifier-backed ZooKeeper authority for the shared allocation
+    /// controller worker. The caller supplies the trusted framework verifier
+    /// at the application composition root.
+    #[cfg(all(feature = "allocation-core", feature = "zookeeper"))]
+    pub fn zookeeper_allocation_runtime_authority(
+        &self,
+        claim: crate::coordination::partition::EpochClaim,
+        verifier: Arc<dyn crate::coordination::allocation::TrustedEvidenceVerifier>,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationRuntimeAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        match self.backend.as_ref() {
+            PortableStore::Zookeeper(backend) => {
+                let authority = crate::coordination::zookeeper::ZookeeperAllocationAuthority::new(
+                    Arc::clone(backend),
+                    claim,
+                )?
+                .with_evidence_verifier(verifier)?;
+                Ok(Box::new(authority))
+            }
+            #[cfg(feature = "etcd-runtime")]
+            PortableStore::Etcd(_) => Err(crate::coordination::allocation::AuthorityError::Unavailable),
+        }
+    }
+
     /// Access read-only participant membership without session write methods.
     pub fn observer(&self) -> &dyn ParticipantObserver {
         match self.backend.as_ref() {
