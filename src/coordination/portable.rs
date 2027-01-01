@@ -19,6 +19,22 @@ pub enum BackendKind {
     Zookeeper,
 }
 
+impl BackendKind {
+    /// Stable lowercase name for logs and configuration diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Etcd => "etcd",
+            Self::Zookeeper => "zookeeper",
+        }
+    }
+}
+
+impl fmt::Display for BackendKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// Connection choice for all currently portable coordination APIs.
 #[derive(Clone, Debug)]
 pub enum PortableBackendConfig {
