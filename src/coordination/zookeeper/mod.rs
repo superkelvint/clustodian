@@ -31,7 +31,6 @@ const ROOT_MARKER: &[u8] = b"clustodian-coordination-v1";
 const ADMIN_CAS_RETRIES: usize = 32;
 const PARTICIPANT_SESSION_CAS_RETRIES: usize = 32;
 const PARTICIPANT_GATE_ENABLED: &[u8] = b"enabled";
-const PARTICIPANT_GATE_DISABLED: &[u8] = b"disabled";
 
 /// ZooKeeper connection and private namespace settings.
 #[derive(Clone)]
@@ -1216,7 +1215,6 @@ impl AdminStore for ZookeeperCoordination {
                     current,
                     gate,
                     &records,
-                    true,
                 )
                 .await?
                 {
@@ -1259,7 +1257,6 @@ impl AdminStore for ZookeeperCoordination {
                     current,
                     gate,
                     &records,
-                    false,
                 )
                 .await?
                 {
@@ -1536,10 +1533,7 @@ async fn ensure_participant_gate(
     coordination.ensure_directory(parent).await?;
     for _ in 0..PARTICIPANT_SESSION_CAS_RETRIES {
         if let Some((value, stat)) = coordination.get_data_if_present(&path).await? {
-            if stat.ephemeral_owner != 0
-                || (value.as_slice() != PARTICIPANT_GATE_ENABLED
-                    && value.as_slice() != PARTICIPANT_GATE_DISABLED)
-            {
+            if stat.ephemeral_owner != 0 || value.as_slice() != PARTICIPANT_GATE_ENABLED {
                 return Err(Error::Conflict);
             }
             return Ok((value, stat));
@@ -1567,16 +1561,10 @@ async fn cas_instance_configuration(
     current: Option<(Vec<u8>, Stat)>,
     gate: (Vec<u8>, Stat),
     records: &[InstanceRecord],
-    enabled: bool,
 ) -> Result<bool, AdminError> {
     let configuration_path = admin_path(coordination, "instance-configs");
     let gate_path = participant_gate_path(coordination, instance_id);
     let value = serde_json::to_vec(records).map_err(|_| AdminError::InvalidValue)?;
-    let gate_value = if enabled {
-        PARTICIPANT_GATE_ENABLED
-    } else {
-        PARTICIPANT_GATE_DISABLED
-    };
     let mut multi = coordination.client.new_multi_writer();
     match current {
         Some((_, stat)) => multi
@@ -1591,7 +1579,7 @@ async fn cas_instance_configuration(
             .map_err(|_| AdminError::Unavailable)?,
     }
     multi
-        .add_set_data(&gate_path, gate_value, Some(gate.1.version))
+        .add_set_data(&gate_path, PARTICIPANT_GATE_ENABLED, Some(gate.1.version))
         .map_err(|_| AdminError::Unavailable)?;
     match multi.commit().await {
         Ok(_) => Ok(true),
