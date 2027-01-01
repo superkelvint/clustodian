@@ -3,6 +3,8 @@
 #[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
 pub mod session;
 pub mod admin;
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub mod controller_snapshot;
 
 #[cfg(feature = "allocation-core")]
 pub mod allocation;
