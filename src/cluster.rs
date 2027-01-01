@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 13988)
-Total output lines: 1578
-
 //! Application-facing composition and configuration facade.
 
 use crate::admin::{
@@ -532,7 +529,615 @@ impl TransitionLimit {
         }
     }
 
-    /// Limit all state transitions f…5488 tokens truncated…ource(String::from("resource"))),
+    /// Limit all state transitions for one resource.
+    pub fn resource(resource: impl Into<String>, max_in_flight: usize) -> Self {
+        Self {
+            target: TransitionLimitTargetSpec::Resource(resource.into()),
+            transition_type: TransitionType::Any,
+            max_in_flight,
+        }
+    }
+
+    /// Limit all state transitions for one instance.
+    pub fn instance(instance: impl Into<String>, max_in_flight: usize) -> Self {
+        Self {
+            target: TransitionLimitTargetSpec::Instance(instance.into()),
+            transition_type: TransitionType::Any,
+            max_in_flight,
+        }
+    }
+
+    /// Count only one class of state transitions.
+    pub fn transition_type(mut self, transition_type: TransitionType) -> Self {
+        self.transition_type = transition_type;
+        self
+    }
+
+    fn into_low_level(self) -> Result<TransitionLimitSpec, ApplicationError> {
+        if self.max_in_flight == 0 {
+            return Err(ApplicationError::Spec(
+                "transition limit must be greater than zero".to_owned(),
+            ));
+        }
+        let target = match self.target {
+            TransitionLimitTargetSpec::Cluster => TransitionLimitTarget::Cluster,
+            TransitionLimitTargetSpec::Resource(resource) => TransitionLimitTarget::Resource(
+                ResourceId::new(resource)
+                    .map_err(|error| ApplicationError::Spec(error.to_string()))?,
+            ),
+            TransitionLimitTargetSpec::Instance(instance) => TransitionLimitTarget::Instance(
+                InstanceId::new(instance)
+                    .map_err(|error| ApplicationError::Spec(error.to_string()))?,
+            ),
+        };
+        let rebalance_type = match self.transition_type {
+            TransitionType::Any => TransitionRebalanceType::Any,
+            TransitionType::RecoveryBalance => TransitionRebalanceType::RecoveryBalance,
+            TransitionType::LoadBalance => TransitionRebalanceType::LoadBalance,
+        };
+        Ok(TransitionLimitSpec {
+            target,
+            rebalance_type,
+            max_in_flight: self.max_in_flight,
+        })
+    }
+}
+
+impl ClusterSpec {
+    /// Create an empty specification.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add instance declarations. Omitted existing instances are retained.
+    pub fn instances<I, T>(mut self, instances: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<InstanceSpec>,
+    {
+        self.instances.extend(instances.into_iter().map(Into::into));
+        self
+    }
+
+    /// Add a resource declaration.
+    pub fn resource(mut self, resource: ResourceSpec) -> Self {
+        self.resources.push(resource);
+        self
+    }
+
+    fn validate(&self) -> Result<(), ApplicationError> {
+        let mut instances = BTreeMap::new();
+        for instance in &self.instances {
+            let id = InstanceId::new(instance.instance_id.clone())
+                .map_err(|error| ApplicationError::Spec(error.to_string()))?;
+            if instance.zone.trim().is_empty() || instance.zone.as_bytes().contains(&0) {
+                return Err(ApplicationError::Spec(format!(
+                    "instance {id}: zone must not be empty or contain NUL"
+                )));
+            }
+            if instances.insert(id.clone(), ()).is_some() {
+                return Err(ApplicationError::Spec(format!(
+                    "instance {id} is declared more than once"
+                )));
+            }
+        }
+        let mut resources = BTreeMap::new();
+        for resource in &self.resources {
+            let id = ResourceId::new(resource.name.clone())
+                .map_err(|error| ApplicationError::Spec(error.to_string()))?;
+            if resource.partitions == 0 || resource.replicas == 0 {
+                return Err(ApplicationError::Spec(format!(
+                    "resource {id}: partitions and replicas must be greater than zero"
+                )));
+            }
+            if resources.insert(id.clone(), ()).is_some() {
+                return Err(ApplicationError::Spec(format!(
+                    "resource {id} is declared more than once"
+                )));
+            }
+            if let Placement::SemiAuto(preference_lists) = &resource.placement {
+                if preference_lists.len() != resource.partitions
+                    || preference_lists
+                        .values()
+                        .any(|instances| instances.len() != resource.replicas)
+                {
+                    return Err(ApplicationError::Spec(format!(
+                        "resource {id}: semi-auto lists must match partitions and replicas"
+                    )));
+                }
+                if preference_lists.values().any(|instances| {
+                    instances.iter().collect::<BTreeSet<_>>().len() != instances.len()
+                }) {
+                    return Err(ApplicationError::Spec(format!(
+                        "resource {id}: semi-auto preference lists must not contain duplicate instances"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A connected application-level cluster handle.
+#[derive(Clone)]
+pub struct Cluster {
+    coordination: EtcdCoordination,
+    portable: PortableCluster,
+}
+
+impl Cluster {
+    /// Connect to the configured etcd coordination namespace.
+    pub async fn connect(config: ClusterConfig) -> Result<Self, ApplicationError> {
+        let config = config.validate().map_err(ApplicationError::Config)?;
+        let coordination = EtcdCoordination::connect_endpoints_with_options(
+            config.endpoints,
+            config.namespace,
+            config.cluster,
+            config.connection_options,
+        )
+        .await?;
+        ClusterAdmin::new(coordination.clone())
+            .ensure_cluster(coordination.cluster())
+            .await?;
+        let portable = PortableCluster::from_etcd(coordination.clone());
+        Ok(Self {
+            coordination,
+            portable,
+        })
+    }
+
+    /// Return an application administrator.
+    pub fn admin(&self) -> Admin {
+        Admin {
+            coordination: self.coordination.clone(),
+        }
+    }
+
+    /// Access provider-neutral versioned descriptor operations for this cluster.
+    pub fn descriptors(&self) -> &dyn DescriptorStore {
+        &self.coordination
+    }
+
+    /// Access provider-neutral participant election and readiness operations.
+    pub fn partition_coordination(&self) -> &dyn PartitionCoordination {
+        &self.coordination
+    }
+
+    /// Create the provider-neutral facade over this existing etcd connection.
+    pub fn portable(&self) -> PortableCluster {
+        self.portable.clone()
+    }
+
+    /// Build a controller process for one controller identity.
+    pub fn controller(&self, controller_id: impl Into<String>) -> ControllerBuilder {
+        ControllerBuilder {
+            coordination: self.coordination.clone(),
+            controller_id: controller_id.into(),
+            lease_ttl: Duration::from_millis(DEFAULT_CONTROLLER_LEASE_TTL_MS),
+            ready: None,
+            event_hook: None,
+        }
+    }
+
+    /// Build a participant process for one instance identity.
+    pub fn participant(&self, instance_id: impl Into<String>) -> ParticipantBuilder {
+        ParticipantBuilder {
+            coordination: self.coordination.clone(),
+            instance_id: instance_id.into(),
+            handlers: Vec::new(),
+            lease_ttl: Duration::from_secs(60),
+            ready: None,
+            event_hook: None,
+        }
+    }
+
+    /// Return a read-only observer.
+    pub fn observer(&self) -> Observer {
+        Observer::new(self.coordination.clone())
+    }
+}
+
+impl crate::coordination::portable::ClusterPorts for Cluster {
+    fn backend_kind(&self) -> crate::coordination::portable::BackendKind {
+        crate::coordination::portable::BackendKind::Etcd
+    }
+
+    fn admin(&self) -> &dyn AdminStore {
+        self.portable.admin()
+    }
+
+    fn sessions(&self) -> &dyn ParticipantSessionStore {
+        &self.coordination
+    }
+
+    fn observer(&self) -> &dyn ParticipantObserver {
+        &self.coordination
+    }
+
+    fn descriptors(&self) -> &dyn DescriptorStore {
+        &self.coordination
+    }
+
+    fn partition_coordination(&self) -> &dyn PartitionCoordination {
+        &self.coordination
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn allocation_reader(&self) -> &dyn crate::coordination::allocation::AllocationReader {
+        &self.coordination
+    }
+}
+
+/// Application-facing administration facade.
+#[derive(Clone)]
+pub struct Admin {
+    coordination: EtcdCoordination,
+}
+
+impl Admin {
+    /// Apply a validated, idempotent, non-destructive specification.
+    pub async fn apply(&self, spec: ClusterSpec) -> Result<(), ApplicationError> {
+        spec.validate()?;
+        let admin = ClusterAdmin::new(self.coordination.clone());
+        admin.ensure_cluster(self.coordination.cluster()).await?;
+        for instance in spec.instances {
+            admin.put_instance(instance.into_low_level()).await?;
+        }
+        for resource in spec.resources {
+            admin.put_resource(resource.into_low_level()).await?;
+        }
+        Ok(())
+    }
+
+    /// Explicitly remove one configured instance.
+    pub async fn remove_instance(
+        &self,
+        instance_id: impl AsRef<str>,
+    ) -> Result<(), ApplicationError> {
+        ClusterAdmin::new(self.coordination.clone())
+            .remove_instance(instance_id.as_ref())
+            .await?;
+        Ok(())
+    }
+
+    /// Explicitly remove one configured resource.
+    pub async fn remove_resource(
+        &self,
+        resource_id: impl AsRef<str>,
+    ) -> Result<(), ApplicationError> {
+        ClusterAdmin::new(self.coordination.clone())
+            .remove_resource(resource_id.as_ref())
+            .await?;
+        Ok(())
+    }
+
+    /// Replace the typed state-transition concurrency limits.
+    pub async fn set_transition_limits<I>(&self, limits: I) -> Result<(), ApplicationError>
+    where
+        I: IntoIterator<Item = TransitionLimit>,
+    {
+        let limits = limits
+            .into_iter()
+            .map(TransitionLimit::into_low_level)
+            .collect::<Result<Vec<_>, _>>()?;
+        ClusterAdmin::new(self.coordination.clone())
+            .put_transition_limits(limits)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Builder for a controller runtime.
+pub struct ControllerBuilder {
+    coordination: EtcdCoordination,
+    controller_id: String,
+    lease_ttl: Duration,
+    ready: Option<Box<dyn FnOnce() -> Result<(), BoxError> + Send + Sync>>,
+    event_hook: Option<RuntimeEventHook>,
+}
+
+impl ControllerBuilder {
+    /// Set the controller election lease duration.
+    pub fn lease_ttl(mut self, lease_ttl: Duration) -> Self {
+        self.lease_ttl = lease_ttl;
+        self
+    }
+
+    /// Set a one-shot callback invoked after the initial controller commit.
+    pub fn on_ready<F, E>(mut self, callback: F) -> Self
+    where
+        F: FnOnce() -> Result<(), E> + Send + Sync + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.ready = Some(Box::new(move || {
+            callback().map_err(|error| Box::new(error) as BoxError)
+        }));
+        self
+    }
+
+    /// Register a callback for controller lifecycle and recovery events.
+    pub fn on_event<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(RuntimeEvent) + Send + Sync + 'static,
+    {
+        self.event_hook = Some(std::sync::Arc::new(callback));
+        self
+    }
+
+    /// Run until the supplied future resolves.
+    pub async fn run_until<F>(self, shutdown: F) -> Result<(), ApplicationError>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let cluster = self.coordination.cluster().to_owned();
+        let mut runtime = ControllerRuntime::new(
+            self.coordination,
+            ControllerRuntimeConfig {
+                cluster,
+                controller_id: self.controller_id,
+                lease_ttl_ms: lease_ttl_millis(self.lease_ttl)?,
+            },
+        )
+        .await
+        .map_err(ApplicationError::Controller)?;
+        let callback_error = Arc::new(Mutex::new(None));
+        if let Some(ready) = self.ready {
+            let callback_error_for_runtime = callback_error.clone();
+            runtime = runtime.on_ready(move || {
+                ready().map_err(|error| {
+                    *callback_error_for_runtime
+                        .lock()
+                        .expect("callback error mutex is not poisoned") = Some(error);
+                    std::io::Error::other("application ready callback failed")
+                })
+            });
+        }
+        if let Some(event_hook) = self.event_hook {
+            runtime = runtime.on_event(move |event| event_hook(event));
+        }
+        let runtime_result = runtime.run_until(shutdown).await;
+        if let Some(error) = callback_error
+            .lock()
+            .expect("callback error mutex is not poisoned")
+            .take()
+        {
+            return Err(ApplicationError::Callback(error));
+        }
+        runtime_result.map_err(ApplicationError::Controller)?;
+        Ok(())
+    }
+
+    /// Run until Ctrl-C or SIGTERM.
+    pub async fn run_until_signal(self) -> Result<(), ApplicationError> {
+        #[cfg(unix)]
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(ApplicationError::Signal)?;
+        let signal_error = Arc::new(Mutex::new(None));
+        let signal_error_for_shutdown = signal_error.clone();
+        let shutdown = async move {
+            #[cfg(unix)]
+            {
+                tokio::select! {
+                    result = tokio::signal::ctrl_c() => {
+                        if let Err(error) = result {
+                            *signal_error_for_shutdown
+                                .lock()
+                                .expect("signal error mutex is not poisoned") = Some(error);
+                        }
+                    }
+                    _ = terminate.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Err(error) = tokio::signal::ctrl_c().await {
+                    *signal_error_for_shutdown
+                        .lock()
+                        .expect("signal error mutex is not poisoned") = Some(error);
+                }
+            }
+        };
+        let result = self.run_until(shutdown).await;
+        if let Some(error) = signal_error
+            .lock()
+            .expect("signal error mutex is not poisoned")
+            .take()
+        {
+            return Err(ApplicationError::Signal(error));
+        }
+        result
+    }
+}
+
+/// Builder for a resource-scoped participant runtime.
+pub struct ParticipantBuilder {
+    coordination: EtcdCoordination,
+    instance_id: String,
+    handlers: Vec<(String, Box<dyn crate::participant::ErasedResourceHandler>)>,
+    lease_ttl: Duration,
+    ready: Option<Box<dyn FnOnce() -> Result<(), BoxError> + Send>>,
+    event_hook: Option<RuntimeEventHook>,
+}
+
+impl ParticipantBuilder {
+    /// Register a transition handler for one resource.
+    pub fn resource<H>(mut self, resource: impl Into<String>, handler: H) -> Self
+    where
+        H: ResourceHandler,
+    {
+        self.handlers
+            .push((resource.into(), erase_resource_handler(handler)));
+        self
+    }
+
+    /// Set the participant lease duration.
+    pub fn lease_ttl(mut self, lease_ttl: Duration) -> Self {
+        self.lease_ttl = lease_ttl;
+        self
+    }
+
+    /// Set a one-shot callback invoked after registration and queued work.
+    pub fn on_ready<F, E>(mut self, callback: F) -> Self
+    where
+        F: FnOnce() -> Result<(), E> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.ready = Some(Box::new(move || {
+            callback().map_err(|error| Box::new(error) as BoxError)
+        }));
+        self
+    }
+
+    /// Register a callback for participant lifecycle and recovery events.
+    pub fn on_event<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(RuntimeEvent) + Send + Sync + 'static,
+    {
+        self.event_hook = Some(std::sync::Arc::new(callback));
+        self
+    }
+
+    /// Run until the supplied future resolves.
+    pub async fn run_until<F>(self, shutdown: F) -> Result<(), ApplicationError>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let instance = InstanceId::new(self.instance_id)
+            .map_err(|error| ApplicationError::Spec(error.to_string()))?;
+        let mut handlers = BTreeMap::new();
+        for (resource, handler) in self.handlers {
+            let resource_id = ResourceId::new(resource)
+                .map_err(|error| ApplicationError::Spec(error.to_string()))?;
+            if handlers.insert(resource_id, handler).is_some() {
+                return Err(ApplicationError::Spec(
+                    "participant resource handler declared more than once".to_owned(),
+                ));
+            }
+        }
+        let mut runtime =
+            ParticipantRuntime::<crate::participant::AsyncScopedResourceHandler>::new_async_scoped(
+                self.coordination,
+                instance,
+                handlers,
+            )
+            .with_lease_ttl(self.lease_ttl)?;
+        if let Some(event_hook) = self.event_hook {
+            runtime = runtime.on_event(move |event| event_hook(event));
+        }
+        let callback_error = Arc::new(Mutex::new(None));
+        let ready: Box<dyn FnOnce() -> Result<(), ParticipantRuntimeError> + Send> =
+            match self.ready {
+                Some(ready) => {
+                    let callback_error_for_runtime = callback_error.clone();
+                    Box::new(move || {
+                        ready().map_err(|error| {
+                            *callback_error_for_runtime
+                                .lock()
+                                .expect("callback error mutex is not poisoned") = Some(error);
+                            ParticipantRuntimeError::Io(String::from(
+                                "application ready callback failed",
+                            ))
+                        })
+                    })
+                }
+                None => Box::new(|| Ok(())),
+            };
+        let runtime_result = runtime.run_until(shutdown, ready).await;
+        if let Some(error) = callback_error
+            .lock()
+            .expect("callback error mutex is not poisoned")
+            .take()
+        {
+            return Err(ApplicationError::Callback(error));
+        }
+        runtime_result?;
+        Ok(())
+    }
+
+    /// Run until Ctrl-C or SIGTERM.
+    pub async fn run_until_signal(self) -> Result<(), ApplicationError> {
+        #[cfg(unix)]
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(ApplicationError::Signal)?;
+        let signal_error = Arc::new(Mutex::new(None));
+        let signal_error_for_shutdown = signal_error.clone();
+        let shutdown = async move {
+            #[cfg(unix)]
+            {
+                tokio::select! {
+                    result = tokio::signal::ctrl_c() => {
+                        if let Err(error) = result {
+                            *signal_error_for_shutdown
+                                .lock()
+                                .expect("signal error mutex is not poisoned") = Some(error);
+                        }
+                    }
+                    _ = terminate.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Err(error) = tokio::signal::ctrl_c().await {
+                    *signal_error_for_shutdown
+                        .lock()
+                        .expect("signal error mutex is not poisoned") = Some(error);
+                }
+            }
+        };
+        let result = self.run_until(shutdown).await;
+        if let Some(error) = signal_error
+            .lock()
+            .expect("signal error mutex is not poisoned")
+            .take()
+        {
+            return Err(ApplicationError::Signal(error));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordination::etcd::CoordinationError;
+    use crate::observe::WaitError;
+    use crate::routing::RoutingError;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn legacy_and_portable_cluster_share_provider_neutral_ports() {
+        fn assert_ports<T: crate::coordination::portable::ClusterPorts>() {}
+
+        assert_ports::<Cluster>();
+        assert_ports::<PortableCluster>();
+    }
+
+    #[test]
+    fn configuration_and_application_errors_have_operator_messages() {
+        assert_eq!(
+            ConfigError::Missing(String::from("CLUSTODIAN_CLUSTER")).to_string(),
+            "missing configuration value CLUSTODIAN_CLUSTER"
+        );
+        assert_eq!(
+            ConfigError::Invalid(String::from("bad configuration")).to_string(),
+            "bad configuration"
+        );
+
+        let errors = [
+            ApplicationError::Config(ConfigError::Invalid(String::from("config"))),
+            ApplicationError::Coordination(CoordinationError::InvalidValue),
+            ApplicationError::Runtime(crate::Error::new("runtime")),
+            ApplicationError::Spec(String::from("spec")),
+            ApplicationError::Participant(ParticipantRuntimeError::Io(String::from("participant"))),
+            ApplicationError::Controller(crate::Error::new("controller")),
+            ApplicationError::Callback(Box::new(std::io::Error::other("callback"))),
+            ApplicationError::Signal(std::io::Error::other("signal")),
+            ApplicationError::Routing(RoutingError::InvalidResource(String::from("resource"))),
             ApplicationError::Wait(WaitError::Timeout(Duration::from_secs(1))),
         ];
         let messages = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
