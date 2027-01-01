@@ -12,6 +12,7 @@ use clustodian::coordination::partition::{
     ActivationId, JoinId, ProcessId, ReadyBinding, RoundId, Scope, Slot,
 };
 use clustodian::model::{PartitionId, ResourceId};
+use clustodian::transition::TransitionMessage;
 use clustodian::{
     ClusterPorts, InstanceSpec, PlacementSpec, PortableBackendConfig, PortableCluster,
     ResourceSpec, ThrottleSpec,
@@ -146,6 +147,50 @@ async fn run_portable_workflow(
             && instance.session_id() == session.session_id()
     }) {
         return Err("observer did not see the registered participant session".into());
+    }
+    let transition = TransitionMessage {
+        message_id: format!("portable-transition-{}", session.session_id().wire_value()),
+        resource: "portable-resource".to_owned(),
+        partition: "portable-resource_0".to_owned(),
+        instance: session.instance_id().as_str().to_owned(),
+        target_session: session.session_id().wire_value(),
+        from: "OFFLINE".to_owned(),
+        to: "STANDBY".to_owned(),
+        message_type: "STATE_TRANSITION".to_owned(),
+    };
+    cluster.participant_transitions().enqueue(&transition).await?;
+    let queue = cluster.participant_transitions().snapshot().await?;
+    let queued = queue.messages.iter().any(|candidate| candidate == &transition);
+    if !queued {
+        return Err("participant transition queue did not return the enqueued message".into());
+    }
+    let claim = cluster.participant_transitions().claim(&session, &transition).await?;
+    let claim_version = match claim {
+        clustodian::ParticipantTransitionClaim::Claimed(version) => version,
+        clustodian::ParticipantTransitionClaim::Withdrawn => {
+            return Err("participant transition was withdrawn before claim".into());
+        }
+        clustodian::ParticipantTransitionClaim::SessionLost => {
+            return Err("participant session was lost before transition claim".into());
+        }
+    };
+    match cluster
+        .participant_transitions()
+        .complete(
+            &session,
+            &claim_version,
+            &transition,
+            Some(clustodian::model::State::new("STANDBY")?),
+        )
+        .await?
+    {
+        clustodian::ParticipantTransitionCompletion::Applied(_) => {}
+        clustodian::ParticipantTransitionCompletion::AlreadyCompleted => {
+            return Err("participant transition completed before this workflow".into());
+        }
+        clustodian::ParticipantTransitionCompletion::SessionLost => {
+            return Err("participant session was lost before transition completion".into());
+        }
     }
     cluster.sessions().close(&session).await?;
     if cluster
