@@ -19,6 +19,11 @@ pub use coordination::admin::{
     AdminError, AdminFuture, AdminStore, CrushTopologySpec, InstanceSpec, PlacementSpec,
     ResourceAuthority, ResourceSpec, ThrottleSpec,
 };
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub use coordination::controller_snapshot::{
+    ControllerInputSnapshot, ControllerInputValue, ControllerSnapshotError,
+    ControllerSnapshotFuture, ControllerSnapshotStore, ControllerVersion,
+};
 #[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
 pub use coordination::session::{
     ParticipantSessionGuard, ParticipantSessionInfo, ParticipantSessionStore, SessionFuture,
