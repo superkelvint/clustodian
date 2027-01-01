@@ -54,6 +54,7 @@ pub mod observability;
 pub mod observe;
 #[cfg(feature = "etcd-runtime")]
 pub mod participant;
+pub mod participant_policy;
 pub mod rebalance;
 pub mod routing;
 #[cfg(feature = "etcd-runtime")]
