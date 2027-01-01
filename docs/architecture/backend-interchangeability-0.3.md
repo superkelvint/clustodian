@@ -32,10 +32,10 @@ An application selects a backend at startup. The same compiled application, reso
 
 | Workload | etcd today | ZooKeeper today | Required in 0.3 on both |
 |---|---|---|---|
-| Cluster, admin, controller, participant and routing | Existing runtime | Missing | Same public workflow and Helix semantics |
-| Participant-elected shard | Missing native port | Present | Registration, discovery, candidacy, claim, readiness, withdrawal and descriptors |
-| Controller-assigned shard | Existing optional runtime | Missing | Same proof checks, membership transitions, receipts and recovery |
-| Observation | MVCC snapshot and replay | Election observations and invalidation | Coherent current cluster snapshots, catch-up and bounded resnapshot |
+| Cluster, admin, controller, participant and routing | Existing compatibility runtime plus shared ports | Portable combined-feature workflow implemented; live CI result not reported | Same public workflow and Helix semantics |
+| Participant-elected shard | Shared port and etcd adapter | Registration, discovery, candidacy, claim, readiness, withdrawal and descriptors implemented | Shared election and descriptor contracts |
+| Controller-assigned shard | Existing optional runtime and shared authority worker | Fenced authority and shared worker path implemented; live CI result not reported | Same proof checks, membership transitions, receipts and recovery |
+| Observation | MVCC snapshot and replay | Coherent controller snapshots and participant membership implemented; live CI result not reported | Coherent current cluster snapshots, catch-up and bounded resnapshot |
 | Native historical reads, raw keys, compaction, lease IDs, zxids | Provider-specific | Different primitives | Explicit extensions only |
 
 This is application-level interchangeability. Arbitrary historical etcd reads cannot be promised by ZooKeeper without storing history. Keep exact historical reads on the etcd extension. A consumer requiring them must fail startup on ZooKeeper. Do not advertise raw API equivalence. No automatic failover between stores, dual writes, live migration or cross-store comparison of epochs. Existing durable application data must reject a changed backend namespace/incarnation unless restored by a separately qualified migration. Never automatically bootstrap from an empty replacement store.
