@@ -557,7 +557,8 @@ impl<'a> PortableControllerReconciler<'a> {
                 result = self.reconcile(&snapshot, leadership, mode, &known_sessions) => result,
             };
             match reconcile {
-                Ok(()) => {}
+                Ok(true) => {}
+                Ok(false) => return Ok(PortableControllerRunExit::LeadershipLost),
                 Err(error) if error.transient => {
                     tokio::select! {
                         () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
@@ -595,7 +596,7 @@ impl<'a> PortableControllerReconciler<'a> {
         leadership: &dyn crate::coordination::controller_snapshot::ControllerLeadership,
         mut mode: ReconcileMode,
         known_sessions: &BTreeMap<InstanceId, SessionId>,
-    ) -> Result<(), ControllerRuntimeError> {
+    ) -> Result<bool, ControllerRuntimeError> {
         let mut pending = read_pending(&snapshot)?;
         loop {
             let (external, next_pending) = compute_outputs_with_pending_policy(&snapshot, &pending, mode)?;
@@ -603,7 +604,7 @@ impl<'a> PortableControllerReconciler<'a> {
             let pending_json = serde_json::to_string(&next_pending)
                 .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
             if outputs_match(&snapshot, &external_json, &pending_json) {
-                return Ok(());
+                return Ok(true);
             }
             let update = ControllerOutputUpdate::new(
                 leadership.publication_fence(),
@@ -626,7 +627,7 @@ impl<'a> PortableControllerReconciler<'a> {
                     continue;
                 }
                 Err(ControllerPublicationError::StaleAuthority) => {
-                    return Err(ControllerRuntimeError::message("controller leadership is no longer current"));
+                    return Ok(false);
                 }
                 Err(error) => {
                     return Err(ControllerRuntimeError {
@@ -647,7 +648,7 @@ impl<'a> PortableControllerReconciler<'a> {
                 pending = read_pending(&snapshot)?;
                 continue;
             }
-            return Ok(());
+            return Ok(true);
         }
     }
 }
