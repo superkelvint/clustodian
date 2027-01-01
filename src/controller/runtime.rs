@@ -398,8 +398,10 @@ impl ControllerReconciler {
     ) -> Result<(), ControllerRuntimeError> {
         let mut snapshot = snapshot.clone();
         loop {
+            let policy_snapshot =
+                crate::coordination::etcd::controller_snapshot::convert(snapshot.clone());
             let (external_view, next_pending) =
-                compute_outputs_with_pending_policy(&snapshot, pending, mode)?;
+                compute_outputs_with_pending_policy(&policy_snapshot, pending, mode)?;
             let external_json = external_view_json(&external_view)?;
             let pending_json = serde_json::to_string(&next_pending)
                 .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
@@ -424,7 +426,7 @@ impl ControllerReconciler {
                 .metadata()
                 .get(PENDING_OUTPUT_KEY)
                 .map(|entry| entry.revision());
-            if outputs_match(&snapshot, &external_json, &pending_json) {
+            if outputs_match(&policy_snapshot, &external_json, &pending_json) {
                 *pending = next_pending;
                 return Ok(());
             }
