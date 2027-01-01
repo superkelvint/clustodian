@@ -83,5 +83,9 @@ impl std::error::Error for ControllerSnapshotError {}
 /// Provides one coherent image of controller inputs at a provider revision.
 pub trait ControllerSnapshotStore: Send + Sync {
     fn snapshot<'a>(&'a self) -> ControllerSnapshotFuture<'a>;
+    /// Wait until the authoritative input version advances beyond `seen`.
+    /// Derived controller outputs may advance a provider's general snapshot
+    /// revision without changing controller inputs and must not satisfy this
+    /// wait.
     fn changed<'a>(&'a self, seen: &'a ControllerVersion) -> ControllerSnapshotFuture<'a>;
 }
