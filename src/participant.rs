@@ -5,6 +5,8 @@ use crate::coordination::etcd::{
     RegistrationOptions, Revision, TransitionClaim, WatchError, WatchEvent, WatchEventKind,
     WatchSubscription, PENDING_TRANSITIONS_KEY,
 };
+use crate::coordination::partition::Error as SessionError;
+use crate::coordination::session::{ParticipantSessionGuard, ParticipantSessionStore};
 use crate::model::{
     leader_standby, InstanceId, PartitionId, ResourceId, SessionId, State, StateModelDefinition,
 };
@@ -637,7 +639,12 @@ impl<H> ParticipantRuntime<H> {
                 tokio::select! {
                     () = &mut shutdown => {
                         workers.cancellation.cancel();
-                        return drain_workers_with_session(&session, &mut workers).await;
+                        return drain_workers_with_session(
+                            &self.backend,
+                            &session,
+                            &mut workers,
+                        )
+                        .await;
                     }
                     result = watch.next() => {
                         match result {
@@ -665,7 +672,12 @@ impl<H> ParticipantRuntime<H> {
                                 tokio::select! {
                                     () = &mut shutdown => {
                                         workers.cancellation.cancel();
-                                        return drain_workers_with_session(&session, &mut workers).await;
+                                        return drain_workers_with_session(
+                                            &self.backend,
+                                            &session,
+                                            &mut workers,
+                                        )
+                                        .await;
                                     }
                                     result = async {
                                         crate::failpoints::hard_abort("participant_before_watch_resume");
@@ -679,15 +691,22 @@ impl<H> ParticipantRuntime<H> {
                         }
                     }
                     _ = keepalive.tick() => {
+                        let session_guard = participant_session_guard(&session);
                         let keepalive_outcome = keep_alive_until_available(
-                            &session,
+                            &self.backend,
+                            &session_guard,
                             shutdown.as_mut(),
                             &mut last_keepalive,
                             self.lease_ttl,
                         ).await?;
                         if keepalive_outcome == KeepaliveOutcome::Shutdown {
                             workers.cancellation.cancel();
-                            return drain_workers_with_session(&session, &mut workers).await;
+                            return drain_workers_with_session(
+                                &self.backend,
+                                &session,
+                                &mut workers,
+                            )
+                            .await;
                         }
                         if keepalive_outcome == KeepaliveOutcome::Expired {
                             emit(
@@ -849,9 +868,11 @@ async fn drain_workers_without_session(
 }
 
 async fn drain_workers_with_session(
+    backend: &EtcdCoordination,
     session: &crate::coordination::etcd::EtcdParticipantSession,
     workers: &mut ParticipantWorkers,
 ) -> Result<(), ParticipantRuntimeError> {
+    let guard = participant_session_guard(session);
     let mut keepalive = tokio::time::interval(KEEPALIVE_PERIOD);
     while !workers.workers.is_empty() {
         tokio::select! {
@@ -859,11 +880,23 @@ async fn drain_workers_with_session(
                 handle_worker_result(worker)?;
             }
             _ = keepalive.tick() => {
-                session.keep_alive().await.map_err(ParticipantRuntimeError::Coordination)?;
+                backend
+                    .keep_alive(&guard)
+                    .await
+                    .map_err(ParticipantRuntimeError::Session)?;
             }
         }
     }
     Ok(())
+}
+
+fn participant_session_guard(
+    session: &crate::coordination::etcd::EtcdParticipantSession,
+) -> ParticipantSessionGuard {
+    ParticipantSessionGuard {
+        instance_id: session.instance_id().clone(),
+        session_id: session.session_id(),
+    }
 }
 
 fn handle_worker_result(
@@ -885,7 +918,8 @@ async fn reconnect<H>(
 }
 
 async fn keep_alive_until_available<F>(
-    session: &crate::coordination::etcd::EtcdParticipantSession,
+    backend: &EtcdCoordination,
+    session: &ParticipantSessionGuard,
     mut shutdown: std::pin::Pin<&mut F>,
     last_keepalive: &mut tokio::time::Instant,
     lease_ttl: Duration,
@@ -897,10 +931,10 @@ where
         if last_keepalive.elapsed() >= lease_ttl {
             return Ok(KeepaliveOutcome::Expired);
         }
-        match session.is_current().await {
+        match backend.session_current(session).await {
             Ok(false) => return Ok(KeepaliveOutcome::Expired),
             Ok(true) => {}
-            Err(CoordinationError::Etcd(_)) => {
+            Err(SessionError::Unavailable | SessionError::Disconnected) => {
                 let remaining = lease_ttl.saturating_sub(last_keepalive.elapsed());
                 if remaining.is_zero() {
                     return Ok(KeepaliveOutcome::Expired);
@@ -911,16 +945,16 @@ where
                 }
                 continue;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(ParticipantRuntimeError::Session(error)),
         }
-        match session.keep_alive().await {
-            Ok(()) => match session.is_current().await {
+        match backend.keep_alive(session).await {
+            Ok(()) => match backend.session_current(session).await {
                 Ok(true) => {
                     *last_keepalive = tokio::time::Instant::now();
                     return Ok(KeepaliveOutcome::Healthy);
                 }
                 Ok(false) => return Ok(KeepaliveOutcome::Expired),
-                Err(CoordinationError::Etcd(_)) => {
+                Err(SessionError::Unavailable | SessionError::Disconnected) => {
                     let remaining = lease_ttl.saturating_sub(last_keepalive.elapsed());
                     if remaining.is_zero() {
                         return Ok(KeepaliveOutcome::Expired);
@@ -931,9 +965,9 @@ where
                     }
                     continue;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(ParticipantRuntimeError::Session(error)),
             },
-            Err(CoordinationError::Etcd(_)) => {
+            Err(SessionError::Unavailable | SessionError::Disconnected) => {
                 let remaining = lease_ttl.saturating_sub(last_keepalive.elapsed());
                 if remaining.is_zero() {
                     return Ok(KeepaliveOutcome::Expired);
@@ -943,8 +977,10 @@ where
                     () = tokio::time::sleep(KEEPALIVE_PERIOD.min(remaining)) => {}
                 }
             }
-            Err(CoordinationError::LeaseExpired) => return Ok(KeepaliveOutcome::Expired),
-            Err(error) => return Err(error.into()),
+            Err(SessionError::Expired | SessionError::Conflict) => {
+                return Ok(KeepaliveOutcome::Expired)
+            }
+            Err(error) => return Err(ParticipantRuntimeError::Session(error)),
         }
     }
 }
@@ -1241,6 +1277,7 @@ pub fn processed_revision_key(instance: &InstanceId) -> String {
 #[derive(Debug)]
 pub enum ParticipantRuntimeError {
     Coordination(CoordinationError),
+    Session(SessionError),
     Watch(WatchError),
     Io(String),
     InvalidMessage,
@@ -1253,6 +1290,7 @@ impl fmt::Display for ParticipantRuntimeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Coordination(error) => error.fmt(formatter),
+            Self::Session(error) => error.fmt(formatter),
             Self::Watch(error) => error.fmt(formatter),
             Self::Io(error) => formatter.write_str(error),
             Self::InvalidMessage => formatter.write_str("invalid participant transition message"),
@@ -1271,6 +1309,7 @@ impl std::error::Error for ParticipantRuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Coordination(error) => Some(error),
+            Self::Session(error) => Some(error),
             Self::Watch(error) => Some(error),
             Self::Io(_)
             | Self::InvalidMessage
