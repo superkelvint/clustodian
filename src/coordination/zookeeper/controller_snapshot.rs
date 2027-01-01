@@ -220,7 +220,7 @@ impl ControllerSnapshotStore for ZookeeperCoordination {
             }
             loop {
                 let current = snapshot(self).await.map_err(map_error)?;
-                if current.authoritative_version().token() > seen.token() {
+                if current.version().token() > seen.token() {
                     return Ok(current);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
