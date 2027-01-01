@@ -42,6 +42,15 @@ fn parent_path(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+fn claim_matches_scope(claim: &EpochClaim, scope: &Scope) -> bool {
+    let claim_scope = claim.scope();
+    claim_scope.cluster_incarnation() == scope.cluster_incarnation()
+        && claim_scope.resource() == scope.resource()
+        && claim_scope.resource_incarnation() == scope.resource_incarnation()
+        && claim_scope.partition() == scope.partition()
+        && claim_scope.configuration_digest() == scope.placement_digest()
+}
+
 /// ZooKeeper allocation authority fenced by one participant-election claim.
 pub struct ZookeeperAllocationAuthority {
     coordination: Arc<ZookeeperCoordination>,
@@ -255,9 +264,7 @@ impl ZookeeperAllocationAuthority {
         &self,
         state: &AllocationState,
     ) -> Result<Expected, AuthorityError> {
-        if state.scope.cluster_incarnation()
-            != self.fence.claim().scope().cluster_incarnation()
-        {
+        if !claim_matches_scope(self.fence.claim(), &state.scope) {
             return Err(AuthorityError::StaleExpected);
         }
         let issuer = "clustodian-reconciler";
@@ -679,9 +686,7 @@ impl AllocationAuthority for ZookeeperAllocationAuthority {
         change: Change,
     ) -> AllocationFuture<'a, CommittedChange> {
         Box::pin(async move {
-            if self.fence.claim().scope().cluster_incarnation()
-                != expected.scope.cluster_incarnation()
-            {
+            if !claim_matches_scope(self.fence.claim(), &expected.scope) {
                 return Err(AuthorityError::StaleExpected);
             }
             let (issuer, counter) = expected
