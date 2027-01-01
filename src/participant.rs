@@ -1174,10 +1174,7 @@ async fn execute_message_with_store(
     {
         crate::participant_policy::ParticipantTransitionDecision::Apply { target } => target,
         crate::participant_policy::ParticipantTransitionDecision::Discard => {
-            return store
-                .discard(queue_version, message)
-                .await
-                .map_err(transition_error);
+            return discard_transition(store, queue_version, message).await;
         }
     };
 
@@ -1195,7 +1192,7 @@ async fn execute_message_with_store(
     {
         ParticipantTransitionClaim::Claimed(version) => version,
         ParticipantTransitionClaim::SessionLost => {
-            let _ = store.discard(queue_version, message).await;
+            let _ = discard_transition(store, queue_version, message).await;
             return Ok(ParticipantTransitionCompletion::SessionLost);
         }
         ParticipantTransitionClaim::Withdrawn => return Ok(ParticipantTransitionCompletion::AlreadyCompleted),
@@ -1218,6 +1215,28 @@ async fn execute_message_with_store(
     crate::failpoints::hard_abort("participant_before_completion_txn");
     for _ in 0..MAX_COMPLETION_FENCE_RETRIES {
         match store.complete(session, &expected, message, resulting_state.clone()).await {
+            Ok(result) => return Ok(result),
+            Err(ParticipantTransitionError::Stale) => {
+                let snapshot = store.snapshot().await.map_err(transition_error)?;
+                if !snapshot.messages.iter().any(|queued| queued == message) {
+                    return Ok(ParticipantTransitionCompletion::AlreadyCompleted);
+                }
+                expected = snapshot.version;
+            }
+            Err(error) => return Err(transition_error(error)),
+        }
+    }
+    Err(ParticipantRuntimeError::ProgressContention)
+}
+
+async fn discard_transition(
+    store: &dyn ParticipantTransitionStore,
+    initial: &TransitionQueueVersion,
+    message: &TransitionMessage,
+) -> Result<ParticipantTransitionCompletion, ParticipantRuntimeError> {
+    let mut expected = initial.clone();
+    for _ in 0..MAX_COMPLETION_FENCE_RETRIES {
+        match store.discard(&expected, message).await {
             Ok(result) => return Ok(result),
             Err(ParticipantTransitionError::Stale) => {
                 let snapshot = store.snapshot().await.map_err(transition_error)?;
