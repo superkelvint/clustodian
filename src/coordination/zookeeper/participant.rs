@@ -59,7 +59,15 @@ impl ParticipantTransitionStore for ZookeeperCoordination {
                 }
                 messages.push(message.clone());
                 let encoded = serde_json::to_vec(&messages).map_err(|_| PortError::Invalid)?;
-                match self.client.set_data(&path, &encoded, Some(revision)).await {
+                let (marker_path, marker_version, marker_stat) = self.controller_output_marker().await.map_err(port_error)?;
+                let mut multi = self.client.new_multi_writer();
+                multi.add_set_data(&path, &encoded, Some(revision)).map_err(|_| PortError::Invalid)?;
+                multi.add_set_data(
+                    &marker_path,
+                    &ZookeeperCoordination::next_controller_input_version(marker_version).map_err(port_error)?,
+                    Some(marker_stat.version),
+                ).map_err(|_| PortError::Invalid)?;
+                match multi.commit().await {
                     Ok(_) => return Ok(version(revision.saturating_add(1))),
                     Err(zookeeper_client::Error::BadVersion) => continue,
                     Err(error) => return Err(port_error(map_write_error(error))),
@@ -136,9 +144,15 @@ impl ParticipantTransitionStore for ZookeeperCoordination {
             messages.retain(|candidate| candidate.message_id != message.message_id);
             if messages.len() == before { return Ok(ParticipantTransitionCompletion::AlreadyCompleted); }
             let encoded = serde_json::to_vec(&messages).map_err(|_| PortError::Invalid)?;
+            let (marker_path, marker_version, marker_stat) = self.controller_output_marker().await.map_err(port_error)?;
             let mut multi = self.client.new_multi_writer();
             multi.add_check_version(&queue, queue_version).map_err(|_| PortError::Invalid)?;
             multi.add_set_data(&queue, &encoded, Some(queue_version)).map_err(|_| PortError::Invalid)?;
+            multi.add_set_data(
+                &marker_path,
+                &ZookeeperCoordination::next_controller_input_version(marker_version).map_err(port_error)?,
+                Some(marker_stat.version),
+            ).map_err(|_| PortError::Invalid)?;
             multi.commit().await.map_err(|error| port_error(map_write_error(error)))?;
             Ok(ParticipantTransitionCompletion::Applied(version(queue_version.saturating_add(1))))
         })
