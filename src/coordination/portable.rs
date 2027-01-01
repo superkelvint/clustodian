@@ -24,6 +24,9 @@ pub enum PortableControllerElectionConfig {
 }
 
 /// Leadership acquired through the provider-neutral cluster handle.
+///
+/// Call [`relinquish`](Self::relinquish) during graceful shutdown. A ZooKeeper
+/// registration is also withdrawn on drop when a Tokio runtime is available.
 pub enum PortableControllerLeadership {
     #[cfg(feature = "etcd-runtime")]
     Etcd(crate::election::Leadership),
@@ -31,9 +34,25 @@ pub enum PortableControllerLeadership {
     Zookeeper {
         cluster: PortableCluster,
         scope: crate::coordination::partition::Scope,
-        registration: crate::coordination::partition::Registration,
+        registration: Option<crate::coordination::partition::Registration>,
         claim: crate::coordination::partition::EpochClaim,
     },
+}
+
+#[cfg(feature = "zookeeper")]
+impl Drop for PortableControllerLeadership {
+    fn drop(&mut self) {
+        let Self::Zookeeper { cluster, registration: Some(registration), .. } = self else {
+            return;
+        };
+        let cluster = cluster.clone();
+        let registration = registration.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = cluster.partition_coordination().withdraw(&registration).await;
+            });
+        }
+    }
 }
 
 #[cfg(feature = "allocation-core")]
@@ -109,11 +128,17 @@ impl PortableControllerLeadership {
                 .await
                 .map_err(PortableControllerLeadershipError::Etcd),
             #[cfg(feature = "zookeeper")]
-            Self::Zookeeper { cluster, registration, .. } => cluster
-                .partition_coordination()
-                .withdraw(registration)
-                .await
-                .map_err(PortableControllerLeadershipError::Zookeeper),
+            Self::Zookeeper { cluster, registration, .. } => {
+                if let Some(current) = registration.as_ref() {
+                    cluster
+                        .partition_coordination()
+                        .withdraw(current)
+                        .await
+                        .map_err(PortableControllerLeadershipError::Zookeeper)?;
+                    *registration = None;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -374,7 +399,12 @@ impl PortableCluster {
                     }
                 };
                 let registration = cleanup.finish();
-                Ok(PortableControllerLeadership::Zookeeper { cluster: self.clone(), scope, registration, claim })
+                Ok(PortableControllerLeadership::Zookeeper {
+                    cluster: self.clone(),
+                    scope,
+                    registration: Some(registration),
+                    claim,
+                })
             }
             _ => Err(PortableControllerLeadershipError::BackendMismatch),
         }
