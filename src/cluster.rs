@@ -11,7 +11,7 @@ use crate::coordination::observer::ParticipantObserver;
 use crate::coordination::partition::PartitionCoordination;
 use crate::coordination::portable::PortableCluster;
 use crate::coordination::session::ParticipantSessionStore;
-use crate::model::{InstanceId, ResourceId};
+use crate::model::{InstanceId, ResourceId, StateModelDefinition};
 use crate::observability::{RuntimeEvent, RuntimeEventHook};
 use crate::observe::{Observer, WaitError};
 use crate::participant::{
@@ -752,6 +752,16 @@ impl crate::coordination::portable::ClusterPorts for Cluster {
 
     fn participant_transitions(&self) -> &dyn crate::coordination::participant::ParticipantTransitionStore {
         self.portable.participant_transitions()
+    }
+
+    fn participant_runtime(
+        &self,
+        instance: InstanceId,
+        model: StateModelDefinition,
+        handler: std::sync::Arc<dyn crate::coordination::participant_runtime::PortableTransitionHandler>,
+        lease_ttl: Duration,
+    ) -> crate::coordination::participant_runtime::PortableParticipantRuntime {
+        self.portable.participant_runtime(instance, model, handler, lease_ttl)
     }
 
     fn observer(&self) -> &dyn ParticipantObserver {
