@@ -7,6 +7,7 @@ mod allocation_reader;
 mod metadata;
 mod descriptor;
 mod partition;
+mod participant;
 mod session;
 mod watch;
 
