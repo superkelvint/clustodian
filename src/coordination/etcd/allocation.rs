@@ -2,7 +2,8 @@
 
 use super::{encode_segment, EtcdCoordination};
 use crate::coordination::allocation::{
-    validate_transition, AllocationAuthority, AllocationFuture, AllocationRuntimeAuthority,
+    validate_transition, AllocationAuthority, AllocationFuture, AllocationReader,
+    AllocationRuntimeAuthority,
     AllocationState, AssignmentProof, AuthorityError, Change, ChangeId, CommittedChange, EvidenceChange, EvidenceDecision,
     EvidenceEnvelope, EvidenceRef, Expected, Invalidation, RecordRevision, Resolution, Scope,
     TrustedEvidenceVerifier,
@@ -591,20 +592,9 @@ fn evidence_expired(envelope: &EvidenceEnvelope) -> bool {
     envelope.expires_at_unix_ms() <= now
 }
 
-impl AllocationAuthority for EtcdAllocationAuthority {
+impl AllocationReader for EtcdAllocationAuthority {
     fn read<'a>(&'a self, scope: &'a Scope) -> AllocationFuture<'a, AllocationState> {
         Box::pin(async move { self.read_raw(scope).await.map(|(state, _)| state) })
-    }
-
-    fn submit<'a>(
-        &'a self,
-        expected: Expected,
-        change: Change,
-    ) -> AllocationFuture<'a, CommittedChange> {
-        Box::pin(async move {
-            let digest = Self::request_digest(&expected, &change)?;
-            self.commit_change(expected, change, digest, None).await
-        })
     }
 
     fn resolve<'a>(
@@ -662,6 +652,19 @@ impl AllocationAuthority for EtcdAllocationAuthority {
             Ok(Invalidation {
                 generation: state.generation,
             })
+        })
+    }
+}
+
+impl AllocationAuthority for EtcdAllocationAuthority {
+    fn submit<'a>(
+        &'a self,
+        expected: Expected,
+        change: Change,
+    ) -> AllocationFuture<'a, CommittedChange> {
+        Box::pin(async move {
+            let digest = Self::request_digest(&expected, &change)?;
+            self.commit_change(expected, change, digest, None).await
         })
     }
 }
