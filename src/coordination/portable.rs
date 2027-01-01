@@ -35,19 +35,45 @@ pub enum PortableControllerLeadership {
     Zookeeper {
         cluster: PortableCluster,
         scope: crate::coordination::partition::Scope,
-        registration: Option<crate::coordination::partition::Registration>,
+        registration: PortableControllerRegistration,
         claim: crate::coordination::partition::EpochClaim,
     },
 }
 
 #[cfg(feature = "zookeeper")]
-impl Drop for PortableControllerLeadership {
+/// Opaque ZooKeeper registration retained by portable controller leadership.
+/// Acquired values are released by the leadership capability.
+pub struct PortableControllerRegistration {
+    cluster: PortableCluster,
+    registration: Option<crate::coordination::partition::Registration>,
+}
+
+#[cfg(feature = "zookeeper")]
+impl PortableControllerRegistration {
+    fn new(
+        cluster: PortableCluster,
+        registration: crate::coordination::partition::Registration,
+    ) -> Self {
+        Self { cluster, registration: Some(registration) }
+    }
+
+    async fn release(&mut self) -> Result<(), crate::coordination::partition::Error> {
+        if let Some(current) = self.registration.as_ref() {
+            self.cluster.partition_coordination().withdraw(current).await?;
+            self.registration = None;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "zookeeper")]
+impl Drop for PortableControllerRegistration {
     fn drop(&mut self) {
-        let Self::Zookeeper { cluster, registration: Some(registration), .. } = self else {
+        let Some(registration) = self.registration.as_ref() else {
             return;
         };
-        let cluster = cluster.clone();
         let registration = registration.clone();
+        let cluster = self.cluster.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _ = cluster.partition_coordination().withdraw(&registration).await;
@@ -129,17 +155,10 @@ impl PortableControllerLeadership {
                 .await
                 .map_err(PortableControllerLeadershipError::Etcd),
             #[cfg(feature = "zookeeper")]
-            Self::Zookeeper { cluster, registration, .. } => {
-                if let Some(current) = registration.as_ref() {
-                    cluster
-                        .partition_coordination()
-                        .withdraw(current)
-                        .await
-                        .map_err(PortableControllerLeadershipError::Zookeeper)?;
-                    *registration = None;
-                }
-                Ok(())
-            }
+            Self::Zookeeper { registration, .. } => registration
+                .release()
+                .await
+                .map_err(PortableControllerLeadershipError::Zookeeper),
         }
     }
 }
@@ -187,8 +206,11 @@ impl PendingControllerRegistration {
         self.registration.as_ref().expect("pending registration is present")
     }
 
-    fn finish(mut self) -> crate::coordination::partition::Registration {
-        self.registration.take().expect("pending registration is present")
+    fn finish(mut self) -> PortableControllerRegistration {
+        PortableControllerRegistration::new(
+            self.cluster.clone(),
+            self.registration.take().expect("pending registration is present"),
+        )
     }
 }
 
@@ -403,7 +425,7 @@ impl PortableCluster {
                 Ok(PortableControllerLeadership::Zookeeper {
                     cluster: self.clone(),
                     scope,
-                    registration: Some(registration),
+                    registration,
                     claim,
                 })
             }
