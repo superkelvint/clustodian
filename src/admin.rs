@@ -1,112 +1,23 @@
 //! Administrative writes for controller-consumed cluster metadata.
 
+use crate::coordination::admin::{
+    instance_record, resource_record, validate_throttles, AdminError, AdminFuture, AdminStore,
+    InstanceRecord, TransitionLimitRecord, TransitionLimitSpec, TransitionLimitTarget,
+    TransitionRebalanceType,
+};
+pub use crate::coordination::admin::{
+    CrushTopologySpec, InstanceSpec, PlacementSpec, ResourceAuthority, ResourceSpec, ThrottleSpec,
+};
 use crate::coordination::etcd::{CoordinationError, EtcdCoordination};
 use crate::election::ControllerAuthority;
-use crate::model::{InstanceId, PartitionId, ResourceId};
+use crate::model::{InstanceId, ResourceId};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 
 const ADMIN_CAS_RETRIES: usize = 32;
 
 const INSTANCE_CONFIGS_KEY: &str = "controller/instance-configs";
 const THROTTLES_KEY: &str = "controller/throttles";
 const RESOURCE_AUTHORITY_PREFIX: &str = "controller/resource-authority/";
-
-/// An instance configuration supplied to the controller.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InstanceSpec {
-    pub instance_id: String,
-    pub zone: String,
-}
-
-/// A controller transition throttle configuration.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ThrottleSpec {
-    pub scope: String,
-    pub rebalance_type: String,
-    pub max_in_flight: usize,
-}
-
-/// A typed transition limit supplied by the application facade.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct TransitionLimitSpec {
-    pub(crate) target: TransitionLimitTarget,
-    pub(crate) rebalance_type: TransitionRebalanceType,
-    pub(crate) max_in_flight: usize,
-}
-
-/// The target of a typed transition limit.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum TransitionLimitTarget {
-    Cluster,
-    Resource(ResourceId),
-    Instance(InstanceId),
-}
-
-/// The class of transitions counted by a typed transition limit.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum TransitionRebalanceType {
-    Any,
-    RecoveryBalance,
-    LoadBalance,
-}
-
-/// The placement strategy for a resource.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PlacementSpec {
-    Crush,
-    /// CRUSH placement using an explicit topology and fault-domain policy.
-    CrushWithTopology {
-        topology: CrushTopologySpec,
-    },
-    SemiAuto {
-        preference_lists: BTreeMap<String, Vec<String>>,
-    },
-}
-
-/// The topology used by a topology-aware CRUSH resource.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CrushTopologySpec {
-    pub path: String,
-    pub fault_zone_type: String,
-    pub end_node_type: String,
-}
-
-impl CrushTopologySpec {
-    /// Construct a topology specification. Structural validation happens when
-    /// the controller builds the rebalance topology.
-    pub fn new(
-        path: impl Into<String>,
-        fault_zone_type: impl Into<String>,
-        end_node_type: impl Into<String>,
-    ) -> Self {
-        Self {
-            path: path.into(),
-            fault_zone_type: fault_zone_type.into(),
-            end_node_type: end_node_type.into(),
-        }
-    }
-}
-
-/// A resource configuration supplied to the controller.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ResourceSpec {
-    pub name: String,
-    pub partitions: usize,
-    pub replicas: usize,
-    pub state_model: String,
-    pub placement: PlacementSpec,
-}
-
-/// The control plane that owns placement and transition publication for a resource.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResourceAuthority {
-    /// The existing M10 planner owns placement and transition publication.
-    Planner,
-    /// The allocation coordinator owns placement and transition publication.
-    ControllerAssigned,
-}
 
 /// Writes normal controller metadata into a coordination namespace.
 #[derive(Clone)]
@@ -146,19 +57,14 @@ impl ClusterAdmin {
 
     /// Add or replace one controller-visible instance configuration.
     pub async fn put_instance(&self, spec: InstanceSpec) -> Result<(), CoordinationError> {
-        let instance =
-            InstanceId::new(spec.instance_id.clone()).map_err(|_| CoordinationError::InvalidKey)?;
-        if spec.zone.trim().is_empty() || spec.zone.as_bytes().contains(&0) {
-            return Err(CoordinationError::InvalidValue);
-        }
+        let record = instance_record(spec).map_err(validation_error)?;
+        let instance = InstanceId::new(record.name.clone())
+            .map_err(|_| CoordinationError::InvalidKey)?;
         for _ in 0..ADMIN_CAS_RETRIES {
             let current = self.coordination.get_metadata(INSTANCE_CONFIGS_KEY).await?;
             let mut instances = decode_instances(current.as_ref())?;
             instances.retain(|record| record.name != instance.as_str());
-            instances.push(InstanceRecord {
-                name: instance.to_string(),
-                zone: spec.zone.clone(),
-            });
+            instances.push(record.clone());
             instances.sort_by(|left, right| left.name.cmp(&right.name));
             let mut existing = decode_instances(current.as_ref())?;
             existing.sort_by(|left, right| left.name.cmp(&right.name));
@@ -226,66 +132,9 @@ impl ClusterAdmin {
 
     /// Add or replace one resource configuration in the controller metadata.
     pub async fn put_resource(&self, spec: ResourceSpec) -> Result<(), CoordinationError> {
-        let resource =
-            ResourceId::new(spec.name.clone()).map_err(|_| CoordinationError::InvalidKey)?;
-        if spec.partitions == 0 || spec.replicas == 0 || spec.state_model != "LeaderStandby" {
-            return Err(CoordinationError::InvalidValue);
-        }
-        let placement = match spec.placement {
-            PlacementSpec::Crush => PlacementRecord {
-                kind: String::from("CRUSH"),
-                replicas: spec.replicas,
-                partitions: (0..spec.partitions)
-                    .map(|index| format!("{}_{}", resource.as_str(), index))
-                    .collect(),
-                preference_lists: BTreeMap::new(),
-                topology: None,
-            },
-            PlacementSpec::CrushWithTopology { topology } => PlacementRecord {
-                kind: String::from("CRUSH"),
-                replicas: spec.replicas,
-                partitions: (0..spec.partitions)
-                    .map(|index| format!("{}_{}", resource.as_str(), index))
-                    .collect(),
-                preference_lists: BTreeMap::new(),
-                topology: Some(CrushTopologyRecord {
-                    path: topology.path,
-                    fault_zone_type: topology.fault_zone_type,
-                    end_node_type: topology.end_node_type,
-                }),
-            },
-            PlacementSpec::SemiAuto { preference_lists } => {
-                if preference_lists.len() != spec.partitions {
-                    return Err(CoordinationError::InvalidValue);
-                }
-                for (partition, instances) in &preference_lists {
-                    PartitionId::new(partition.clone())
-                        .map_err(|_| CoordinationError::InvalidKey)?;
-                    if instances.len() != spec.replicas {
-                        return Err(CoordinationError::InvalidValue);
-                    }
-                    if instances.iter().collect::<BTreeSet<_>>().len() != instances.len() {
-                        return Err(CoordinationError::InvalidValue);
-                    }
-                    for instance in instances {
-                        InstanceId::new(instance.clone())
-                            .map_err(|_| CoordinationError::InvalidKey)?;
-                    }
-                }
-                PlacementRecord {
-                    kind: String::from("SEMI_AUTO"),
-                    replicas: spec.replicas,
-                    partitions: Vec::new(),
-                    preference_lists,
-                    topology: None,
-                }
-            }
-        };
-        let record = ResourceRecord {
-            name: resource.to_string(),
-            state_model: spec.state_model,
-            placement,
-        };
+        let record = resource_record(spec).map_err(validation_error)?;
+        let resource = ResourceId::new(record.name.clone())
+            .map_err(|_| CoordinationError::InvalidKey)?;
         let value = serde_json::to_string(&record).map_err(|_| CoordinationError::InvalidValue)?;
         let key = format!("controller/resources/{}", resource.as_str());
         if self
@@ -355,12 +204,7 @@ impl ClusterAdmin {
         &self,
         throttles: Vec<ThrottleSpec>,
     ) -> Result<(), CoordinationError> {
-        if throttles
-            .iter()
-            .any(|throttle| throttle.max_in_flight == 0 || throttle.scope.trim().is_empty())
-        {
-            return Err(CoordinationError::InvalidValue);
-        }
+        validate_throttles(&throttles).map_err(validation_error)?;
         let value =
             serde_json::to_string(&throttles).map_err(|_| CoordinationError::InvalidValue)?;
         self.coordination
@@ -389,10 +233,71 @@ impl ClusterAdmin {
     }
 }
 
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-struct InstanceRecord {
-    name: String,
-    zone: String,
+impl AdminStore for ClusterAdmin {
+    fn ensure_cluster<'a>(&'a self, cluster: String) -> AdminFuture<'a> {
+        Box::pin(async move {
+            ClusterAdmin::ensure_cluster(self, &cluster)
+                .await
+                .map_err(admin_error)
+        })
+    }
+
+    fn put_instance<'a>(&'a self, spec: InstanceSpec) -> AdminFuture<'a> {
+        Box::pin(async move {
+            ClusterAdmin::put_instance(self, spec)
+                .await
+                .map_err(admin_error)
+        })
+    }
+
+    fn remove_instance<'a>(&'a self, instance_id: String) -> AdminFuture<'a> {
+        Box::pin(async move {
+            ClusterAdmin::remove_instance(self, &instance_id)
+                .await
+                .map_err(admin_error)
+        })
+    }
+
+    fn put_resource<'a>(&'a self, spec: ResourceSpec) -> AdminFuture<'a> {
+        Box::pin(async move {
+            ClusterAdmin::put_resource(self, spec)
+                .await
+                .map_err(admin_error)
+        })
+    }
+
+    fn put_throttles<'a>(&'a self, throttles: Vec<ThrottleSpec>) -> AdminFuture<'a> {
+        Box::pin(async move {
+            ClusterAdmin::put_throttles(self, throttles)
+                .await
+                .map_err(admin_error)
+        })
+    }
+}
+
+fn admin_error(error: CoordinationError) -> AdminError {
+    match error {
+        CoordinationError::InvalidKey | CoordinationError::InvalidCluster => {
+            AdminError::InvalidIdentity
+        }
+        CoordinationError::InvalidValue | CoordinationError::InvalidLeaseTtl => {
+            AdminError::InvalidValue
+        }
+        CoordinationError::Contention | CoordinationError::RegistrationLost => {
+            AdminError::Conflict
+        }
+        CoordinationError::InstanceStillLive(_) => AdminError::InstanceStillLive,
+        CoordinationError::ResourceDeletionDisabled => AdminError::Unsupported,
+        _ => AdminError::Unavailable,
+    }
+}
+
+fn validation_error(error: AdminError) -> CoordinationError {
+    match error {
+        AdminError::InvalidIdentity => CoordinationError::InvalidKey,
+        AdminError::InvalidValue => CoordinationError::InvalidValue,
+        _ => CoordinationError::InvalidValue,
+    }
 }
 
 fn decode_instances(
@@ -468,67 +373,6 @@ mod tests {
             assert_eq!(record.instance.as_deref(), expected.2);
             assert_eq!(record.rebalance_type, expected.3);
             assert_eq!(record.max_in_flight, 3);
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct ResourceRecord {
-    name: String,
-    state_model: String,
-    placement: PlacementRecord,
-}
-
-#[derive(Serialize)]
-struct PlacementRecord {
-    kind: String,
-    replicas: usize,
-    partitions: Vec<String>,
-    preference_lists: BTreeMap<String, Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    topology: Option<CrushTopologyRecord>,
-}
-
-#[derive(Serialize)]
-struct CrushTopologyRecord {
-    path: String,
-    fault_zone_type: String,
-    end_node_type: String,
-}
-
-#[derive(Serialize)]
-struct TransitionLimitRecord {
-    scope: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    resource: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    instance: Option<String>,
-    rebalance_type: &'static str,
-    max_in_flight: usize,
-}
-
-impl From<TransitionLimitSpec> for TransitionLimitRecord {
-    fn from(limit: TransitionLimitSpec) -> Self {
-        let (scope, resource, instance) = match limit.target {
-            TransitionLimitTarget::Cluster => ("CLUSTER", None, None),
-            TransitionLimitTarget::Resource(resource) => {
-                ("RESOURCE", Some(resource.to_string()), None)
-            }
-            TransitionLimitTarget::Instance(instance) => {
-                ("INSTANCE", None, Some(instance.to_string()))
-            }
-        };
-        let rebalance_type = match limit.rebalance_type {
-            TransitionRebalanceType::Any => "ANY",
-            TransitionRebalanceType::RecoveryBalance => "RECOVERY_BALANCE",
-            TransitionRebalanceType::LoadBalance => "LOAD_BALANCE",
-        };
-        Self {
-            scope,
-            resource,
-            instance,
-            rebalance_type,
-            max_in_flight: limit.max_in_flight,
         }
     }
 }

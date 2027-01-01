@@ -4,8 +4,14 @@ use crate::admin::{
     ClusterAdmin, CrushTopologySpec, PlacementSpec as LowLevelPlacementSpec, TransitionLimitSpec,
     TransitionLimitTarget, TransitionRebalanceType,
 };
+use crate::coordination::admin::AdminStore;
+use crate::coordination::descriptor::DescriptorStore;
 use crate::coordination::etcd::{CoordinationError, EtcdConnectionOptions, EtcdCoordination};
-use crate::model::{InstanceId, ResourceId};
+use crate::coordination::observer::ParticipantObserver;
+use crate::coordination::partition::PartitionCoordination;
+use crate::coordination::portable::PortableCluster;
+use crate::coordination::session::ParticipantSessionStore;
+use crate::model::{InstanceId, ResourceId, StateModelDefinition};
 use crate::observability::{RuntimeEvent, RuntimeEventHook};
 use crate::observe::{Observer, WaitError};
 use crate::participant::{
@@ -656,6 +662,7 @@ impl ClusterSpec {
 #[derive(Clone)]
 pub struct Cluster {
     coordination: EtcdCoordination,
+    portable: PortableCluster,
 }
 
 impl Cluster {
@@ -672,7 +679,11 @@ impl Cluster {
         ClusterAdmin::new(coordination.clone())
             .ensure_cluster(coordination.cluster())
             .await?;
-        Ok(Self { coordination })
+        let portable = PortableCluster::from_etcd(coordination.clone());
+        Ok(Self {
+            coordination,
+            portable,
+        })
     }
 
     /// Return an application administrator.
@@ -680,6 +691,21 @@ impl Cluster {
         Admin {
             coordination: self.coordination.clone(),
         }
+    }
+
+    /// Access provider-neutral versioned descriptor operations for this cluster.
+    pub fn descriptors(&self) -> &dyn DescriptorStore {
+        &self.coordination
+    }
+
+    /// Access provider-neutral participant election and readiness operations.
+    pub fn partition_coordination(&self) -> &dyn PartitionCoordination {
+        &self.coordination
+    }
+
+    /// Create the provider-neutral facade over this existing etcd connection.
+    pub fn portable(&self) -> PortableCluster {
+        self.portable.clone()
     }
 
     /// Build a controller process for one controller identity.
@@ -708,6 +734,105 @@ impl Cluster {
     /// Return a read-only observer.
     pub fn observer(&self) -> Observer {
         Observer::new(self.coordination.clone())
+    }
+}
+
+impl crate::coordination::portable::ClusterPorts for Cluster {
+    fn backend_kind(&self) -> crate::coordination::portable::BackendKind {
+        crate::coordination::portable::BackendKind::Etcd
+    }
+
+    fn admin(&self) -> &dyn AdminStore {
+        self.portable.admin()
+    }
+
+    fn sessions(&self) -> &dyn ParticipantSessionStore {
+        &self.coordination
+    }
+
+    fn participant_transitions(&self) -> &dyn crate::coordination::participant::ParticipantTransitionStore {
+        self.portable.participant_transitions()
+    }
+
+    fn controller_snapshots(&self) -> &dyn crate::coordination::controller_snapshot::ControllerSnapshotStore {
+        self.portable.controller_snapshots()
+    }
+
+    fn controller_outputs(&self) -> &dyn crate::coordination::controller_snapshot::ControllerOutputStore {
+        self.portable.controller_outputs()
+    }
+
+    fn acquire_controller_leadership<'a>(
+        &'a self,
+        config: crate::coordination::portable::PortableControllerElectionConfig,
+    ) -> crate::coordination::portable::ControllerLeadershipAcquireFuture<'a> {
+        Box::pin(self.portable.acquire_controller_leadership(config))
+    }
+
+    #[cfg(feature = "etcd-runtime")]
+    fn controller_reconciler(&self) -> crate::controller::PortableControllerReconciler<'_> {
+        self.portable.controller_reconciler()
+    }
+
+    fn participant_runtime(
+        &self,
+        instance: InstanceId,
+        model: StateModelDefinition,
+        handler: std::sync::Arc<dyn crate::coordination::participant_runtime::PortableTransitionHandler>,
+        lease_ttl: Duration,
+    ) -> crate::coordination::participant_runtime::PortableParticipantRuntime {
+        self.portable.participant_runtime(instance, model, handler, lease_ttl)
+    }
+
+    fn observer(&self) -> &dyn ParticipantObserver {
+        &self.coordination
+    }
+
+    fn descriptors(&self) -> &dyn DescriptorStore {
+        &self.coordination
+    }
+
+    fn partition_coordination(&self) -> &dyn PartitionCoordination {
+        &self.coordination
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn allocation_reader(&self) -> &dyn crate::coordination::allocation::AllocationReader {
+        &self.coordination
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn assign_resource_authority<'a>(
+        &'a self,
+        leadership: &'a crate::coordination::portable::AllocationLeadership,
+        resource: &'a str,
+    ) -> crate::coordination::admin::AdminFuture<'a> {
+        self.portable
+            .assign_resource_authority(leadership, resource)
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn allocation_authority(
+        &self,
+        leadership: crate::coordination::portable::AllocationLeadership,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        self.portable.allocation_authority(leadership)
+    }
+
+    #[cfg(feature = "allocation-core")]
+    fn allocation_runtime_authority(
+        &self,
+        leadership: crate::coordination::portable::AllocationLeadership,
+        verifier: std::sync::Arc<dyn crate::coordination::allocation::TrustedEvidenceVerifier>,
+    ) -> Result<
+        Box<dyn crate::coordination::allocation::AllocationRuntimeAuthority>,
+        crate::coordination::allocation::AuthorityError,
+    > {
+        self.portable
+            .allocation_runtime_authority(leadership, verifier)
     }
 }
 
@@ -1051,6 +1176,14 @@ mod tests {
     use std::time::Duration;
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn legacy_and_portable_cluster_share_provider_neutral_ports() {
+        fn assert_ports<T: crate::coordination::portable::ClusterPorts>() {}
+
+        assert_ports::<Cluster>();
+        assert_ports::<PortableCluster>();
+    }
 
     #[test]
     fn configuration_and_application_errors_have_operator_messages() {

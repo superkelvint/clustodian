@@ -131,10 +131,15 @@ impl Leadership {
     }
 
     pub(crate) async fn lost(&self) {
-        if self.is_lost() {
-            return;
+        loop {
+            if self.is_lost() {
+                return;
+            }
+            tokio::select! {
+                () = self.lost.notified() => {},
+                () = tokio::time::sleep(Duration::from_millis(100)) => {},
+            }
         }
-        self.lost.notified().await;
     }
 
     /// Relinquish this exact election lease immediately.
@@ -142,6 +147,8 @@ impl Leadership {
         if let Some(task) = self.keepalive.take() {
             task.abort();
         }
+        self.authority.lost.store(true, Ordering::Release);
+        self.lost.notify_waiters();
 
         // etcd may acknowledge a lease revoke before the lease-attached keys
         // have been removed from the visible keyspace. Delete our election

@@ -232,6 +232,122 @@ pub(crate) async fn live_session(
         .map_err(|_| CoordinationError::InvalidSession)
 }
 
+impl crate::coordination::session::ParticipantSessionStore for EtcdCoordination {
+    fn register_instance<'a>(
+        &'a self,
+        instance_id: InstanceId,
+        lease_ttl: Duration,
+    ) -> crate::coordination::session::SessionFuture<'a, crate::coordination::session::ParticipantSessionGuard> {
+        Box::pin(async move {
+            let options = RegistrationOptions::new(lease_ttl).map_err(map_session_error)?;
+            let registered = self.register(instance_id.clone(), options).await.map_err(map_session_error)?;
+            Ok(crate::coordination::session::ParticipantSessionGuard {
+                instance_id,
+                session_id: registered.session_id(),
+            })
+        })
+    }
+
+    fn session_current<'a>(
+        &'a self,
+        guard: &'a crate::coordination::session::ParticipantSessionGuard,
+    ) -> crate::coordination::session::SessionFuture<'a, bool> {
+        Box::pin(async move {
+            let active = self.live_session(&guard.instance_id).await.map_err(map_session_error)?;
+            Ok(crate::coordination::session::session_is_current(guard.session_id, active))
+        })
+    }
+
+    fn keep_alive<'a>(
+        &'a self,
+        guard: &'a crate::coordination::session::ParticipantSessionGuard,
+    ) -> crate::coordination::session::SessionFuture<'a, ()> {
+        Box::pin(async move {
+            let key = self.live_key(&guard.instance_id);
+            let response = self.client().kv_client().get(key, None).await.map_err(map_session_error)?;
+            let Some(record) = response.kvs().first() else {
+                return Err(crate::coordination::partition::Error::Expired);
+            };
+            if parse_session(record.value()).map_err(map_session_error)? != guard.session_id {
+                return Err(crate::coordination::partition::Error::Conflict);
+            }
+            let lease_id = record.lease();
+            if lease_id == 0 {
+                return Err(crate::coordination::partition::Error::Expired);
+            }
+            let client = self.client();
+            let (mut keeper, mut responses) = client
+                .lease_client()
+                .keep_alive(lease_id)
+                .await
+                .map_err(map_session_error)?;
+            keeper.keep_alive().await.map_err(map_session_error)?;
+            responses
+                .message()
+                .await
+                .map_err(map_session_error)?
+                .filter(|response| response.ttl() > 0)
+                .map(|_| ())
+                .ok_or(crate::coordination::partition::Error::Expired)
+        })
+    }
+
+    fn close<'a>(
+        &'a self,
+        guard: &'a crate::coordination::session::ParticipantSessionGuard,
+    ) -> crate::coordination::session::SessionFuture<'a, ()> {
+        Box::pin(async move {
+            let active = self.live_session(&guard.instance_id).await.map_err(map_session_error)?;
+            match active {
+                None => return Ok(()),
+                Some(active) if active != guard.session_id => {
+                    return Err(crate::coordination::partition::Error::Conflict)
+                }
+                Some(_) => {}
+            }
+            self.revoke_live(&guard.instance_id, guard.session_id)
+                .await
+                .map(|_| ())
+                .map_err(map_session_error)
+        })
+    }
+}
+
+impl crate::coordination::observer::ParticipantObserver for EtcdCoordination {
+    fn live_instances<'a>(
+        &'a self,
+    ) -> crate::coordination::session::SessionFuture<'a, Vec<crate::coordination::session::ParticipantSessionInfo>> {
+        Box::pin(async move {
+            let snapshot = self.participant_snapshot().await.map_err(map_session_error)?;
+            Ok(snapshot
+                .live_instances()
+                .iter()
+                .map(|(instance, live)| {
+                    crate::coordination::session::ParticipantSessionInfo::new(
+                        instance.clone(),
+                        live.session_id(),
+                    )
+                })
+                .collect())
+        })
+    }
+}
+
+fn map_session_error(
+    error: impl Into<CoordinationError>,
+) -> crate::coordination::partition::Error {
+    use crate::coordination::partition::Error as SessionError;
+    match error.into() {
+        CoordinationError::InvalidKey | CoordinationError::InvalidLeaseTtl => {
+            SessionError::InvalidIdentity
+        }
+        CoordinationError::StaleSession(_) => SessionError::Conflict,
+        CoordinationError::LeaseExpired => SessionError::Expired,
+        CoordinationError::RegistrationLost | CoordinationError::Contention => SessionError::Conflict,
+        _ => SessionError::Unavailable,
+    }
+}
+
 pub(crate) async fn revoke_live(
     backend: &EtcdCoordination,
     instance_id: &InstanceId,

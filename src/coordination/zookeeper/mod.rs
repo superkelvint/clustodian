@@ -1,14 +1,28 @@
+Warning: truncated output (original token count: 34684)
+Total output lines: 3364
+
 //! ZooKeeper-backed participant election for partition authority.
 //!
 //! The ZooKeeper queue grants an epoch candidate only. It does not decide
 //! whether the candidate's application data is safe to serve.
 
 use super::partition::{
-    ActivationId, Candidacy, Candidate, CoordinationFuture, DescriptorScope, EpochClaim, Error,
-    Invalidation, JoinId, Observation, PartitionCoordination, ProcessId, ReadyBinding, ReadyOwner,
+    ActivationId, Candidacy, Candidate, CoordinationFuture, EpochClaim, Error, Invalidation,
+    JoinId, Observation, PartitionCoordination, ProcessId, ReadyBinding, ReadyOwner,
     RegisteredReplica, Registration, RoundId, Scope, Slot,
 };
-use crate::model::SessionId;
+use super::descriptor::{
+    validate_descriptor_request, DescriptorError, DescriptorFuture, DescriptorMutation,
+    DescriptorOutcome, DescriptorPayload, DescriptorRecord, DescriptorScope, DescriptorStore,
+    DescriptorVersion, MAX_DESCRIPTOR_REQUESTS_PER_SCOPE,
+};
+use super::admin::{
+    instance_record, resource_record, validate_throttles, AdminError, AdminFuture, AdminStore,
+    InstanceRecord, ThrottleSpec,
+};
+use super::session::{ParticipantSessionGuard, ParticipantSessionStore, SessionFuture};
+use super::observer::ParticipantObserver;
+use crate::model::{ResourceId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +30,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use zookeeper_client::{Acls, Client, CreateMode, SessionState, Stat};
 
+#[cfg(feature = "allocation-core")]
+mod allocation;
+mod participant;
+mod controller_snapshot;
+#[cfg(feature = "allocation-core")]
+pub use allocation::{ZookeeperAllocationAuthority, ZookeeperAllocationFence};
+
 const ROOT_MARKER: &[u8] = b"clustodian-coordination-v1";
+const ADMIN_CAS_RETRIES: usize = 32;
+const PARTICIPANT_SESSION_CAS_RETRIES: usize = 32;
+const PARTICIPANT_GATE_ENABLED: &[u8] = b"enabled";
 
 /// ZooKeeper connection and private namespace settings.
 #[derive(Clone)]
@@ -78,6 +102,7 @@ impl ZookeeperCoordinationConfig {
 pub struct ZookeeperCoordination {
     client: Client,
     root: String,
+    session_timeout: Duration,
     #[cfg(test)]
     lose_replies: AtomicU64,
     registration_attempt: AtomicU64,
@@ -90,6 +115,173 @@ pub struct ZookeeperCoordination {
 pub struct VersionedDescriptor {
     pub value: Vec<u8>,
     pub version: i32,
+}
+
+impl DescriptorStore for ZookeeperCoordination {
+    fn descriptor_read<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+    ) -> DescriptorFuture<'a, Option<DescriptorRecord>> {
+        Box::pin(async move {
+            self.check_connected()?;
+            let path = self.versioned_descriptor_path(scope);
+            match self.client.get_data(&path).await {
+                Ok((bytes, stat)) => {
+                    let payload = DescriptorPayload::decode(&bytes)?;
+                    Ok(Some(DescriptorRecord::new(
+                        scope.clone(),
+                        payload.value(),
+                        DescriptorVersion::zookeeper(stat.version as u64),
+                    )))
+                }
+                Err(zookeeper_client::Error::NoNode) => Ok(None),
+                Err(error) => Err(map_read_error(error).into()),
+            }
+        })
+    }
+
+    fn descriptor_create<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+        request_id: String,
+        value: Vec<u8>,
+    ) -> DescriptorFuture<'a, DescriptorRecord> {
+        Box::pin(async move {
+            validate_descriptor_request(&request_id, Some(&value))?;
+            let mutation = DescriptorMutation::Create(value.clone());
+            self.persist_descriptor_request(
+                scope,
+                &request_id,
+                mutation,
+                None,
+                DescriptorPayload::live(value.clone()),
+                Some(value),
+                0,
+            )
+            .await
+        })
+    }
+
+    fn descriptor_replace<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+        expected: DescriptorVersion,
+        request_id: String,
+        value: Vec<u8>,
+    ) -> DescriptorFuture<'a, DescriptorRecord> {
+        Box::pin(async move {
+            validate_descriptor_request(&request_id, Some(&value))?;
+            let mutation = DescriptorMutation::Replace {
+                expected: expected.clone(),
+                value: value.clone(),
+            };
+            if let Some(record) = self
+                .resolve_descriptor_request(scope, &request_id, &mutation)
+                .await?
+            {
+                return Ok(record);
+            }
+            let version = expected
+                .zookeeper_value()
+                .and_then(|version| i32::try_from(version).ok())
+                .ok_or(DescriptorError::Conflict)?;
+            let current = self.descriptor_read(scope).await?.ok_or(DescriptorError::Conflict)?;
+            if current.version() != &expected || current.value().is_none() {
+                return Err(DescriptorError::Conflict);
+            }
+            let next = version.checked_add(1).ok_or(DescriptorError::Unavailable)?;
+            self.persist_descriptor_request(
+                scope,
+                &request_id,
+                mutation,
+                Some(version),
+                DescriptorPayload::live(value.clone()),
+                Some(value),
+                next as u64,
+            )
+            .await
+        })
+    }
+
+    fn descriptor_delete<'a>(
+        &'a self,
+        scope: &'a DescriptorScope,
+        expected: DescriptorVersion,
+        request_id: String,
+    ) -> DescriptorFuture<'a, DescriptorRecord> {
+        Box::pin(async move {
+            validate_descriptor_request(&request_id, None)?;
+            let mutation = DescriptorMutation::Delete {
+                expected: expected.clone(),
+            };
+            if let Some(record) = self
+                .resolve_descriptor_request(scope, &request_id, &mutation)
+                .await?
+            {
+                return Ok(record);
+            }
+            let version = expected
+                .zookeeper_value()
+                .and_then(|version| i32::try_from(version).ok())
+                .ok_or(DescriptorError::Conflict)?;
+            let current = self.descriptor_read(scope).await?.ok_or(DescriptorError::Conflict)?;
+            if current.version() != &expected || current.value().is_none() {
+                return Err(DescriptorError::Conflict);
+            }
+            let next = version.checked_add(1).ok_or(DescriptorError::Unavailable)?;
+            self.persist_descriptor_request(
+                scope,
+                &request_id,
+                mutation,
+                Some(version),
+                DescriptorPayload::tombstone(),
+                None,
+                next as u64,
+            )
+            .await
+        })
+    }
+
+    fn descriptors<'a>(
+        &'a self,
+        cluster_incarnation: &'a str,
+    ) -> DescriptorFuture<'a, Vec<DescriptorRecord>> {
+        Box::pin(async move {
+            self.check_connected()?;
+            let cluster = encode_segment(cluster_incarnation);
+            let resources_path = format!("{}/clusters/{cluster}/resources", self.root);
+            let resources = match self.client.list_children(&resources_path).await {
+                Ok(children) => children,
+                Err(zookeeper_client::Error::NoNode) => return Ok(Vec::new()),
+                Err(error) => return Err(map_read_error(error).into()),
+            };
+            let mut records = Vec::new();
+            for resource_segment in resources {
+                let resource_name = decode_segment(&resource_segment)?;
+                let resource = ResourceId::try_from(resource_name.as_str())
+                    .map_err(|_| DescriptorError::InvalidIdentity)?;
+                let resource_path = format!("{resources_path}/{resource_segment}");
+                let incarnations = match self.client.list_children(&resource_path).await {
+                    Ok(children) => children,
+                    Err(zookeeper_client::Error::NoNode) => continue,
+                    Err(error) => return Err(map_read_error(error).into()),
+                };
+                for incarnation_segment in incarnations {
+                    let incarnation = decode_segment(&incarnation_segment)?;
+                    let scope = DescriptorScope::new(
+                        cluster_incarnation.to_owned(),
+                        resource.clone(),
+                        incarnation,
+                    )?;
+                    if let Some(record) = self.descriptor_read(&scope).await? {
+                        records.push(record);
+                    }
+                }
+            }
+            records.sort_by(|left, right| left.scope().cmp(right.scope()));
+            Ok(records)
+        })
+    }
 }
 
 impl fmt::Debug for ZookeeperCoordination {
@@ -141,6 +333,7 @@ impl ZookeeperCoordination {
         Ok(Self {
             client,
             root: config.root,
+            session_timeout: config.session_timeout,
             #[cfg(test)]
             lose_replies: AtomicU64::new(0),
             registration_attempt: AtomicU64::new(0),
@@ -264,6 +457,167 @@ impl ZookeeperCoordination {
             encode_segment(scope.resource_incarnation()),
         );
         self.ensure_directory(&resource_path).await
+    }
+
+    async fn persist_descriptor_request(
+        &self,
+        scope: &DescriptorScope,
+        request_id: &str,
+        mutation: DescriptorMutation,
+        expected_version: Option<i32>,
+        payload: DescriptorPayload,
+        result_value: Option<Vec<u8>>,
+        result_version: u64,
+    ) -> Result<DescriptorRecord, DescriptorError> {
+        validate_descriptor_request(request_id, match &mutation {
+            DescriptorMutation::Create(value) | DescriptorMutation::Replace { value, .. } => Some(value),
+            DescriptorMutation::Delete { .. } => None,
+        })?;
+        self.ensure_descriptor_scope(scope).await?;
+        self.ensure_directory(&self.descriptor_requests_path(scope))
+            .await?;
+        if let Some(record) = self
+            .resolve_descriptor_request(scope, request_id, &mutation)
+            .await?
+        {
+            return Ok(record);
+        }
+
+        let count_path = self.descriptor_request_count_path(scope);
+        let count_entry = self.get_data_if_present(&count_path).await?;
+        let count = match count_entry.as_ref() {
+            Some((bytes, _)) => std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or(DescriptorError::CorruptState)?,
+            None => 0,
+        };
+        if count >= MAX_DESCRIPTOR_REQUESTS_PER_SCOPE {
+            return Err(DescriptorError::CapacityExceeded);
+        }
+        let next_count = count.checked_add(1).ok_or(DescriptorError::CapacityExceeded)?;
+
+        let outcome = DescriptorOutcome::new(
+            mutation.clone(),
+            result_value,
+            Some(result_version),
+        )
+        .encode()?;
+        let payload = payload.encode()?;
+        let request_path = self.descriptor_request_path(scope, request_id);
+        let mut multi = self.client.new_multi_writer();
+        match expected_version {
+            Some(version) => {
+                multi
+                    .add_set_data(&self.versioned_descriptor_path(scope), &payload, Some(version))
+                    .map_err(map_write_error)?;
+            }
+            None => {
+                multi
+                    .add_create(
+                        &self.versioned_descriptor_path(scope),
+                        &payload,
+                        &CreateMode::Persistent.with_acls(Acls::creator_all()),
+                    )
+                    .map_err(map_write_error)?;
+            }
+        }
+        match count_entry {
+            Some((_, stat)) => {
+                multi.add_set_data(&count_path, next_count.to_string().as_bytes(), Some(stat.version))
+                    .map_err(map_write_error)?;
+            }
+            None => {
+                multi.add_create(
+                    &count_path,
+                    next_count.to_string().as_bytes(),
+                    &CreateMode::Persistent.with_acls(Acls::creator_all()),
+                ).map_err(map_write_error)?;
+            }
+        }
+        multi
+            .add_create(
+                &request_path,
+                &outcome,
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            )
+            .map_err(map_write_error)?;
+        let result = multi.commit().await;
+        if let Some(record) = self
+            .resolve_descriptor_request(scope, request_id, &mutation)
+            .await?
+        {
+            return Ok(record);
+        }
+        match result {
+            Ok(_) => Err(DescriptorError::UnknownCompletion),
+            Err(error) => Err(map_write_error(error.into()).into()),
+        }
+    }
+
+    async fn resolve_descriptor_request(
+        &self,
+        scope: &DescriptorScope,
+        request_id: &str,
+        mutation: &DescriptorMutation,
+    ) -> Result<Option<DescriptorRecord>, DescriptorError> {
+        let path = self.descriptor_request_path(scope, request_id);
+        match self.client.get_data(&path).await {
+            Ok((bytes, _)) => {
+                let outcome = DescriptorOutcome::decode(&bytes)?;
+                if !outcome.matches(mutation) {
+                    return Err(DescriptorError::Conflict);
+                }
+                let version = outcome
+                    .zookeeper_version()
+                    .ok_or(DescriptorError::CorruptState)?;
+                Ok(Some(DescriptorRecord::new(
+                    scope.clone(),
+                    outcome.result_value(),
+                    DescriptorVersion::zookeeper(version),
+                )))
+            }
+            Err(zookeeper_client::Error::NoNode) => Ok(None),
+            Err(error) => Err(map_read_error(error).into()),
+        }
+    }
+
+    fn descriptor_requests_path(&self, scope: &DescriptorScope) -> String {
+        format!(
+            "{}/clusters/{}/resources/{}/{}/descriptor-v1-requests",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+        )
+    }
+
+    fn descriptor_request_count_path(&self, scope: &DescriptorScope) -> String {
+        format!(
+            "{}/clusters/{}/resources/{}/{}/descriptor-v1-request-count",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+        )
+    }
+
+    fn descriptor_request_path(&self, scope: &DescriptorScope, request_id: &str) -> String {
+        format!(
+            "{}/{}",
+            self.descriptor_requests_path(scope),
+            encode_segment(request_id),
+        )
+    }
+
+    fn versioned_descriptor_path(&self, scope: &DescriptorScope) -> String {
+        format!(
+            "{}/clusters/{}/resources/{}/{}/descriptor-v1",
+            self.root,
+            encode_segment(scope.cluster_incarnation()),
+            encode_segment(scope.resource().as_str()),
+            encode_segment(scope.resource_incarnation()),
+        )
     }
 
     fn resource_descriptor_path(&self, scope: &DescriptorScope) -> String {
@@ -523,6 +877,134 @@ impl ZookeeperCoordination {
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn controller_input_marker(&self) -> Result<(String, u64, Stat), Error> {
+        let parent = format!("{}/controller-v1", self.root);
+        self.ensure_directory(&parent).await?;
+        let path = format!("{parent}/input-version");
+        loop {
+            if let Some((bytes, stat)) = self.get_data_if_present(&path).await? {
+                if stat.ephemeral_owner != 0 {
+                    return Err(Error::Conflict);
+                }
+                let version = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or(Error::Conflict)?;
+                return Ok((path, version, stat));
+            }
+            match self.client.create(
+                &path,
+                b"0",
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            ).await {
+                Ok(_) | Err(zookeeper_client::Error::NodeExists) => continue,
+                Err(error) => return Err(map_write_error(error)),
+            }
+        }
+    }
+
+    pub(super) async fn controller_output_marker(&self) -> Result<(String, u64, Stat), Error> {
+        let parent = format!("{}/controller-v1", self.root);
+        self.ensure_directory(&parent).await?;
+        let path = format!("{parent}/output-version");
+        loop {
+            if let Some((bytes, stat)) = self.get_data_if_present(&path).await? {
+                if stat.ephemeral_owner != 0 {
+                    return Err(Error::Conflict);
+                }
+                let version = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or(Error::Conflict)?;
+                return Ok((path, version, stat));
+            }
+            match self.client.create(
+                &path,
+                b"0",
+                &CreateMode::Persistent.with_acls(Acls::creator_all()),
+            ).await {
+                Ok(_) | Err(zookeeper_client::Error::NodeExists) => continue,
+                Err(error) => return Err(map_write_error(error)),
+            }
+        }
+    }
+
+    pub(super) fn next_controller_input_version(version: u64) -> Result<Vec<u8>, Error> {
+        version.checked_add(1).map(|next| next.to_string().into_bytes()).ok_or(Error::Unavailable)
+    }
+
+    pub(super) async fn controller_claim_versions(
+        &self,
+        claim: &EpochClaim,
+    ) -> Result<Vec<(String, i32)>, Error> {
+        let generation = self.check_connected()?;
+        if claim.session_generation != generation
+            || claim.session_identity() != self.client.session_id().0.to_string()
+        {
+            return Err(Error::StaleObservation);
+        }
+        let paths = self.ensure_scope(claim.scope()).await?;
+        let (_, guard_stat) = self.guard(&paths, claim.scope()).await?;
+        let (epoch_bytes, epoch_stat) = self.client.get_data(&paths.epoch).await.map_err(map_read_error)?;
+        let epoch: EpochRecord = decode(&epoch_bytes)?;
+        if epoch.epoch != claim.epoch()
+            || epoch.owner.as_deref() != Some(claim.process().as_str())
+            || epoch.connection_generation != generation
+            || epoch.claim_witness.as_deref() != Some(claim.claim_witness.as_str())
+        {
+            return Err(Error::StaleObservation);
+        }
+        let (claim_bytes, claim_stat) = self.client.get_data(&claim.claim_witness).await.map_err(map_read_error)?;
+        let witness: ClaimWitness = decode(&claim_bytes)?;
+        if witness.epoch != claim.epoch()
+            || witness.process != claim.process().as_str()
+            || witness.round != claim.round().as_str()
+            || witness.session_identity != claim.session_identity()
+            || claim_stat.ephemeral_owner != self.client.session_id().0
+        {
+            return Err(Error::Expired);
+        }
+        let candidate_path = epoch.candidate_path.ok_or(Error::Conflict)?;
+        let (candidate_bytes, candidate_stat) = self.client.get_data(&candidate_path).await.map_err(map_read_error)?;
+        let candidate: CandidateRecord = decode(&candidate_bytes)?;
+        if candidate.process != claim.process().as_str()
+            || candidate.session_identity != claim.session_identity()
+            || candidate.connection_generation != generation
+            || candidate_stat.ephemeral_owner != self.client.session_id().0
+            || witness.candidate_path != candidate_path
+        {
+            return Err(Error::StaleObservation);
+        }
+        let (registration_bytes, registration_stat) = self.client.get_data(&candidate.witness).await.map_err(map_read_error)?;
+        let registration: WitnessRecord = decode(&registration_bytes)?;
+        if registration.process != candidate.process
+            || registration.session_identity != candidate.session_identity
+            || registration.connection_generation != candidate.connection_generation
+            || registration_stat.ephemeral_owner != self.client.session_id().0
+        {
+            return Err(Error::Expired);
+        }
+        let slot_path = Self::slot_path(&paths, candidate.slot_rank);
+        let (slot_bytes, slot_stat) = self.client.get_data(&slot_path).await.map_err(map_read_error)?;
+        let slot: RegistrationRecord = decode(&slot_bytes)?;
+        if slot.process != candidate.process
+            || slot.session_identity != candidate.session_identity
+            || slot.connection_generation != candidate.connection_generation
+            || slot.witness != candidate.witness
+            || slot_stat.ephemeral_owner != self.client.session_id().0
+        {
+            return Err(Error::StaleObservation);
+        }
+        Ok(vec![
+            (paths.guard, guard_stat.version),
+            (paths.epoch, epoch_stat.version),
+            (candidate_path, candidate_stat.version),
+            (slot_path, slot_stat.version),
+            (candidate.witness, registration_stat.version),
+            (claim.claim_witness.clone(), claim_stat.version),
+        ])
     }
 
     async fn guard(&self, paths: &ScopePaths, scope: &Scope) -> Result<(GuardRecord, Stat), Error> {
@@ -815,6 +1297,386 @@ impl ZookeeperCoordination {
                 }
             }
         }
+    }
+}
+
+impl AdminStore for ZookeeperCoordination {
+    fn ensure_cluster<'a>(&'a self, cluster: String) -> AdminFuture<'a> {
+        Box::pin(async move {
+            if cluster.trim().is_empty() || cluster.as_bytes().contains(&0) {
+                return Err(AdminError::InvalidIdentity);
+            }
+            let base = format!("{}/admin-v1", self.root);
+            self.ensure_directory(&base)
+                .await
+                .map_err(admin_store_error)?;
+            let path = format!("{base}/cluster");
+            match self.get_data_if_present(&path).await.map_err(admin_store_error)? {
+                Some((value, _)) if value == cluster.as_bytes() => Ok(()),
+                Some(_) => Err(AdminError::Conflict),
+                None => {
+                    if cas_admin_value(self, "cluster", None, cluster.as_bytes()).await? {
+                        Ok(())
+                    } else if get_admin_value(self, "cluster").await?.as_deref()
+                        == Some(cluster.as_bytes())
+                    {
+                        Ok(())
+                    } else {
+                        Err(AdminError::Conflict)
+                    }
+                }
+            }
+        })
+    }
+
+    fn put_instance<'a>(&'a self, spec: super::admin::InstanceSpec) -> AdminFuture<'a> {
+        Box::pin(async move {
+            let record = instance_record(spec)?;
+            let key = "instance-configs";
+            for _ in 0..ADMIN_CAS_RETRIES {
+                let gate = ensure_participant_gate(self, &record.name)
+                    .await
+                    .map_err(admin_store_error)?;
+                let current = get_admin_entry(self, key).await?;
+                let mut records: Vec<InstanceRecord> = decode_admin_records(current.as_ref().map(|(bytes, _)| bytes.as_slice()))?;
+                records.retain(|existing| existing.name != record.name);
+                records.push(record.clone());
+                records.sort_by(|left, right| left.name.cmp(&right.name));
+                let mut previous: Vec<InstanceRecord> = decode_admin_records(current.as_ref().map(|(bytes, _)| bytes.as_slice()))?;
+                previous.sort_by(|left, right| left.name.cmp(&right.name));
+                if records == previous && gate.0.as_slice() == PARTICIPANT_GATE_ENABLED {
+                    return Ok(());
+                }
+                if cas_instance_configuration(
+                    self,
+                    &record.name,
+                    current,
+                    gate,
+                    &records,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+            }
+            Err(AdminError::Conflict)
+        })
+    }
+
+    fn remove_instance<'a>(&'a self, instance_id: String) -> AdminFuture<'a> {
+        Box::pin(async move {
+            let instance_id = crate::model::InstanceId::new(instance_id)
+                .map_err(|_| AdminError::InvalidIdentity)?;
+            let key = "instance-configs";
+            for _ in 0..ADMIN_CAS_RETRIES {
+                let gate = ensure_participant_gate(self, instance_id.as_str())
+                    .await
+                    .map_err(admin_store_error)?;
+                let current = get_admin_entry(self, key).await?;
+                let mut records: Vec<InstanceRecord> = decode_admin_records(
+                    current.as_ref().map(|(bytes, _)| bytes.as_slice()),
+                )?;
+                if !records.iter().any(|record| record.name == instance_id.as_str()) {
+                    return Ok(());
+                }
+                let live_path = participant_session_path(self, &instance_id);
+                if self
+                    .get_data_if_present(&live_path)
+                    .await
+                    .map_err(admin_store_error)?
+                    .is_some_and(|(_, stat)| stat.ephemeral_owner != 0)
+                {
+                    return Err(AdminError::InstanceStillLive);
+                }
+                records.retain(|record| record.name != instance_id.as_str());
+                if cas_instance_configuration(
+                    self,
+                    instance_id.as_str(),
+                    current,
+                    gate,
+                    &records,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+            }
+            Err(AdminError::Conflict)
+        })
+    }
+
+    fn put_resource<'a>(&'a self, spec: super::admin::ResourceSpec) -> AdminFuture<'a> {
+        Box::pin(async move {
+            let record = resource_record(spec)?;
+            let value = serde_json::to_vec(&record).map_err(|_| AdminError::InvalidValue)?;
+            let key = format!("resources/{}", encode_segment(&record.name));
+            let path = admin_path(self, &key);
+            let authority_path = admin_path(
+                self,
+                &format!("controller/resource-authority/{}", record.name),
+            );
+            self.ensure_directory(path.rsplit_once('/').expect("resource path has parent").0)
+                .await
+                .map_err(admin_store_error)?;
+            for _ in 0..ADMIN_CAS_RETRIES {
+                if self
+                    .get_data_if_present(&authority_path)
+                    .await
+                    .map_err(admin_store_error)?
+                    .is_some()
+                {
+                    return Err(AdminError::Conflict);
+                }
+                let current = self.get_data_if_present(&path).await.map_err(admin_store_error)?;
+                if current.as_ref().is_some_and(|(existing, _)| existing == &value) {
+                    return Ok(());
+                }
+                let (marker_path, marker_version, marker_stat) = self
+                    .controller_input_marker()
+                    .await
+                    .map_err(admin_store_error)?;
+                let mut multi = self.client.new_multi_writer();
+                match current {
+                    Some((_, stat)) => multi
+                        .add_set_data(&path, &value, Some(stat.version))
+                        .map_err(|_| AdminError::Unavailable)?,
+                    None => multi
+                        .add_create(
+                            &path,
+                            &value,
+                            &CreateMode::Persistent.with_acls(Acls::creator_all()),
+                        )
+                        .map_err(|_| AdminError::Unavailable)?,
+                }
+                multi.add_set_data(
+                    &marker_path,
+                    &Self::next_controller_input_version(marker_version)
+                        .map_err(admin_store_error)?,
+                    Some(marker_stat.version),
+                ).map_err(|_| AdminError::Unavailable)?;
+                match multi.commit().await {
+                    Ok(_) => return Ok(()),
+                    Err(error) => match error.into() {
+                        zookeeper_client::Error::BadVersion
+                        | zookeeper_client::Error::NodeExists
+                        | zookeeper_client::Error::NoNode => continue,
+                        other => {
+                            if self
+                                .get_data_if_present(&path)
+                                .await
+                                .map_err(admin_store_error)?
+                                .is_some_and(|(actual, _)| actual == value)
+                            {
+                                return Ok(());
+                            }
+                            return Err(admin_store_error(map_write_error(other)));
+                        }
+                    },
+                }
+            }
+            Err(AdminError::Conflict)
+        })
+    }
+
+    fn put_throttles<'a>(&'a self, throttles: Vec<ThrottleSpec>) -> AdminFuture<'a> {
+        Box::pin(async move {
+            validate_throttles(&throttles)?;
+            let value = serde_json::to_vec(&throttles).map_err(|_| AdminError::InvalidValue)?;
+            store_admin_value(self, "throttles", &value).await
+        })
+    }
+}
+
+impl ParticipantSessionStore for ZookeeperCoordination {
+    fn register_instance<'a>(
+        &'a self,
+        instance_id: crate::model::InstanceId,
+        lease_ttl: Duration,
+    ) -> SessionFuture<'a, ParticipantSessionGuard> {
+        Box::pin(async move {
+            if lease_ttl != self.session_timeout {
+                return Err(Error::UnsupportedConfiguration);
+            }
+            self.check_connected()?;
+            let path = participant_session_path(self, &instance_id);
+            let parent = path.rsplit_once('/').expect("participant session path has parent").0;
+            self.ensure_directory(parent).await?;
+            let sequence_path = format!("{}/participants-v1/session-sequence", self.root);
+            match self
+                .client
+                .create(
+                    &sequence_path,
+                    b"0",
+                    &CreateMode::Persistent.with_acls(Acls::creator_all()),
+                )
+                .await
+            {
+                Ok(_) | Err(zookeeper_client::Error::NodeExists) => {}
+                Err(error) => return Err(map_write_error(error)),
+            }
+            for _ in 0..PARTICIPANT_SESSION_CAS_RETRIES {
+                let gate_path = participant_gate_path(self, &instance_id);
+                let (gate_value, gate_stat) = ensure_participant_gate(self, instance_id.as_str()).await?;
+                if gate_value.as_slice() != PARTICIPANT_GATE_ENABLED {
+                    return Err(Error::Conflict);
+                }
+                let (bytes, stat) = self.client.get_data(&sequence_path).await.map_err(map_read_error)?;
+                if stat.ephemeral_owner != 0 {
+                    return Err(Error::Conflict);
+                }
+                let current = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or(Error::Conflict)?;
+                let next = current.checked_add(1).ok_or(Error::Unavailable)?;
+                let session_id = SessionId::from_wire_value(next);
+                let value = next.to_string();
+                let (marker_path, marker_version, marker_stat) =
+                    self.controller_input_marker().await?;
+                let mut multi = self.client.new_multi_writer();
+                multi
+                    .add_set_data(
+                        &gate_path,
+                        PARTICIPANT_GATE_ENABLED,
+                        Some(gate_stat.version),
+                    )
+                    .map_err(map_write_error)?;
+                multi
+                    .add_set_data(&sequence_path, value.as_bytes(), Some(stat.version))
+                    .map_err(map_write_error)?;
+                multi
+                    .add_create(
+                        &path,
+                        value.as_bytes(),
+                        &CreateMode::Ephemeral.with_acls(Acls::creator_all()),
+                    )
+                    .map_err(map_write_error)?;
+                multi
+                    .add_set_data(
+                        &marker_path,
+                        &Self::next_controller_input_version(marker_version)?,
+                        Some(marker_stat.version),
+                    )
+                    .map_err(map_write_error)?;
+                match multi.commit().await {
+                    Ok(_) => return Ok(ParticipantSessionGuard { instance_id, session_id }),
+                    Err(error) => match error.into() {
+                        zookeeper_client::Error::NodeExists => return Err(Error::Conflict),
+                        zookeeper_client::Error::BadVersion => continue,
+                        other => {
+                            if let Some((actual, observed_stat)) =
+                                self.get_data_if_present(&path).await?
+                            {
+                                if actual == value.as_bytes()
+                                    && observed_stat.ephemeral_owner == self.client.session_id().0
+                                {
+                                    return Ok(ParticipantSessionGuard { instance_id, session_id });
+                                }
+                            }
+                            return Err(map_write_error(other));
+                        }
+                    },
+                }
+            }
+            Err(Error::Conflict)
+        })
+    }
+
+    fn session_current<'a>(
+        &'a self,
+        guard: &'a ParticipantSessionGuard,
+    ) -> SessionFuture<'a, bool> {
+        Box::pin(async move {
+            self.check_connected()?;
+            Ok(self.validate_participant_guard(guard).await?.is_some())
+        })
+    }
+
+    fn keep_alive<'a>(
+        &'a self,
+        guard: &'a ParticipantSessionGuard,
+    ) -> SessionFuture<'a, ()> {
+        Box::pin(async move {
+            self.check_connected()?;
+            self.validate_participant_guard(guard)
+                .await?
+                .map(|_| ())
+                .ok_or(Error::Expired)
+        })
+    }
+
+    fn close<'a>(&'a self, guard: &'a ParticipantSessionGuard) -> SessionFuture<'a, ()> {
+        Box::pin(async move {
+            self.check_connected()?;
+            let path = participant_session_path(self, &guard.instance_id);
+            let sequence_path = format!("{}/participants-v1/session-sequence", self.root);
+            for _ in 0..PARTICIPANT_SESSION_CAS_RETRIES {
+                let Some((bytes, stat)) = self.get_data_if_present(&path).await? else {
+                    return Ok(());
+                };
+                let session = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(SessionId::from_wire_value)
+                    .ok_or(Error::Conflict)?;
+                if session != guard.session_id || stat.ephemeral_owner != self.client.session_id().0 {
+                    return Err(Error::Conflict);
+                }
+                let (_, sequence_stat) = self.client.get_data(&sequence_path).await.map_err(map_read_error)?;
+                if sequence_stat.ephemeral_owner != 0 {
+                    return Err(Error::Conflict);
+      …2684 tokens truncated…= admin_path(coordination, key);
+    let parent = path.rsplit_once('/').expect("admin key has parent").0;
+    coordination.ensure_directory(parent).await.map_err(admin_store_error)?;
+    for _ in 0..ADMIN_CAS_RETRIES {
+        let current = coordination.get_data_if_present(&path).await.map_err(admin_store_error)?;
+        if current.as_ref().is_some_and(|(existing, _)| existing == value) {
+            return Ok(());
+        }
+        let applied = if let Some((_, stat)) = current {
+            let (marker_path, marker_version, marker_stat) = coordination
+                .controller_input_marker()
+                .await
+                .map_err(admin_store_error)?;
+            let mut multi = coordination.client.new_multi_writer();
+            multi.add_set_data(&path, value, Some(stat.version)).map_err(|_| AdminError::Unavailable)?;
+            multi.add_set_data(
+                &marker_path,
+                &ZookeeperCoordination::next_controller_input_version(marker_version)
+                    .map_err(admin_store_error)?,
+                Some(marker_stat.version),
+            ).map_err(|_| AdminError::Unavailable)?;
+            match multi.commit().await {
+                Ok(_) => true,
+                Err(error) => {
+                    if get_admin_value(coordination, key).await?.as_deref() == Some(value) { true }
+                    else if matches!(error.into(), zookeeper_client::Error::BadVersion) { false }
+                    else { return Err(AdminError::Unavailable); }
+                }
+            }
+        } else {
+            cas_admin_value(coordination, key, None, value).await?
+        };
+        if applied { return Ok(()); }
+    }
+    Err(AdminError::Conflict)
+}
+
+fn admin_path(coordination: &ZookeeperCoordination, key: &str) -> String {
+    format!("{}/admin-v1/{}", coordination.root, key.split('/').map(encode_segment).collect::<Vec<_>>().join("/"))
+}
+
+fn decode_admin_records<T: serde::de::DeserializeOwned>(
+    bytes: Option<&[u8]>,
+) -> Result<Vec<T>, AdminError> {
+    bytes.map(serde_json::from_slice).transpose().map(|value| value.unwrap_or_default()).map_err(|_| AdminError::InvalidValue)
+}
+
+fn admin_store_error(error: Error) -> AdminError {
+    match error {
+        Error::InvalidIdentity => AdminError::InvalidIdentity,
+        Error::Conflict | Error::StaleObservation => AdminError::Conflict,
+        _ => AdminError::Unavailable,
     }
 }
 
@@ -2003,6 +2865,19 @@ fn encode_segment(value: &str) -> String {
         let _ = write!(&mut encoded, "{byte:02x}");
     }
     encoded
+}
+
+fn decode_segment(value: &str) -> Result<String, Error> {
+    if value.len() % 2 != 0 {
+        return Err(Error::InvalidIdentity);
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    for pair in value.as_bytes().chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16).ok_or(Error::InvalidIdentity)?;
+        let low = (pair[1] as char).to_digit(16).ok_or(Error::InvalidIdentity)?;
+        bytes.push(((high << 4) | low) as u8);
+    }
+    String::from_utf8(bytes).map_err(|_| Error::InvalidIdentity)
 }
 
 fn join_marker(paths: &ScopePaths, nonce: &JoinId) -> String {

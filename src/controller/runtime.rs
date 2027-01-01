@@ -5,20 +5,28 @@ use crate::controller::{
     OperationalPendingTransition, RebalanceType, ResourceTransitionInput,
     StateTransitionThrottleConfig, ThrottleScope,
 };
+#[cfg(feature = "etcd-runtime")]
 use crate::coordination::etcd::{
     is_lease_backed_delete, CoordinationError, CoordinationSnapshot, EtcdCoordination, WatchError,
 };
+use crate::coordination::controller_snapshot::{
+    ControllerOutputStore, ControllerOutputUpdate, ControllerPublicationError,
+    ControllerSnapshotView,
+};
+#[cfg(feature = "etcd-runtime")]
 use crate::election::{ControllerAuthority, Leadership};
 use crate::model::{
     leader_standby, CurrentState, ExternalView, IdealState, InstanceId, PartitionId, ResourceId,
     SessionId, State,
 };
+#[cfg(feature = "etcd-runtime")]
 use crate::observability::{emit, RuntimeEvent, RuntimeEventHook};
 use crate::rebalance::{compute_crush_assignment, compute_semi_auto_best_possible_state};
 use crate::transition::PendingTransition;
 use crate::transition::TransitionRequest;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "etcd-runtime")]
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -40,12 +48,14 @@ enum ReconcileMode {
     SessionReplacement,
 }
 
+#[cfg(feature = "etcd-runtime")]
 struct ControllerState {
     pending: Vec<PublishedTransition>,
     known_sessions: BTreeMap<InstanceId, SessionId>,
     authoritative_revision: crate::coordination::etcd::Revision,
 }
 
+#[cfg(feature = "etcd-runtime")]
 impl ControllerState {
     fn from_snapshot(snapshot: &CoordinationSnapshot) -> Result<Self, ControllerRuntimeError> {
         Ok(Self {
@@ -107,6 +117,7 @@ impl ControllerRuntimeError {
         }
     }
 
+    #[cfg(feature = "etcd-runtime")]
     fn coordination(error: CoordinationError) -> Self {
         Self {
             transient: error.is_transient(),
@@ -114,6 +125,7 @@ impl ControllerRuntimeError {
         }
     }
 
+    #[cfg(feature = "etcd-runtime")]
     fn is_transient(&self) -> bool {
         self.transient
     }
@@ -127,12 +139,14 @@ impl fmt::Display for ControllerRuntimeError {
 
 impl std::error::Error for ControllerRuntimeError {}
 
+#[cfg(feature = "etcd-runtime")]
 impl From<CoordinationError> for ControllerRuntimeError {
     fn from(error: CoordinationError) -> Self {
         Self::coordination(error)
     }
 }
 
+#[cfg(feature = "etcd-runtime")]
 impl From<WatchError> for ControllerRuntimeError {
     fn from(error: WatchError) -> Self {
         match error {
@@ -148,20 +162,24 @@ impl From<WatchError> for ControllerRuntimeError {
     }
 }
 
+#[cfg(feature = "etcd-runtime")]
 pub(crate) enum LeaderRunResult {
     LeadershipLost,
     Shutdown,
 }
 
 /// The watch-driven controller reconciler run under controller authority.
+#[cfg(feature = "etcd-runtime")]
 pub struct ControllerReconciler {
     backend: EtcdCoordination,
     ready_callback: Option<ReadyCallback>,
     event_hook: Option<RuntimeEventHook>,
 }
 
+#[cfg(feature = "etcd-runtime")]
 type ReadyCallback = Box<dyn FnOnce() -> Result<(), Box<dyn Error + Send + Sync>> + Send + Sync>;
 
+#[cfg(feature = "etcd-runtime")]
 impl ControllerReconciler {
     /// Construct a reconciler that publishes controller outputs through etcd.
     pub fn new(backend: EtcdCoordination) -> Self {
@@ -397,8 +415,10 @@ impl ControllerReconciler {
     ) -> Result<(), ControllerRuntimeError> {
         let mut snapshot = snapshot.clone();
         loop {
+            let policy_snapshot =
+                crate::coordination::etcd::controller_snapshot::convert(snapshot.clone());
             let (external_view, next_pending) =
-                compute_outputs_with_pending_policy(&snapshot, pending, mode)?;
+                compute_outputs_with_pending_policy(&policy_snapshot, pending, mode)?;
             let external_json = external_view_json(&external_view)?;
             let pending_json = serde_json::to_string(&next_pending)
                 .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
@@ -419,34 +439,23 @@ impl ControllerReconciler {
                 *pending = read_pending(&snapshot)?;
                 continue;
             }
-            let pending_revision = snapshot
-                .metadata()
-                .get(PENDING_OUTPUT_KEY)
-                .map(|entry| entry.revision());
-            if outputs_match(&snapshot, &external_json, &pending_json) {
+            if outputs_match(&policy_snapshot, &external_json, &pending_json) {
                 *pending = next_pending;
                 return Ok(());
             }
             crate::failpoints::hard_abort("controller_before_output_txn");
-            let live_sessions = snapshot
-                .participants()
-                .live_instances()
-                .iter()
-                .map(|(instance, live)| (instance.clone(), live.session_id()))
-                .collect();
-            let fence = authority.commit_fence(snapshot.authoritative_revision(), live_sessions);
-            match self
-                .backend
-                .publish_controller_outputs_with_fence(
-                    &fence,
-                    &external_json,
-                    &pending_json,
-                    pending_revision,
-                )
-                .await
-            {
+            let publication_fence = self.backend.controller_publication_fence(authority.clone());
+            let update = ControllerOutputUpdate::new(
+                publication_fence,
+                &policy_snapshot,
+                external_json,
+                pending_json,
+            )
+            .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
+            let publication = self.backend.publish(&update).await;
+            match publication {
                 Ok(_) => {}
-                Err(CoordinationError::StaleRevision) => {
+                Err(ControllerPublicationError::StaleInput) => {
                     emit(
                         self.event_hook.as_ref(),
                         RuntimeEvent::PublicationRejected {
@@ -457,6 +466,9 @@ impl ControllerReconciler {
                     *pending = read_pending(&snapshot)?;
                     continue;
                 }
+                Err(ControllerPublicationError::StaleAuthority) => {
+                    return Err(CoordinationError::StaleController.into());
+                }
                 Err(error) => {
                     emit(
                         self.event_hook.as_ref(),
@@ -464,7 +476,10 @@ impl ControllerReconciler {
                             reason: error.to_string(),
                         },
                     );
-                    return Err(error.into());
+                    return Err(ControllerRuntimeError {
+                        message: error.to_string(),
+                        transient: matches!(error, ControllerPublicationError::Unavailable),
+                    });
                 }
             }
             crate::failpoints::hard_abort("controller_after_output_txn");
@@ -484,40 +499,203 @@ impl ControllerReconciler {
     }
 }
 
-fn outputs_match(
-    snapshot: &CoordinationSnapshot,
+/// Controller loop driven only by the shared snapshot, publication and
+/// leadership ports. The legacy etcd reconciler above retains its MVCC watch
+/// recovery path; portable applications use this loop for either provider.
+pub struct PortableControllerReconciler<'a> {
+    snapshots: &'a dyn crate::coordination::controller_snapshot::ControllerSnapshotStore,
+    outputs: &'a dyn ControllerOutputStore,
+    ready_callback: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortableControllerRunExit {
+    LeadershipLost,
+    Shutdown,
+}
+
+impl<'a> PortableControllerReconciler<'a> {
+    pub fn new(
+        snapshots: &'a dyn crate::coordination::controller_snapshot::ControllerSnapshotStore,
+        outputs: &'a dyn ControllerOutputStore,
+    ) -> Self {
+        Self { snapshots, outputs, ready_callback: None }
+    }
+
+    /// Reconcile until shutdown or loss of the provider-issued leadership proof.
+    pub fn on_ready<F, E>(mut self, callback: F) -> Self
+    where
+        F: FnOnce() -> Result<(), E> + Send + 'static,
+        E: fmt::Display,
+    {
+        self.ready_callback = Some(Box::new(move || callback().map_err(|error| error.to_string())));
+        self
+    }
+
+    pub async fn run_until<F>(
+        &mut self,
+        leadership: &dyn crate::coordination::controller_snapshot::ControllerLeadership,
+        mut shutdown: Pin<&mut F>,
+    ) -> Result<PortableControllerRunExit, ControllerRuntimeError>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        let mut mode = ReconcileMode::Startup;
+        let mut known_sessions = BTreeMap::new();
+        loop {
+            let snapshot = tokio::select! {
+                () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                result = self.snapshots.snapshot() => match result {
+                    Ok(snapshot) => snapshot,
+                    Err(crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable) => {
+                        tokio::select! {
+                            () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                            () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                            () = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                        }
+                    }
+                    Err(error) => return Err(ControllerRuntimeError::message(error.to_string())),
+                },
+            };
+            if !known_sessions.is_empty() && session_replaced(&known_sessions, &snapshot) {
+                mode = ReconcileMode::SessionReplacement;
+            }
+            let reconcile = tokio::select! {
+                () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                result = self.reconcile(&snapshot, leadership, mode, &known_sessions) => result,
+            };
+            match reconcile {
+                Ok(true) => {}
+                Ok(false) => return Ok(PortableControllerRunExit::LeadershipLost),
+                Err(error) if error.transient => {
+                    tokio::select! {
+                        () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                        () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                        () = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            if let Some(callback) = self.ready_callback.take() {
+                callback().map_err(ControllerRuntimeError::message)?;
+            }
+            known_sessions = live_sessions(&snapshot);
+            mode = ReconcileMode::Normal;
+            tokio::select! {
+                () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                result = self.snapshots.changed(snapshot.version()) => {
+                    match result {
+                        Ok(_) => {}
+                        Err(crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable) => {
+                            tokio::select! {
+                                () = shutdown.as_mut() => return Ok(PortableControllerRunExit::Shutdown),
+                                () = leadership.lost() => return Ok(PortableControllerRunExit::LeadershipLost),
+                                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            }
+                        }
+                        Err(error) => return Err(ControllerRuntimeError::message(error.to_string())),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn reconcile(
+        &self,
+        mut snapshot: crate::coordination::controller_snapshot::ControllerInputSnapshot,
+        leadership: &dyn crate::coordination::controller_snapshot::ControllerLeadership,
+        mut mode: ReconcileMode,
+        known_sessions: &BTreeMap<InstanceId, SessionId>,
+    ) -> Result<bool, ControllerRuntimeError> {
+        let mut pending = read_pending(&snapshot)?;
+        loop {
+            let (external, next_pending) = compute_outputs_with_pending_policy(&snapshot, &pending, mode)?;
+            let external_json = external_view_json(&external)?;
+            let pending_json = serde_json::to_string(&next_pending)
+                .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
+            if outputs_match(&snapshot, &external_json, &pending_json) {
+                return Ok(true);
+            }
+            let update = ControllerOutputUpdate::new(
+                leadership.publication_fence(),
+                &snapshot,
+                external_json,
+                pending_json,
+            )
+            .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
+            match self.outputs.publish(&update).await {
+                Ok(_) => {}
+                Err(ControllerPublicationError::StaleInput) => {
+                    snapshot = self.snapshots.snapshot().await.map_err(|error| ControllerRuntimeError {
+                        message: error.to_string(),
+                        transient: matches!(error, crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable),
+                    })?;
+                    if session_replaced(known_sessions, &snapshot) {
+                        mode = ReconcileMode::SessionReplacement;
+                    }
+                    pending = read_pending(&snapshot)?;
+                    continue;
+                }
+                Err(ControllerPublicationError::StaleAuthority) => {
+                    return Ok(false);
+                }
+                Err(error) => {
+                    return Err(ControllerRuntimeError {
+                        message: error.to_string(),
+                        transient: matches!(error, ControllerPublicationError::Unavailable),
+                    });
+                }
+            }
+            let current = self.snapshots.snapshot().await.map_err(|error| ControllerRuntimeError {
+                message: error.to_string(),
+                transient: matches!(error, crate::coordination::controller_snapshot::ControllerSnapshotError::Unavailable),
+            })?;
+            if current.authoritative_version().is_after(snapshot.authoritative_version()) == Some(true) {
+                snapshot = current;
+                if session_replaced(known_sessions, &snapshot) {
+                    mode = ReconcileMode::SessionReplacement;
+                }
+                pending = read_pending(&snapshot)?;
+                continue;
+            }
+            return Ok(true);
+        }
+    }
+}
+
+fn outputs_match<S: ControllerSnapshotView + ?Sized>(
+    snapshot: &S,
     external_view: &str,
     pending_transitions: &str,
 ) -> bool {
-    snapshot
-        .metadata()
-        .get(EXTERNAL_OUTPUT_KEY)
-        .and_then(|entry| entry.value())
+    metadata_value(snapshot, EXTERNAL_OUTPUT_KEY)
         == Some(external_view)
-        && snapshot
-            .metadata()
-            .get(PENDING_OUTPUT_KEY)
-            .and_then(|entry| entry.value())
+        && metadata_value(snapshot, PENDING_OUTPUT_KEY)
             == Some(pending_transitions)
-        && snapshot
-            .metadata()
-            .get(PROCESSED_OUTPUT_KEY)
-            .and_then(|entry| entry.value())
+        && metadata_value(snapshot, PROCESSED_OUTPUT_KEY)
             .and_then(|value| value.parse::<i64>().ok())
-            .is_some_and(|processed| processed >= snapshot.authoritative_revision().value())
+            .is_some_and(|processed| {
+                processed >= 0 && processed as u64 >= snapshot.authoritative_revision_token()
+            })
 }
 
+#[cfg(feature = "etcd-runtime")]
 fn is_leadership_loss(error: &ControllerRuntimeError) -> bool {
     error.message == CoordinationError::StaleController.to_string()
         || error.message == CoordinationError::StaleRevision.to_string()
 }
 
+#[cfg(feature = "etcd-runtime")]
 enum LeaderWaitError {
     Shutdown,
     LeadershipLost,
     Coordination(CoordinationError),
 }
 
+#[cfg(feature = "etcd-runtime")]
 async fn wait_for_leader_retry<F>(
     leadership: &Leadership,
     mut shutdown: Pin<&mut F>,
@@ -532,6 +710,7 @@ where
     }
 }
 
+#[cfg(feature = "etcd-runtime")]
 async fn retry_coordination<T, S, O, Fut>(
     leadership: &Leadership,
     mut shutdown: Pin<&mut S>,
@@ -615,7 +794,7 @@ struct ResourcePlan {
     ideal: IdealState,
 }
 
-fn live_sessions(snapshot: &CoordinationSnapshot) -> BTreeMap<InstanceId, SessionId> {
+fn live_sessions<S: ControllerSnapshotView + ?Sized>(snapshot: &S) -> BTreeMap<InstanceId, SessionId> {
     snapshot
         .participants()
         .live_instances()
@@ -624,9 +803,9 @@ fn live_sessions(snapshot: &CoordinationSnapshot) -> BTreeMap<InstanceId, Sessio
         .collect()
 }
 
-fn session_replaced(
+fn session_replaced<S: ControllerSnapshotView + ?Sized>(
     known_sessions: &BTreeMap<InstanceId, SessionId>,
-    current: &CoordinationSnapshot,
+    current: &S,
 ) -> bool {
     current
         .participants()
@@ -640,16 +819,16 @@ fn session_replaced(
 }
 
 #[cfg(test)]
-fn compute_outputs_with_mode(
-    snapshot: &CoordinationSnapshot,
+fn compute_outputs_with_mode<S: ControllerSnapshotView + ?Sized>(
+    snapshot: &S,
     pending: &[PublishedTransition],
     mode: ReconcileMode,
 ) -> Result<(ExternalView, Vec<PublishedTransition>), ControllerRuntimeError> {
     compute_outputs_with_pending_policy(snapshot, pending, mode)
 }
 
-fn compute_outputs_with_pending_policy(
-    snapshot: &CoordinationSnapshot,
+fn compute_outputs_with_pending_policy<S: ControllerSnapshotView + ?Sized>(
+    snapshot: &S,
     pending: &[PublishedTransition],
     mode: ReconcileMode,
 ) -> Result<(ExternalView, Vec<PublishedTransition>), ControllerRuntimeError> {
@@ -707,7 +886,7 @@ fn compute_outputs_with_pending_policy(
             .iter()
             .find(|existing| same_transition(existing, transition, session.wire_value()))
             .map(|existing| existing.message_id.clone())
-            .unwrap_or_else(|| format!("m10:{}:{}", snapshot.revision().value(), ordinal));
+            .unwrap_or_else(|| format!("m10:{}:{}", snapshot.revision_token(), ordinal));
         let message = PublishedTransition {
             resource: transition.resource().to_string(),
             partition: transition.partition().to_string(),
@@ -825,8 +1004,8 @@ fn pending_for_resource(
         .collect()
 }
 
-fn active_current_state(
-    snapshot: &CoordinationSnapshot,
+fn active_current_state<S: ControllerSnapshotView + ?Sized>(
+    snapshot: &S,
     configs: &BTreeMap<InstanceId, String>,
     live: &BTreeSet<InstanceId>,
 ) -> BTreeMap<ResourceId, CurrentState> {
@@ -862,8 +1041,8 @@ fn active_current_state(
         .collect()
 }
 
-fn instance_configs(
-    snapshot: &CoordinationSnapshot,
+fn instance_configs<S: ControllerSnapshotView + ?Sized>(
+    snapshot: &S,
 ) -> Result<BTreeMap<InstanceId, String>, ControllerRuntimeError> {
     let Some(value) = metadata_value(snapshot, INSTANCE_CONFIGS_KEY) else {
         return Ok(BTreeMap::new());
@@ -882,29 +1061,29 @@ fn instance_configs(
         .collect()
 }
 
-fn resource_plans(
-    snapshot: &CoordinationSnapshot,
+fn resource_plans<S: ControllerSnapshotView + ?Sized>(
+    snapshot: &S,
     configs: &BTreeMap<InstanceId, String>,
     live: &BTreeSet<InstanceId>,
 ) -> Result<Vec<ResourcePlan>, ControllerRuntimeError> {
     let mut plans = Vec::new();
     let mut authorities = BTreeMap::new();
-    for (key, entry) in snapshot.metadata() {
+    for (key, value) in snapshot.metadata_entries() {
         let Some(name) = key.strip_prefix(RESOURCE_AUTHORITY_PREFIX) else {
             continue;
         };
         ResourceId::new(name.to_owned())
             .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
         let authority: ResourceAuthorityRecord =
-            serde_json::from_str(entry.value().unwrap_or_default())
+            serde_json::from_str(value.unwrap_or_default())
                 .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
         authorities.insert(name.to_owned(), authority);
     }
-    for (key, entry) in snapshot.metadata() {
+    for (key, value) in snapshot.metadata_entries() {
         let Some(name) = key.strip_prefix(RESOURCE_PREFIX) else {
             continue;
         };
-        let record: ResourceRecord = serde_json::from_str(entry.value().unwrap_or_default())
+        let record: ResourceRecord = serde_json::from_str(value.unwrap_or_default())
             .map_err(|error| ControllerRuntimeError::message(error.to_string()))?;
         if record.name != name {
             return Err(ControllerRuntimeError::message(format!(
@@ -1011,10 +1190,7 @@ fn resource_plans(
         });
     }
     for name in authorities.keys() {
-        if !snapshot
-            .metadata()
-            .contains_key(&format!("{RESOURCE_PREFIX}{name}"))
-        {
+        if snapshot.metadata_value(&format!("{RESOURCE_PREFIX}{name}")).is_none() {
             return Err(ControllerRuntimeError::message(format!(
                 "resource authority record has no resource configuration: {name}"
             )));
@@ -1059,9 +1235,9 @@ fn normalize_current(
     builder.build()
 }
 
-fn retain_pending(
+fn retain_pending<S: ControllerSnapshotView + ?Sized>(
     pending: &[PublishedTransition],
-    snapshot: &CoordinationSnapshot,
+    snapshot: &S,
     actual: &BTreeMap<ResourceId, CurrentState>,
     plans: &[ResourcePlan],
     strict_pending_fencing: bool,
@@ -1128,8 +1304,8 @@ fn to_operational_pending(message: &PublishedTransition) -> Option<OperationalPe
     ))
 }
 
-fn throttles(
-    snapshot: &CoordinationSnapshot,
+fn throttles<S: ControllerSnapshotView + ?Sized>(
+    snapshot: &S,
 ) -> Result<Vec<StateTransitionThrottleConfig>, ControllerRuntimeError> {
     let Some(value) = metadata_value(snapshot, THROTTLES_KEY) else {
         return Ok(Vec::new());
@@ -1230,8 +1406,8 @@ fn throttles(
         .collect()
 }
 
-fn read_pending(
-    snapshot: &CoordinationSnapshot,
+fn read_pending<S: ControllerSnapshotView + ?Sized>(
+    snapshot: &S,
 ) -> Result<Vec<PublishedTransition>, ControllerRuntimeError> {
     let Some(value) = metadata_value(snapshot, PENDING_OUTPUT_KEY) else {
         return Ok(Vec::new());
@@ -1249,8 +1425,8 @@ fn read_pending(
     Ok(pending)
 }
 
-fn metadata_value<'a>(snapshot: &'a CoordinationSnapshot, key: &str) -> Option<&'a str> {
-    snapshot.metadata().get(key)?.value()
+fn metadata_value<'a, S: ControllerSnapshotView + ?Sized>(snapshot: &'a S, key: &str) -> Option<&'a str> {
+    snapshot.metadata_value(key)
 }
 
 fn same_replica(left: &PublishedTransition, right: &PublishedTransition) -> bool {
@@ -1292,6 +1468,7 @@ fn external_view_json(current: &ExternalView) -> Result<String, ControllerRuntim
         .map_err(|error| ControllerRuntimeError::message(error.to_string()))
 }
 
+#[cfg(feature = "etcd-runtime")]
 fn is_controller_input(key: &str) -> bool {
     if key.starts_with("live/") || key.starts_with("current-state/") {
         return true;
@@ -1305,7 +1482,7 @@ fn is_controller_input(key: &str) -> bool {
     !decoded.starts_with("controller/output/") && decoded != "internal/session-sequence"
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "etcd-runtime"))]
 mod tests {
     use super::{
         compute_outputs_with_mode, compute_outputs_with_pending_policy, external_view_json,

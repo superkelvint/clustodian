@@ -2,8 +2,9 @@
 
 use super::{encode_segment, EtcdCoordination};
 use crate::coordination::allocation::{
-    validate_transition, AllocationAuthority, AllocationFuture, AllocationState, AssignmentProof,
-    AuthorityError, Change, ChangeId, CommittedChange, EvidenceChange, EvidenceDecision,
+    AllocationAuthority, AllocationCommitPlan, AllocationFuture, AllocationReader,
+    AllocationRuntimeAuthority,
+    AllocationState, AssignmentProof, AuthorityError, Change, ChangeId, CommittedChange, EvidenceChange, EvidenceDecision,
     EvidenceEnvelope, EvidenceRef, Expected, Invalidation, RecordRevision, Resolution, Scope,
     TrustedEvidenceVerifier,
 };
@@ -591,20 +592,9 @@ fn evidence_expired(envelope: &EvidenceEnvelope) -> bool {
     envelope.expires_at_unix_ms() <= now
 }
 
-impl AllocationAuthority for EtcdAllocationAuthority {
+impl AllocationReader for EtcdAllocationAuthority {
     fn read<'a>(&'a self, scope: &'a Scope) -> AllocationFuture<'a, AllocationState> {
         Box::pin(async move { self.read_raw(scope).await.map(|(state, _)| state) })
-    }
-
-    fn submit<'a>(
-        &'a self,
-        expected: Expected,
-        change: Change,
-    ) -> AllocationFuture<'a, CommittedChange> {
-        Box::pin(async move {
-            let digest = Self::request_digest(&expected, &change)?;
-            self.commit_change(expected, change, digest, None).await
-        })
     }
 
     fn resolve<'a>(
@@ -663,6 +653,47 @@ impl AllocationAuthority for EtcdAllocationAuthority {
                 generation: state.generation,
             })
         })
+    }
+}
+
+impl AllocationAuthority for EtcdAllocationAuthority {
+    fn submit<'a>(
+        &'a self,
+        expected: Expected,
+        change: Change,
+    ) -> AllocationFuture<'a, CommittedChange> {
+        Box::pin(async move {
+            let digest = Self::request_digest(&expected, &change)?;
+            self.commit_change(expected, change, digest, None).await
+        })
+    }
+}
+
+impl AllocationRuntimeAuthority for EtcdAllocationAuthority {
+    fn submit_verified<'a>(
+        &'a self,
+        expected: Expected,
+        change: EvidenceChange,
+        envelope: EvidenceEnvelope,
+    ) -> AllocationFuture<'a, CommittedChange> {
+        Box::pin(async move {
+            EtcdAllocationAuthority::submit_verified(self, expected, change, envelope).await
+        })
+    }
+
+    fn is_live<'a>(&'a self, binding: &'a StoreBinding) -> AllocationFuture<'a, bool> {
+        Box::pin(async move { EtcdAllocationAuthority::is_live(self, binding).await })
+    }
+
+    fn next_reconciliation<'a>(
+        &'a self,
+        state: &'a AllocationState,
+    ) -> AllocationFuture<'a, Expected> {
+        Box::pin(async move { EtcdAllocationAuthority::next_reconciliation(self, state).await })
+    }
+
+    fn verifier(&self) -> Option<&dyn TrustedEvidenceVerifier> {
+        EtcdAllocationAuthority::verifier(self)
     }
 }
 
@@ -737,42 +768,14 @@ impl EtcdAllocationAuthority {
         }
 
         let (state, current_mod_revision) = self.read_raw(&expected.scope).await?;
-        let validated =
-            validate_transition(&state, &expected, &change).map_err(|error| match error {
-                crate::coordination::allocation::Error::StaleExpected => {
-                    AuthorityError::StaleExpected
-                }
-                error => AuthorityError::InvalidTransition(error.to_string()),
-            })?;
+        let plan = AllocationCommitPlan::prepare(&state, &expected, &change, digest.clone())?;
         let key = self.state_key(&expected.scope);
         let genesis_guard_key = self.genesis_guard_key(&expected.scope);
         let outcome_key = self.outcome_key(&expected.scope, &expected.change);
-        let mut next = validated.next;
-        let allocated = if matches!(&change, Change::AllocateRecovering { .. }) {
-            next.copies
-                .keys()
-                .find(|allocation| !state.copies.contains_key(*allocation))
-                .cloned()
-        } else {
-            None
-        };
+        let next = plan.next;
         // The committed etcd revision is returned by the transaction. Never
         // predict or persist it as though a process-local increment were it.
-        next.revision = state.revision;
-        let receipt = CommittedChange {
-            scope: expected.scope.clone(),
-            change: expected.change.clone(),
-            request_digest: digest.clone(),
-            old_generation: state.generation,
-            generation: next.generation,
-            term: next.term,
-            revision: state.revision,
-            primary: next.primary.clone(),
-            protected: next.protected.clone(),
-            allocated: allocated.clone(),
-            outcome_counter: counter,
-            evidence_record: Self::evidence(&change).map(|evidence| evidence.record().to_owned()),
-        };
+        let receipt = plan.receipt;
         let state_bytes = serde_json::to_vec(&next)
             .map_err(|error| AuthorityError::InvalidTransition(error.to_string()))?;
         let receipt_bytes = serde_json::to_vec(&receipt)

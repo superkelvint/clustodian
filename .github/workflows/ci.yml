@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
   schedule:
     - cron: "23 3 * * *"
 
@@ -61,6 +62,111 @@ jobs:
       - run: cargo package --allow-dirty --list
       - run: cargo package --allow-dirty
       - run: cargo publish --dry-run --allow-dirty
+
+  portable-features:
+    name: Portable features (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - allocation-core
+          - zookeeper
+          - "allocation-core,zookeeper"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check portable build
+        run: cargo check -p clustodian --no-default-features --features "${{ matrix.features }}"
+      - name: Test portable library
+        run: cargo test -p clustodian --lib --no-default-features --features "${{ matrix.features }}"
+      - name: Ensure portable build excludes etcd client
+        shell: bash
+        run: |
+          if cargo tree --locked -p clustodian --no-default-features --features "${{ matrix.features }}" | grep -q 'etcd-client v'; then
+            echo "portable feature set unexpectedly depends on etcd-client"
+            exit 1
+          fi
+      - name: Ensure shared policy does not import providers
+        shell: bash
+        run: |
+          if for source in src/controller/allocation.rs src/controller/intermediate_state.rs \
+            src/controller/message_generation.rs src/controller/message_throttle.rs \
+            src/coordination/admin.rs src/coordination/allocation.rs src/coordination/descriptor.rs \
+            src/coordination/session.rs src/coordination/observer.rs \
+            src/coordination/partition.rs; do
+              awk '/^#\[cfg\(.*test/ { exit } { print }' "$source"
+            done | grep -nE 'EtcdCoordination|ZookeeperCoordination|EtcdAllocationAuthority|coordination::(etcd|zookeeper)'; then
+            echo "shared policy or port source imports a provider implementation"
+            exit 1
+          fi
+
+  portable-conformance:
+    name: Shared controller, participant, admin, descriptor, election and allocation workflows on both providers
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.16
+        ports:
+          - 2379:2379
+        env:
+          ETCD_NAME: ci-etcd
+          ETCD_ADVERTISE_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_INITIAL_ADVERTISE_PEER_URLS: http://0.0.0.0:2380
+          ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+          ETCD_INITIAL_CLUSTER: ci-etcd=http://0.0.0.0:2380
+          ETCD_INITIAL_CLUSTER_STATE: new
+          ETCD_INITIAL_CLUSTER_TOKEN: clustodian-descriptor-conformance
+      zookeeper:
+        image: zookeeper:3.9
+        ports:
+          - 2181:2181
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install protobuf compiler
+        run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
+      - name: Wait for coordination services
+        run: |
+          python3 - <<'PY'
+          import socket
+          import time
+
+          services = [("etcd", 2379), ("ZooKeeper", 2181)]
+          deadline = time.monotonic() + 120
+          pending = set(services)
+          while pending and time.monotonic() < deadline:
+              for service in tuple(pending):
+                  try:
+                      with socket.create_connection(("127.0.0.1", service[1]), timeout=1):
+                          pending.remove(service)
+                  except OSError:
+                      pass
+              if pending:
+                  time.sleep(1)
+          if pending:
+              raise SystemExit("coordination services did not open their ports: " + str(sorted(pending)))
+          PY
+      - name: Compile the shared portable application
+        run: cargo check -p clustodian --bin portable-partition --no-default-features --features "allocation-core,etcd-runtime,zookeeper"
+      - name: Run the same portable application against etcd
+        env:
+          CLUSTODIAN_BACKEND: etcd
+          CLUSTODIAN_ETCD_ENDPOINT: http://127.0.0.1:2379
+        run: cargo run -p clustodian --bin portable-partition --no-default-features --features "allocation-core,etcd-runtime,zookeeper"
+      - name: Run the same portable application against ZooKeeper
+        env:
+          CLUSTODIAN_BACKEND: zookeeper
+          CLUSTODIAN_ZOOKEEPER_ENDPOINT: 127.0.0.1:2181
+          CLUSTODIAN_ZOOKEEPER_AUTH: clustodian:clustodian
+        run: cargo run -p clustodian --bin portable-partition --no-default-features --features "allocation-core,etcd-runtime,zookeeper"
+      - name: Run descriptor and partition-election conformance tests
+        env:
+          CLUSTODIAN_ETCD_TEST_ENDPOINT: http://127.0.0.1:2379
+          CLUSTODIAN_ZOOKEEPER_TEST_ENDPOINT: 127.0.0.1:2181
+        run: cargo test -p clustodian --test descriptor_store_conformance --test partition_coordination_conformance --no-default-features --features "etcd-runtime,zookeeper"
 
   nightly-stress:
     name: Nightly randomized and chaos coverage

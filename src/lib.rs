@@ -15,6 +15,57 @@ pub mod admin;
 mod cluster;
 pub mod controller;
 pub mod coordination;
+pub use coordination::admin::{
+    AdminError, AdminFuture, AdminStore, CrushTopologySpec, InstanceSpec, PlacementSpec,
+    ResourceAuthority, ResourceSpec, ThrottleSpec,
+};
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub use coordination::controller_snapshot::{
+    ControllerInputSnapshot, ControllerInputValue, ControllerSnapshotError, ControllerLeadership,
+    ControllerLeadershipLostFuture, ControllerLeadershipReleaseError,
+    ControllerLeadershipReleaseFuture,
+    ControllerOutputStore, ControllerOutputUpdate, ControllerPublicationError,
+    ControllerPublicationFence, ControllerPublicationReceipt, ControllerPublishFuture,
+    ControllerSnapshotFuture, ControllerSnapshotStore, ControllerSnapshotView, ControllerVersion,
+};
+#[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
+pub use coordination::session::{
+    ParticipantSessionGuard, ParticipantSessionInfo, ParticipantSessionStore, SessionFuture,
+};
+#[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
+pub use coordination::observer::ParticipantObserver;
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub use coordination::participant::{
+    ParticipantTransitionClaim, ParticipantTransitionCompletion, ParticipantTransitionError,
+    ParticipantTransitionFuture, ParticipantTransitionSnapshot, ParticipantTransitionStore,
+    TransitionQueueVersion,
+};
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub use coordination::participant_runtime::{
+    PortableHandlerError, PortableHandlerFuture, PortableParticipantError,
+    PortableParticipantRuntime, PortableTransitionHandler,
+};
+#[cfg(any(feature = "etcd-runtime", feature = "partition-election"))]
+pub use coordination::descriptor::{
+    DescriptorError, DescriptorFuture, DescriptorRecord, DescriptorScope, DescriptorStore,
+    DescriptorVersion, MAX_DESCRIPTOR_REQUESTS_PER_SCOPE, MAX_DESCRIPTOR_REQUEST_ID_BYTES,
+    MAX_DESCRIPTOR_VALUE_BYTES,
+};
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub use coordination::portable::{
+    BackendKind, ClusterPorts, PortableBackendConfig, PortableBackendError, PortableCluster,
+    ControllerLeadershipAcquireFuture, PortableControllerElectionConfig,
+    PortableControllerLeadership, PortableControllerLeadershipError,
+};
+#[cfg(feature = "zookeeper")]
+pub use coordination::portable::PortableControllerRegistration;
+#[cfg(any(feature = "etcd-runtime", feature = "zookeeper"))]
+pub use controller::{PortableControllerReconciler, PortableControllerRunExit};
+#[cfg(all(
+    feature = "allocation-core",
+    any(feature = "etcd-runtime", feature = "zookeeper")
+))]
+pub use coordination::portable::AllocationLeadership;
 #[cfg(feature = "etcd-runtime")]
 pub mod election;
 pub mod model;
@@ -23,6 +74,7 @@ pub mod observability;
 pub mod observe;
 #[cfg(feature = "etcd-runtime")]
 pub mod participant;
+pub mod participant_policy;
 pub mod rebalance;
 pub mod routing;
 #[cfg(feature = "etcd-runtime")]
@@ -32,7 +84,7 @@ pub mod transition;
 #[cfg(feature = "etcd-runtime")]
 pub use cluster::{
     Admin, ApplicationError, Cluster, ClusterConfig, ClusterSpec, ConfigError, ControllerBuilder,
-    InstanceSpec, ParticipantBuilder, Placement, PlacementBuilder, ResourceSpec, StateModel,
+    ParticipantBuilder, Placement, PlacementBuilder, StateModel,
     Topology, TransitionLimit, TransitionType,
 };
 #[cfg(feature = "etcd-runtime")]

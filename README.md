@@ -51,8 +51,7 @@ flowchart LR
     ETCD -. "controller election" .-> RT
 ```
 
-> **Only the distributed runtime requires etcd.**  
-> The deterministic core can be embedded directly with no external service.
+> The deterministic core needs no coordination service. The existing compatibility runtime uses etcd; the portable runtime can select etcd or ZooKeeper at startup.
 
 ---
 
@@ -64,7 +63,7 @@ flowchart LR
 
 Follow the [Getting Started guide](GETTING_STARTED.md) to run the replicated KV demo and build your first controller and participant. 
 
-**Only the distributed runtime requires etcd.** 
+The deterministic core needs no coordination service. The existing compatibility runtime uses etcd; the portable runtime can select etcd or ZooKeeper at startup.
 
 The deterministic core can be embedded directly with no external service
 
@@ -127,10 +126,10 @@ flowchart TD
     START -->|"Placement, state calculation,<br/>transition planning, routing"| CORE["Use the deterministic core"]
     START -->|"Live participants, automatic failover,<br/>transition delivery, HA controllers"| RUNTIME["Use the distributed runtime"]
 
-    CORE --> NOETCD["No etcd required"]
+    CORE --> NOCOORD["No coordination service required"]
 
-    RUNTIME --> ETCD[("etcd required")]
-    ETCD --> SERVICES["Sessions<br/>Liveness<br/>Watches<br/>Fencing<br/>Election"]
+    RUNTIME --> PROVIDER["etcd compatibility or portable etcd / ZooKeeper"]
+    PROVIDER --> SERVICES["Sessions<br/>Liveness<br/>Snapshots<br/>Fencing<br/>Election"]
 ```
 
 | What you want to do | Need etcd? |
@@ -639,7 +638,7 @@ The goals are:
 - storage-agnostic;
 - application-RPC-agnostic.
 
-The default controller runtime uses etcd. The optional ZooKeeper provider supports participant elections within individual partitions.
+The default compatibility controller runtime uses etcd. A combined `etcd-runtime,zookeeper` build exposes the same portable controller reconciliation, participant, admin, descriptor, allocation, observer, and partition-election workflow over either provider through `PortableCluster`.
 
 The goal is **semantic portability**, not ZooKeeper API compatibility.
 

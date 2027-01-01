@@ -41,12 +41,20 @@ members = [
 ]
 resolver = "2"
 
+[[bin]]
+name = "portable-partition"
+path = "src/bin/portable-partition.rs"
+required-features = ["etcd-runtime", "zookeeper"]
+
 [features]
 default = ["etcd-runtime"]
 etcd-runtime = ["dep:etcd-client"]
 partition-election = []
 zookeeper = ["partition-election", "dep:zookeeper-client"]
-controller-assigned = ["etcd-runtime", "dep:sha2"]
+# Provider-independent allocation data types, validation, and authority contracts.
+allocation-core = ["dep:sha2"]
+# Compatibility bundle for the existing etcd-backed allocation worker.
+controller-assigned = ["allocation-core", "etcd-runtime"]
 shuttle = ["dep:shuttle", "dep:shuttle-tokio", "shuttle-tokio/shuttle"]
 m13-failpoints = ["dep:fail", "fail/failpoints"]
 

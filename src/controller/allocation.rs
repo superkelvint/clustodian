@@ -4,11 +4,10 @@
 //! bounded request handle and a committed receipt or an authority error.
 
 use crate::coordination::allocation::{
-    AllocationAuthority, AllocationId, AuthorityError, Change, CommittedChange, EvidenceChange,
-    EvidenceEnvelope, Expected, StoreBinding,
+    AllocationId, AllocationRuntimeAuthority, AllocationState, AuthorityError, Change,
+    CommittedChange, EvidenceChange, EvidenceEnvelope, Expected, StoreBinding,
 };
 use crate::coordination::allocation::{Phase, Scope};
-use crate::coordination::etcd::EtcdAllocationAuthority;
 use crate::model::{InstanceId, SessionId};
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -136,14 +135,23 @@ impl AllocationWorkerHandle {
 /// Single-owner worker that applies explicit allocation requests under the
 /// active controller lease.
 pub struct ControllerAllocationWorker {
-    authority: EtcdAllocationAuthority,
+    authority: Box<dyn AllocationRuntimeAuthority>,
     requests: mpsc::Receiver<Request>,
 }
 
 impl ControllerAllocationWorker {
     /// Build a worker and a bounded handle. Capacity is clamped to at least one.
-    pub fn channel(
-        authority: EtcdAllocationAuthority,
+    pub fn channel<A: AllocationRuntimeAuthority + 'static>(
+        authority: A,
+        capacity: usize,
+    ) -> (AllocationWorkerHandle, Self) {
+        Self::channel_dyn(Box::new(authority), capacity)
+    }
+
+    /// Build a worker from an authority selected by the application composition
+    /// root. This keeps backend selection outside the shared worker policy.
+    pub fn channel_dyn(
+        authority: Box<dyn AllocationRuntimeAuthority>,
         capacity: usize,
     ) -> (AllocationWorkerHandle, Self) {
         let (sender, requests) = mpsc::channel(capacity.max(1));
@@ -176,7 +184,7 @@ impl ControllerAllocationWorker {
     }
 
     async fn process_requests(
-        authority: &EtcdAllocationAuthority,
+        authority: &dyn AllocationRuntimeAuthority,
         requests: &mut mpsc::Receiver<Request>,
     ) {
         loop {
@@ -244,7 +252,7 @@ impl ControllerAllocationWorker {
     }
 }
 
-async fn supervise(authority: &EtcdAllocationAuthority) {
+async fn supervise(authority: &dyn AllocationRuntimeAuthority) {
     let placements = authority
         .verifier()
         .map(|v| v.placements())
@@ -267,7 +275,7 @@ async fn supervise(authority: &EtcdAllocationAuthority) {
 }
 
 async fn reconcile(
-    authority: &EtcdAllocationAuthority,
+    authority: &dyn AllocationRuntimeAuthority,
     scope: &Scope,
     rank: &[InstanceId],
 ) -> Result<(), AuthorityError> {

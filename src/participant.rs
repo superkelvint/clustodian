@@ -1,9 +1,15 @@
 //! Participant-side execution of controller transition messages.
 
 use crate::coordination::etcd::{
-    CompletionResult, CoordinationError, EtcdCoordination, ParticipantCompletionFence,
-    RegistrationOptions, Revision, TransitionClaim, WatchError, WatchEvent, WatchEventKind,
+    CompletionResult, CoordinationError, EtcdCoordination, RegistrationOptions, Revision,
+    WatchError, WatchEvent, WatchEventKind,
     WatchSubscription, PENDING_TRANSITIONS_KEY,
+};
+use crate::coordination::partition::Error as SessionError;
+use crate::coordination::session::{ParticipantSessionGuard, ParticipantSessionStore};
+use crate::coordination::participant::{
+    ParticipantTransitionClaim, ParticipantTransitionCompletion,
+    ParticipantTransitionError, ParticipantTransitionStore, TransitionQueueVersion,
 };
 use crate::model::{
     leader_standby, InstanceId, PartitionId, ResourceId, SessionId, State, StateModelDefinition,
@@ -24,7 +30,6 @@ use tokio::task::JoinSet;
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(60);
 const KEEPALIVE_PERIOD: Duration = Duration::from_millis(250);
 const MAX_COMPLETION_FENCE_RETRIES: usize = 256;
-const MAX_CLEANUP_RETRIES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum KeepaliveOutcome {
@@ -637,7 +642,12 @@ impl<H> ParticipantRuntime<H> {
                 tokio::select! {
                     () = &mut shutdown => {
                         workers.cancellation.cancel();
-                        return drain_workers_with_session(&session, &mut workers).await;
+                        return drain_workers_with_session(
+                            &self.backend,
+                            &session,
+                            &mut workers,
+                        )
+                        .await;
                     }
                     result = watch.next() => {
                         match result {
@@ -665,7 +675,12 @@ impl<H> ParticipantRuntime<H> {
                                 tokio::select! {
                                     () = &mut shutdown => {
                                         workers.cancellation.cancel();
-                                        return drain_workers_with_session(&session, &mut workers).await;
+                                        return drain_workers_with_session(
+                                            &self.backend,
+                                            &session,
+                                            &mut workers,
+                                        )
+                                        .await;
                                     }
                                     result = async {
                                         crate::failpoints::hard_abort("participant_before_watch_resume");
@@ -679,15 +694,22 @@ impl<H> ParticipantRuntime<H> {
                         }
                     }
                     _ = keepalive.tick() => {
+                        let session_guard = participant_session_guard(&session);
                         let keepalive_outcome = keep_alive_until_available(
-                            &session,
+                            &self.backend,
+                            &session_guard,
                             shutdown.as_mut(),
                             &mut last_keepalive,
                             self.lease_ttl,
                         ).await?;
                         if keepalive_outcome == KeepaliveOutcome::Shutdown {
                             workers.cancellation.cancel();
-                            return drain_workers_with_session(&session, &mut workers).await;
+                            return drain_workers_with_session(
+                                &self.backend,
+                                &session,
+                                &mut workers,
+                            )
+                            .await;
                         }
                         if keepalive_outcome == KeepaliveOutcome::Expired {
                             emit(
@@ -849,9 +871,11 @@ async fn drain_workers_without_session(
 }
 
 async fn drain_workers_with_session(
+    sessions: &dyn ParticipantSessionStore,
     session: &crate::coordination::etcd::EtcdParticipantSession,
     workers: &mut ParticipantWorkers,
 ) -> Result<(), ParticipantRuntimeError> {
+    let guard = participant_session_guard(session);
     let mut keepalive = tokio::time::interval(KEEPALIVE_PERIOD);
     while !workers.workers.is_empty() {
         tokio::select! {
@@ -859,11 +883,23 @@ async fn drain_workers_with_session(
                 handle_worker_result(worker)?;
             }
             _ = keepalive.tick() => {
-                session.keep_alive().await.map_err(ParticipantRuntimeError::Coordination)?;
+                sessions
+                    .keep_alive(&guard)
+                    .await
+                    .map_err(ParticipantRuntimeError::Session)?;
             }
         }
     }
     Ok(())
+}
+
+fn participant_session_guard(
+    session: &crate::coordination::etcd::EtcdParticipantSession,
+) -> ParticipantSessionGuard {
+    ParticipantSessionGuard {
+        instance_id: session.instance_id().clone(),
+        session_id: session.session_id(),
+    }
 }
 
 fn handle_worker_result(
@@ -885,7 +921,8 @@ async fn reconnect<H>(
 }
 
 async fn keep_alive_until_available<F>(
-    session: &crate::coordination::etcd::EtcdParticipantSession,
+    sessions: &dyn ParticipantSessionStore,
+    session: &ParticipantSessionGuard,
     mut shutdown: std::pin::Pin<&mut F>,
     last_keepalive: &mut tokio::time::Instant,
     lease_ttl: Duration,
@@ -897,10 +934,10 @@ where
         if last_keepalive.elapsed() >= lease_ttl {
             return Ok(KeepaliveOutcome::Expired);
         }
-        match session.is_current().await {
+        match sessions.session_current(session).await {
             Ok(false) => return Ok(KeepaliveOutcome::Expired),
             Ok(true) => {}
-            Err(CoordinationError::Etcd(_)) => {
+            Err(SessionError::Unavailable | SessionError::Disconnected) => {
                 let remaining = lease_ttl.saturating_sub(last_keepalive.elapsed());
                 if remaining.is_zero() {
                     return Ok(KeepaliveOutcome::Expired);
@@ -911,16 +948,16 @@ where
                 }
                 continue;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(ParticipantRuntimeError::Session(error)),
         }
-        match session.keep_alive().await {
-            Ok(()) => match session.is_current().await {
+        match sessions.keep_alive(session).await {
+            Ok(()) => match sessions.session_current(session).await {
                 Ok(true) => {
                     *last_keepalive = tokio::time::Instant::now();
                     return Ok(KeepaliveOutcome::Healthy);
                 }
                 Ok(false) => return Ok(KeepaliveOutcome::Expired),
-                Err(CoordinationError::Etcd(_)) => {
+                Err(SessionError::Unavailable | SessionError::Disconnected) => {
                     let remaining = lease_ttl.saturating_sub(last_keepalive.elapsed());
                     if remaining.is_zero() {
                         return Ok(KeepaliveOutcome::Expired);
@@ -931,9 +968,9 @@ where
                     }
                     continue;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(ParticipantRuntimeError::Session(error)),
             },
-            Err(CoordinationError::Etcd(_)) => {
+            Err(SessionError::Unavailable | SessionError::Disconnected) => {
                 let remaining = lease_ttl.saturating_sub(last_keepalive.elapsed());
                 if remaining.is_zero() {
                     return Ok(KeepaliveOutcome::Expired);
@@ -943,8 +980,10 @@ where
                     () = tokio::time::sleep(KEEPALIVE_PERIOD.min(remaining)) => {}
                 }
             }
-            Err(CoordinationError::LeaseExpired) => return Ok(KeepaliveOutcome::Expired),
-            Err(error) => return Err(error.into()),
+            Err(SessionError::Expired | SessionError::Conflict) => {
+                return Ok(KeepaliveOutcome::Expired)
+            }
+            Err(error) => return Err(ParticipantRuntimeError::Session(error)),
         }
     }
 }
@@ -1025,24 +1064,28 @@ async fn process_messages<H>(
         let in_flight = Arc::clone(&workers.in_flight);
         let frontier = Arc::clone(&workers.frontier);
         let cancellation = workers.cancellation.clone();
-        let session_id = session.session_id();
+        let session_guard = participant_session_guard(session);
+        let queue_version = TransitionQueueVersion::new(
+            "etcd",
+            PENDING_TRANSITIONS_KEY,
+            queue_revision.value().to_string(),
+        );
         workers.workers.spawn(async move {
-            let mut result = execute_message(
+            let mut result = execute_message_with_store(
                 &backend,
-                &instance,
-                session_id,
+                &session_guard,
                 &model,
                 handler,
                 TransitionContext::new(cancellation),
                 &message,
-                queue_revision,
+                &queue_version,
             )
             .await;
             if matches!(
                 result,
-                Ok(CompletionResult::Applied(_))
-                    | Ok(CompletionResult::SessionLost)
-                    | Ok(CompletionResult::AlreadyCompleted)
+                Ok(ParticipantTransitionCompletion::Applied(_))
+                    | Ok(ParticipantTransitionCompletion::SessionLost)
+                    | Ok(ParticipantTransitionCompletion::AlreadyCompleted)
             ) {
                 if let Some(processed_revision) = frontier.complete(&message.message_id).await {
                     if let Err(error) = backend
@@ -1079,27 +1122,61 @@ async fn execute_message(
     message: &TransitionMessage,
     queue_revision: Revision,
 ) -> Result<CompletionResult, ParticipantRuntimeError> {
-    let resource = resource_id(message)?;
-    let partition = partition_id(message)?;
-    let current = backend
-        .current_state(instance, session_id, &resource, &partition)
-        .await?
+    let session = ParticipantSessionGuard {
+        instance_id: instance.clone(),
+        session_id,
+    };
+    let queue_version = TransitionQueueVersion::new(
+        "etcd",
+        PENDING_TRANSITIONS_KEY,
+        queue_revision.value().to_string(),
+    );
+    match execute_message_with_store(
+        backend,
+        &session,
+        model,
+        handler,
+        context,
+        message,
+        &queue_version,
+    )
+    .await?
+    {
+        ParticipantTransitionCompletion::Applied(version) => {
+            let (_, _, token) = version.parts();
+            let revision = token.parse::<i64>().map_err(|_| ParticipantRuntimeError::InvalidMessage)?;
+            Ok(CompletionResult::Applied(Revision::new(revision).map_err(ParticipantRuntimeError::Coordination)?))
+        }
+        ParticipantTransitionCompletion::AlreadyCompleted => Ok(CompletionResult::AlreadyCompleted),
+        ParticipantTransitionCompletion::SessionLost => Ok(CompletionResult::SessionLost),
+    }
+}
+
+async fn execute_message_with_store(
+    store: &dyn ParticipantTransitionStore,
+    session: &ParticipantSessionGuard,
+    model: &StateModelDefinition,
+    handler: Arc<dyn ErasedTransitionHandler>,
+    context: TransitionContext,
+    message: &TransitionMessage,
+    queue_version: &TransitionQueueVersion,
+) -> Result<ParticipantTransitionCompletion, ParticipantRuntimeError> {
+    let current = store
+        .current_state(session, &message.resource, &message.partition)
+        .await
+        .map_err(transition_error)?
         .unwrap_or_else(|| model.initial_state().clone());
 
-    if message.message_type != "STATE_TRANSITION"
-        || message.target_session != session_id.wire_value()
+    let to = match crate::participant_policy::decide_participant_transition(
+        model, &current, session.session_id(), message,
+    )
+    .map_err(|_| ParticipantRuntimeError::InvalidMessage)?
     {
-        cleanup(backend, queue_revision, message).await?;
-        return Ok(CompletionResult::AlreadyCompleted);
-    }
-    let from = State::try_from(message.from.as_str())
-        .map_err(|_| ParticipantRuntimeError::InvalidMessage)?;
-    let to = State::try_from(message.to.as_str())
-        .map_err(|_| ParticipantRuntimeError::InvalidMessage)?;
-    if current == to || current != from || model.next_state_toward(&current, &to) != Some(&to) {
-        cleanup(backend, queue_revision, message).await?;
-        return Ok(CompletionResult::AlreadyCompleted);
-    }
+        crate::participant_policy::ParticipantTransitionDecision::Apply { target } => target,
+        crate::participant_policy::ParticipantTransitionDecision::Discard => {
+            return discard_transition(store, queue_version, message).await;
+        }
+    };
 
     let execution = TransitionExecution::new(message)?;
     crate::failpoints::controlled_error_or_abort(
@@ -1108,16 +1185,17 @@ async fn execute_message(
     .map_err(ParticipantRuntimeError::Io)?;
     crate::failpoints::await_async_pause("participant_after_transition_delivery_before_callback")
         .await;
-    let claim_revision = match backend
-        .claim_pending_transition(instance, session_id, message)
-        .await?
+    let mut expected = match store
+        .claim(session, message)
+        .await
+        .map_err(transition_error)?
     {
-        TransitionClaim::Claimed(revision) => revision,
-        TransitionClaim::SessionLost => {
-            cleanup(backend, queue_revision, message).await?;
-            return Ok(CompletionResult::SessionLost);
+        ParticipantTransitionClaim::Claimed(version) => version,
+        ParticipantTransitionClaim::SessionLost => {
+            let _ = discard_transition(store, queue_version, message).await;
+            return Ok(ParticipantTransitionCompletion::SessionLost);
         }
-        TransitionClaim::Withdrawn => return Ok(CompletionResult::AlreadyCompleted),
+        ParticipantTransitionClaim::Withdrawn => return Ok(ParticipantTransitionCompletion::AlreadyCompleted),
     };
     let outcome = handler.transition(execution, context).await;
     let resulting_state = match outcome {
@@ -1135,71 +1213,49 @@ async fn execute_message(
     )
     .map_err(ParticipantRuntimeError::Io)?;
     crate::failpoints::hard_abort("participant_before_completion_txn");
-    let mut completion_revision = claim_revision;
     for _ in 0..MAX_COMPLETION_FENCE_RETRIES {
-        let fence = ParticipantCompletionFence::new(
-            instance.clone(),
-            session_id,
-            completion_revision,
-            message.message_id.clone(),
-        );
-        match backend
-            .complete_pending_transition_with_fence(&fence, message, resulting_state.as_ref())
-            .await
-        {
+        match store.complete(session, &expected, message, resulting_state.clone()).await {
             Ok(result) => return Ok(result),
-            Err(CoordinationError::StaleRevision) => {
-                // The callback completed against an older queue image. Re-read
-                // the queue and establish a new exact fence before publishing;
-                // the public completion primitive never silently advances its
-                // caller-provided fence.
-                let Some(entry) = backend
-                    .get_metadata(PENDING_TRANSITIONS_KEY)
-                    .await
-                    .map_err(ParticipantRuntimeError::Coordination)?
-                else {
-                    return Ok(CompletionResult::AlreadyCompleted);
-                };
-                completion_revision = entry.revision();
+            Err(ParticipantTransitionError::Stale) => {
+                let snapshot = store.snapshot().await.map_err(transition_error)?;
+                if !snapshot.messages.iter().any(|queued| queued == message) {
+                    return Ok(ParticipantTransitionCompletion::AlreadyCompleted);
+                }
+                expected = snapshot.version;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(transition_error(error)),
         }
     }
-    Err(ParticipantRuntimeError::Coordination(
-        CoordinationError::Contention,
-    ))
+    Err(ParticipantRuntimeError::ProgressContention)
 }
 
-async fn cleanup(
-    backend: &EtcdCoordination,
-    queue_revision: Revision,
+async fn discard_transition(
+    store: &dyn ParticipantTransitionStore,
+    initial: &TransitionQueueVersion,
     message: &TransitionMessage,
-) -> Result<(), ParticipantRuntimeError> {
-    let mut expected_revision = queue_revision;
-    for _ in 0..MAX_CLEANUP_RETRIES {
-        match backend
-            .remove_pending_transition(expected_revision, &message.message_id)
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(CoordinationError::StaleRevision) => {
-                // Revalidate a stale queue observation before retrying cleanup.
-                // remove_pending_transition itself remains strictly fenced.
-                let Some(entry) = backend
-                    .get_metadata(PENDING_TRANSITIONS_KEY)
-                    .await
-                    .map_err(ParticipantRuntimeError::Coordination)?
-                else {
-                    return Ok(());
-                };
-                expected_revision = entry.revision();
+) -> Result<ParticipantTransitionCompletion, ParticipantRuntimeError> {
+    let mut expected = initial.clone();
+    for _ in 0..MAX_COMPLETION_FENCE_RETRIES {
+        match store.discard(&expected, message).await {
+            Ok(result) => return Ok(result),
+            Err(ParticipantTransitionError::Stale) => {
+                let snapshot = store.snapshot().await.map_err(transition_error)?;
+                if !snapshot.messages.iter().any(|queued| queued == message) {
+                    return Ok(ParticipantTransitionCompletion::AlreadyCompleted);
+                }
+                expected = snapshot.version;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(transition_error(error)),
         }
     }
-    Err(ParticipantRuntimeError::Coordination(
-        CoordinationError::Contention,
-    ))
+    Err(ParticipantRuntimeError::ProgressContention)
+}
+
+fn transition_error(error: ParticipantTransitionError) -> ParticipantRuntimeError {
+    match error {
+        ParticipantTransitionError::Invalid => ParticipantRuntimeError::InvalidMessage,
+        other => ParticipantRuntimeError::Transition(other),
+    }
 }
 
 fn parse_event_messages(
@@ -1241,6 +1297,8 @@ pub fn processed_revision_key(instance: &InstanceId) -> String {
 #[derive(Debug)]
 pub enum ParticipantRuntimeError {
     Coordination(CoordinationError),
+    Transition(ParticipantTransitionError),
+    Session(SessionError),
     Watch(WatchError),
     Io(String),
     InvalidMessage,
@@ -1253,6 +1311,8 @@ impl fmt::Display for ParticipantRuntimeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Coordination(error) => error.fmt(formatter),
+            Self::Transition(error) => error.fmt(formatter),
+            Self::Session(error) => error.fmt(formatter),
             Self::Watch(error) => error.fmt(formatter),
             Self::Io(error) => formatter.write_str(error),
             Self::InvalidMessage => formatter.write_str("invalid participant transition message"),
@@ -1271,6 +1331,8 @@ impl std::error::Error for ParticipantRuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Coordination(error) => Some(error),
+            Self::Transition(error) => Some(error),
+            Self::Session(error) => Some(error),
             Self::Watch(error) => Some(error),
             Self::Io(_)
             | Self::InvalidMessage
@@ -2365,7 +2427,7 @@ mod tests {
         existing.revoke().await.unwrap();
 
         let runtime = ParticipantRuntime::new(
-            backend,
+        backend,
             InstanceId::new("node-run").unwrap(),
             leader_standby(),
             RecordingHandler,

@@ -2,7 +2,13 @@
 
 #[cfg(feature = "controller-assigned")]
 mod allocation;
+#[cfg(feature = "allocation-core")]
+mod allocation_reader;
 mod metadata;
+mod descriptor;
+pub(crate) mod controller_snapshot;
+mod partition;
+mod participant;
 mod session;
 mod watch;
 

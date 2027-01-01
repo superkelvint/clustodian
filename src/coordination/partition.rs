@@ -8,6 +8,8 @@ use crate::model::{InstanceId, PartitionId, ResourceId};
 use std::future::Future;
 use std::pin::Pin;
 
+pub use crate::coordination::descriptor::DescriptorScope;
+
 /// A sendable future returned by an asynchronous coordination provider.
 pub type CoordinationFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
@@ -19,42 +21,6 @@ pub struct Scope {
     resource_incarnation: String,
     partition: PartitionId,
     configuration_digest: String,
-}
-
-/// Collection identity for metadata coordination, independent of a partition.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DescriptorScope {
-    cluster_incarnation: String,
-    resource: ResourceId,
-    resource_incarnation: String,
-}
-
-impl DescriptorScope {
-    pub fn new(
-        cluster_incarnation: impl Into<String>,
-        resource: ResourceId,
-        resource_incarnation: impl Into<String>,
-    ) -> Result<Self, Error> {
-        let value = Self {
-            cluster_incarnation: cluster_incarnation.into(),
-            resource,
-            resource_incarnation: resource_incarnation.into(),
-        };
-        if value.cluster_incarnation.is_empty() || value.resource_incarnation.is_empty() {
-            return Err(Error::InvalidIdentity);
-        }
-        Ok(value)
-    }
-
-    pub fn cluster_incarnation(&self) -> &str {
-        &self.cluster_incarnation
-    }
-    pub fn resource(&self) -> &ResourceId {
-        &self.resource
-    }
-    pub fn resource_incarnation(&self) -> &str {
-        &self.resource_incarnation
-    }
 }
 
 impl Scope {
@@ -318,6 +284,25 @@ pub enum Error {
     Unavailable,
     UnsupportedConfiguration,
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidIdentity => formatter.write_str("partition identity is invalid"),
+            Self::StaleObservation => formatter.write_str("partition observation is stale"),
+            Self::Disconnected => formatter.write_str("coordination provider is disconnected"),
+            Self::Expired => formatter.write_str("participant session expired"),
+            Self::Conflict => formatter.write_str("coordination update conflicts with current state"),
+            Self::UnknownCompletion => formatter.write_str("coordination write completion is unknown"),
+            Self::Unavailable => formatter.write_str("coordination provider is unavailable"),
+            Self::UnsupportedConfiguration => {
+                formatter.write_str("coordination configuration is unsupported")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// Backend-independent participant election and readiness publication port.
 pub trait PartitionCoordination: Send + Sync {
