@@ -356,12 +356,16 @@ impl PortableCluster {
                     }
                     match partitions.acquire(&candidate, &observation, round.clone()).await {
                         Ok(claim) => break claim,
-                        Err(crate::coordination::partition::Error::Conflict)
-                        | Err(crate::coordination::partition::Error::StaleObservation) => {
-                            observation = match partitions.observe(&scope).await {
+                        Err(error @ (crate::coordination::partition::Error::Conflict
+                        | crate::coordination::partition::Error::StaleObservation)) => {
+                            let current = match partitions.observe(&scope).await {
                                 Ok(observation) => observation,
                                 Err(error) => return Err(PortableControllerLeadershipError::Zookeeper(error)),
                             };
+                            if current == observation {
+                                return Err(PortableControllerLeadershipError::Zookeeper(error));
+                            }
+                            observation = current;
                         }
                         Err(error) => return Err(PortableControllerLeadershipError::Zookeeper(error)),
                     }
